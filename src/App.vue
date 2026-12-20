@@ -9,7 +9,7 @@ import { useTabsStore } from './stores/tab-store'
 import { useKimiLiveStore } from './stores/kimi-live-store'
 import { useWorkbenchStore } from './stores/workbench-store'
 import { projectColor } from './utils/project-color'
-import { nativeWebviewRect } from './utils/native-webview.mjs'
+import { nativeWebviewRect, nativeWebviewSuspended } from './utils/native-webview.mjs'
 import { requestNewChat } from './utils/new-chat-request.mjs'
 
 const route = useRoute()
@@ -68,6 +68,7 @@ function navFloatBaseRect() {
   }
 }
 function updateNavFloatAvoid() {
+  if (navFloatDragging.value) { navFloatAvoidPos.value = null; return }
   const base = navFloatBaseRect()
   const web = nativeWebviewRect.value
   if (!base || !web) { navFloatAvoidPos.value = null; return }
@@ -90,7 +91,11 @@ function updateNavFloatAvoid() {
     { x: clampX(base.x), y: web.bottom + 10 },
     { x: 3, y: clampY(base.y) }
   ]
-  const safe = candidates.map(item => ({ x: Math.round(item.x), y: Math.round(item.y) })).find(item => inside(item.x, item.y))
+  // 松手位置落在网页区域内时，吸附到离落点最近的可放置位置（而不是固定顺序的第一个）。
+  const safe = candidates
+    .map(item => ({ x: Math.round(item.x), y: Math.round(item.y) }))
+    .filter(item => inside(item.x, item.y))
+    .sort((a, b) => ((a.x - base.x) ** 2 + (a.y - base.y) ** 2) - ((b.x - base.x) ** 2 + (b.y - base.y) ** 2))[0]
   navFloatAvoidPos.value = safe || { x: 3, y: 4 }
 }
 function avoidMenuOverWebview(pos, width, height) {
@@ -333,6 +338,8 @@ watch([navRunningCount, navDoneCount, navErrorCount], () => {
 watch([nativeWebviewRect, navFloatPos], () => nextTick(updateNavFloatAvoid))
 function onNavFloatPointerDown(event) {
   if (event.button !== 0) return
+  navFloatAvoidPos.value = null
+  nativeWebviewSuspended.value = true
   const rect = event.currentTarget.getBoundingClientRect()
   navFloatDrag = {
     pointerId: event.pointerId,
@@ -360,8 +367,6 @@ function onNavFloatPointerMove(event) {
   const maxY = Math.max(NAV_FLOAT_MARGIN, window.innerHeight - navFloatDrag.height - NAV_FLOAT_MARGIN)
   const x = Math.round(Math.min(Math.max(NAV_FLOAT_MARGIN, event.clientX - navFloatDrag.offsetX), maxX))
   const y = Math.round(Math.min(Math.max(NAV_FLOAT_MARGIN, event.clientY - navFloatDrag.offsetY), maxY))
-  const web = nativeWebviewRect.value
-  if (web && x < web.right && x + navFloatDrag.width > web.left && y < web.bottom && y + navFloatDrag.height > web.top) return
   navFloatPos.value = { x, y }
   navFloatRatio.value = {
     rx: (x - NAV_FLOAT_MARGIN) / Math.max(1, maxX - NAV_FLOAT_MARGIN),
@@ -374,6 +379,7 @@ function onNavFloatPointerUp(event) {
   const moved = navFloatDrag.moved
   navFloatDrag = null
   navFloatDragging.value = false
+  nativeWebviewSuspended.value = false
   window.removeEventListener('pointermove', onNavFloatPointerMove)
   window.removeEventListener('pointerup', onNavFloatPointerUp)
   window.removeEventListener('pointercancel', onNavFloatPointerUp)
@@ -381,6 +387,7 @@ function onNavFloatPointerUp(event) {
     navFloatDraggedAt = performance.now()
     persistNavFloatPos()
   }
+  nextTick(updateNavFloatAvoid)
 }
 function onNavFloatClick() {
   if (performance.now() - navFloatDraggedAt < 350) return

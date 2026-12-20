@@ -11,6 +11,7 @@ import { useThemeStore } from '../stores/theme-store'
 import { normalizeWebUrl } from '../utils/web-tab.mjs'
 import { QUOTE_CHAT_EVENT, buildQuoteMessage } from '../utils/quote-to-chat.mjs'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
+import { nativeWebviewSuspended } from '../utils/native-webview.mjs'
 
 const props = defineProps({ projectId: { type: Number, required: true }, visible: { type: Boolean, default: true }, paneKey: { type: String, default: 'main' } })
 const workbenchRoot = ref(null)
@@ -110,41 +111,11 @@ if (paneScope.value === 'clone') store.ensureClone(props.projectId)
 const state = computed(() => store.viewState(props.projectId, paneScope.value))
 const dropActive = ref(false)
 const WORKBENCH_DROP_MIME = 'application/x-bong-workbench-file'
-const DIR_ZOOM_KEY = 'bongproject:workbench-dir-zoom'
-function clampDirZoom(value) { return Math.round(Math.min(2, Math.max(0.75, Number(value) || 1)) * 10) / 10 }
-function readDirZoom() {
-  try {
-    const saved = Number(localStorage.getItem(DIR_ZOOM_KEY))
-    return Number.isFinite(saved) && saved > 0 ? clampDirZoom(saved) : 1
-  } catch { return 1 }
-}
-const dirZoom = ref(readDirZoom())
-let dirWheelAccumulator = 0
-function setDirZoom(value) {
-  const next = clampDirZoom(value)
-  if (next === dirZoom.value) return
-  dirZoom.value = next
-  try { localStorage.setItem(DIR_ZOOM_KEY, String(next)) } catch { /* ignore */ }
-  showToast(`缩放 ${Math.round(next * 100)}%`)
-}
-function adjustDirZoom(delta) { setDirZoom(dirZoom.value + delta) }
-function onWorkbenchWheel(event) {
-  if (!(event.ctrlKey || event.metaKey) || !props.visible) return
-  if (activeFile.value?.type !== 'dir') return
-  const delta = Number(event.deltaY) || 0
-  if (!delta) return
-  event.preventDefault()
-  if (dirWheelAccumulator && Math.sign(dirWheelAccumulator) !== Math.sign(delta)) dirWheelAccumulator = 0
-  dirWheelAccumulator += delta
-  if (Math.abs(dirWheelAccumulator) < 12) return
-  adjustDirZoom(dirWheelAccumulator < 0 ? 0.1 : -0.1)
-  dirWheelAccumulator = 0
-}
 const files = computed(() => state.value.files)
 const bookmarks = computed(() => state.value.bookmarks)
 const activeFile = computed(() => files.value.find(file => file.key === state.value.active) || null)
 const activeBookmarked = computed(() => Boolean(activeFile.value && bookmarks.value.some(file => file.key === activeFile.value.key)))
-const browserPaused = computed(() => settingsOpen.value || themeMenuOpen.value || addressMenu.value.visible || bookmarksOpen.value || moreOpen.value || savePopover.value.open)
+const browserPaused = computed(() => settingsOpen.value || themeMenuOpen.value || addressMenu.value.visible || bookmarksOpen.value || moreOpen.value || savePopover.value.open || nativeWebviewSuspended.value)
 const activeWebState = computed(() => activeFile.value?.type === 'web' ? (webStates.value[activeFile.value.key] || {}) : null)
 const displayPath = computed(() => {
   if (!activeFile.value) return '从资产或文献打开文件'
@@ -682,7 +653,7 @@ function visibleWorkbenchCount() {
 }
 function handlePaneZoomShortcut(event) {
   if (!props.visible || event.altKey || !(event.metaKey || event.ctrlKey)) return false
-  if (!activeFile.value || !['web', 'dir'].includes(activeFile.value.type)) return false
+  if (activeFile.value?.type !== 'web') return false
   const key = event.code === 'NumpadAdd' ? '+' : event.code === 'NumpadSubtract' ? '-' : event.code === 'Numpad0' ? '0' : event.key
   const action = key === '=' || key === '+' ? 'zoom-in' : key === '-' || key === '_' ? 'zoom-out' : key === '0' ? 'zoom-reset' : ''
   if (!action) return false
@@ -690,11 +661,6 @@ function handlePaneZoomShortcut(event) {
   const inside = Boolean(root && (root.contains(event.target) || (document.activeElement instanceof Node && root.contains(document.activeElement))))
   if (!inside && visibleWorkbenchCount() > 1) return false
   event.preventDefault()
-  if (activeFile.value.type === 'dir') {
-    if (action === 'zoom-reset') setDirZoom(1)
-    else adjustDirZoom(action === 'zoom-in' ? 0.1 : -0.1)
-    return true
-  }
   window.electronAPI.browser.action({ projectId: props.projectId, key: activeFile.value.key, action }).catch(failure => { notice.value = cleanError(failure) })
   return true
 }
@@ -929,7 +895,7 @@ watch(activeFile, async file => {
 </script>
 
 <template>
-  <div ref="workbenchRoot" class="bp-workbench wb-chrome" :class="{ 'is-auto-chrome': autoChrome, 'chrome-revealed': chromeRevealed, 'is-drop-target': dropActive }" @dragenter="onWorkbenchDragOver" @dragover="onWorkbenchDragOver" @dragleave="onWorkbenchDragLeave" @drop="onWorkbenchDrop" @wheel="onWorkbenchWheel">
+  <div ref="workbenchRoot" class="bp-workbench wb-chrome" :class="{ 'is-auto-chrome': autoChrome, 'chrome-revealed': chromeRevealed, 'is-drop-target': dropActive }" @dragenter="onWorkbenchDragOver" @dragover="onWorkbenchDragOver" @dragleave="onWorkbenchDragLeave" @drop="onWorkbenchDrop">
     <div class="wb-chrome-head" @mouseenter="cancelHideChrome" @mouseleave="scheduleHideChrome" @focusin="cancelHideChrome" @focusout="scheduleHideChrome">
     <div class="wb-chrome-tabs">
       <div ref="tablistEl" class="wb-chrome-tablist" role="tablist" aria-label="工作台文件">
@@ -1068,7 +1034,7 @@ watch(activeFile, async file => {
       </template>
     </div>
 
-    <div class="wb-chrome-body" :class="{ 'is-under-auto-chrome': autoChrome && chromeRevealed && activeFile?.type === 'web', 'is-web-collapsed': autoChrome && !chromeRevealed && activeFile?.type === 'web' }" :style="activeFile?.type === 'dir' ? { zoom: String(dirZoom) } : null">
+    <div class="wb-chrome-body" :class="{ 'is-under-auto-chrome': autoChrome && chromeRevealed && activeFile?.type === 'web', 'is-web-collapsed': autoChrome && !chromeRevealed && activeFile?.type === 'web' }">
       <div v-if="!files.length" class="wb-chrome-empty">
         <div>
           <h2>还没有打开内容</h2>

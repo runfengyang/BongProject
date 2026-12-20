@@ -3259,7 +3259,7 @@ watch(folderTabsEl, el => {
     ignoreSelector: '.bp-finder-tab-close',
     layerClass: 'bp-asset-finder',
     accent: '#2e6e8e',
-    getZoom: () => assetZoom.value,
+    getZoom: () => 1,
     onReorder: reorderFolderTabs
   }) : null
 
@@ -3324,7 +3324,7 @@ onBeforeUnmount(() => {
   <div class="bp-asset-workspace bp-asset-finder" @dragover.prevent @drop.prevent>
     <p v-if="error" class="bp-error bp-error-dismissible" role="alert"><span>{{ error }}</span><button type="button" aria-label="关闭提示" @click="error = ''">×</button></p>
     <template v-if="project">
-      <section class="bp-panel bp-finder" :class="{ 'is-side-collapsed': sideCollapsed }" :style="{ zoom: String(assetZoom) }" aria-label="项目文件系统">
+      <section class="bp-panel bp-finder" :class="{ 'is-side-collapsed': sideCollapsed }" aria-label="项目文件系统">
         <aside class="bp-finder-sidebar" :class="{ 'is-favorite-drop': favoriteDropActive }" ref="sideScroll" aria-label="收藏与文件来源" @dragover="onFavoritesDragOver" @dragleave="onFavoritesDragLeave" @drop="onFavoritesDrop">
           <section class="bp-finder-side-section bp-finder-locations" aria-labelledby="sources-title">
             <div class="bp-finder-side-head">
@@ -3387,7 +3387,7 @@ onBeforeUnmount(() => {
               <p v-else-if="currentSource?.state === 'partial' && currentSource?.issue" class="bp-notice bp-finder-notice" role="status">{{ currentSource.issue }}</p>
               <p v-else-if="!sourceId && sources.some(item => item.state === 'offline')" class="bp-warning bp-finder-notice">有位置当前离线，仍可查看索引。</p>
 
-              <div class="bp-finder-list-body" :class="{ 'is-external-drop': externalListDrop }" @contextmenu.prevent="openBlankMenu" @click="onListBlankClick" @dragover="onExternalListDragOver" @dragleave="onExternalListDragLeave" @drop="onExternalListDrop">
+              <div class="bp-finder-list-body" :class="{ 'is-external-drop': externalListDrop }" :style="{ zoom: String(assetZoom) }" @contextmenu.prevent="openBlankMenu" @click="onListBlankClick" @dragover="onExternalListDragOver" @dragleave="onExternalListDragLeave" @drop="onExternalListDrop">
                 <div v-if="rows.length" ref="tableWrap" class="bp-finder-table-wrap" tabindex="0" role="region" :aria-label="locationTitle" @scroll.passive="onTableScroll" @pointerdown="onTablePointerDown" @dragstart.capture="onTableDragStart" @click.capture="onTableClickCapture">
                   <table class="bp-finder-table" :style="{ width: tableWidth ? `${tableWidth}px` : '100%' }">
                     <colgroup>
