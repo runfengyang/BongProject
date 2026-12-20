@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useKimiLiveStore } from '../../stores/kimi-live-store'
 import { errorMessage } from '../../stores/project-store'
 import VoiceSettingsPanel from './VoiceSettingsPanel.vue'
@@ -66,6 +66,135 @@ const filtered = computed(() => {
 })
 const selected = computed(() => integrations.value.find(item => item.id === selectedId.value) || null)
 const connectedIds = computed(() => new Set(credentials.value.map(item => String(item.integrationID || item.integration_id || ''))))
+const oauthMethods = computed(() => {
+  const methods = Array.isArray(selected.value?.methods) ? selected.value.methods : []
+  return methods.filter(method => method && method.type === 'oauth' && method.id)
+})
+const oauthAttempt = ref(null)
+const oauthBusy = ref(false)
+const oauthSubmitting = ref(false)
+const oauthError = ref('')
+const oauthNotice = ref('')
+const oauthCode = ref('')
+let oauthTimer = null
+const OAUTH_METHOD_LABELS = {
+  'chatgpt-token-sharing': '使用 ChatGPT 账号登录',
+  'chatgpt-browser': 'ChatGPT 浏览器登录（旧版）',
+  'chatgpt-headless': 'ChatGPT 设备码登录（旧版）'
+}
+function oauthMethodLabel(method) {
+  return OAUTH_METHOD_LABELS[method.id] || method.label || '账号授权登录'
+}
+function stopOAuthTimer() {
+  if (oauthTimer) { clearTimeout(oauthTimer); oauthTimer = null }
+}
+async function cancelOAuth() {
+  stopOAuthTimer()
+  const attempt = oauthAttempt.value
+  oauthAttempt.value = null
+  oauthBusy.value = false
+  oauthSubmitting.value = false
+  oauthCode.value = ''
+  oauthNotice.value = ''
+  oauthError.value = ''
+  if (attempt && settings?.oauthCancel) {
+    await settings.oauthCancel(attempt.integrationID, attempt.attemptID).catch(() => {})
+  }
+}
+async function refreshAfterOAuth() {
+  await load()
+  await new Promise(resolve => setTimeout(resolve, 800))
+  await store.refreshStatus?.(true).catch(() => {})
+  await store.loadModels?.()
+}
+async function pollOAuth() {
+  const attempt = oauthAttempt.value
+  if (!attempt || !settings) return
+  if (Number(attempt.time?.expires) && Date.now() > Number(attempt.time.expires)) {
+    await cancelOAuth()
+    oauthError.value = '授权已超时，请重新发起登录'
+    return
+  }
+  try {
+    const result = await settings.oauthStatus(attempt.integrationID, attempt.attemptID)
+    const state = String(result?.status || '')
+    if (state === 'complete') {
+      stopOAuthTimer()
+      oauthAttempt.value = null
+      oauthBusy.value = false
+      oauthSubmitting.value = false
+      oauthCode.value = ''
+      oauthNotice.value = ''
+      oauthError.value = ''
+      message.value = `已连接 ${selected.value?.name || attempt.integrationID}`
+      await refreshAfterOAuth()
+      return
+    }
+    if (state === 'failed' || state === 'expired') {
+      stopOAuthTimer()
+      oauthAttempt.value = null
+      oauthBusy.value = false
+      oauthSubmitting.value = false
+      oauthError.value = state === 'failed' ? (result?.message || '授权失败，请重试') : '授权已过期，请重新发起登录'
+      return
+    }
+  } catch (failure) {
+    const text = errorMessage(failure)
+    if (/not found/i.test(text)) {
+      await cancelOAuth()
+      oauthError.value = '授权已取消或已失效，请重新发起登录'
+      return
+    }
+  }
+  if (oauthAttempt.value) {
+    stopOAuthTimer()
+    oauthTimer = setTimeout(() => { pollOAuth() }, 1500)
+  }
+}
+async function startOAuth(method) {
+  if (!settings || oauthBusy.value || !selectedId.value) return
+  await cancelOAuth()
+  oauthBusy.value = true
+  message.value = ''
+  error.value = ''
+  try {
+    const attempt = await settings.connectOAuth(selectedId.value, method.id, {})
+    if (!attempt?.attemptID) throw new Error('OpenCode 没有返回授权信息')
+    oauthAttempt.value = { ...attempt, integrationID: selectedId.value, methodID: method.id }
+    oauthNotice.value = attempt.instructions || '请在浏览器中完成授权'
+    oauthError.value = attempt.openError ? `无法自动打开浏览器（${attempt.openError}），请点击「重新打开授权页面」` : ''
+    oauthTimer = setTimeout(() => { pollOAuth() }, 1200)
+  } catch (failure) {
+    oauthBusy.value = false
+    oauthError.value = errorMessage(failure)
+  }
+}
+async function submitOAuthCode() {
+  const attempt = oauthAttempt.value
+  if (!attempt || !settings || oauthSubmitting.value) return
+  const code = oauthCode.value.trim()
+  if (!code) {
+    oauthError.value = attempt.mode === 'code' ? '请填写授权码' : '请粘贴浏览器地址栏里的回调 URL'
+    return
+  }
+  oauthSubmitting.value = true
+  oauthError.value = ''
+  try {
+    await settings.oauthComplete(attempt.integrationID, attempt.attemptID, code)
+    oauthCode.value = ''
+    oauthNotice.value = '已提交授权信息，等待完成…'
+    stopOAuthTimer()
+    oauthTimer = setTimeout(() => { pollOAuth() }, 800)
+  } catch (failure) {
+    oauthError.value = errorMessage(failure)
+  } finally {
+    oauthSubmitting.value = false
+  }
+}
+async function reopenOAuthUrl() {
+  const url = oauthAttempt.value?.url
+  if (url) await window.electronAPI?.openExternalUrl?.(url).catch(() => {})
+}
 const currentVersion = computed(() => info.value?.current || '—')
 const bundledVersion = computed(() => info.value?.bundled || '—')
 const canUpdate = computed(() => Boolean(info.value?.latest && info.value.updateAvailable))
@@ -116,7 +245,10 @@ async function load() {
 }
 
 watch(() => props.open, open => {
-  if (!open) return
+  if (!open) {
+    if (oauthAttempt.value) cancelOAuth().catch(() => {})
+    return
+  }
   message.value = ''
   error.value = ''
   providerMessage.value = ''
@@ -128,6 +260,12 @@ watch(() => props.open, open => {
   tab.value = 'providers'
   load()
 }, { immediate: true })
+onBeforeUnmount(() => {
+  stopOAuthTimer()
+  const attempt = oauthAttempt.value
+  oauthAttempt.value = null
+  if (attempt && settings?.oauthCancel) settings.oauthCancel(attempt.integrationID, attempt.attemptID).catch(() => {})
+})
 
 watch(tab, value => {
   if (value === 'skills') store.loadSkills?.(store.sessionId || '').catch(() => {})
@@ -228,6 +366,7 @@ async function removeCredential(id) {
 }
 
 function pickProvider(id) {
+  if (oauthAttempt.value) cancelOAuth().catch(() => {})
   selectedId.value = selectedId.value === id ? '' : id
   error.value = ''
   message.value = ''
@@ -589,6 +728,42 @@ async function restartKernel() {
                 </button>
               </div>
               <div v-if="selected" class="bp-oc-connect">
+                <template v-if="oauthMethods.length">
+                  <p class="bp-kimi-settings-note">使用 {{ selected.name }} 账号授权登录，无需 API Key</p>
+                  <div class="bp-kimi-settings-actions">
+                    <button
+                      v-for="(method, index) in oauthMethods"
+                      :key="method.id"
+                      type="button"
+                      class="bm-btn"
+                      :class="{ 'bm-btn-primary': index === 0 }"
+                      :disabled="oauthBusy || Boolean(busy)"
+                      @click="startOAuth(method)"
+                    >
+                      {{ oauthBusy && oauthAttempt?.methodID === method.id ? '等待授权…' : oauthMethodLabel(method) }}
+                    </button>
+                  </div>
+                  <div v-if="oauthAttempt" class="bp-oc-oauth-box">
+                    <p class="bp-kimi-settings-note">{{ oauthNotice }}</p>
+                    <div class="bp-kimi-settings-actions">
+                      <button type="button" class="bm-btn" @click="reopenOAuthUrl">重新打开授权页面</button>
+                      <button type="button" class="bm-btn" @click="cancelOAuth">取消登录</button>
+                    </div>
+                    <template v-if="oauthAttempt.paste || oauthAttempt.mode === 'code'">
+                      <input
+                        v-model="oauthCode"
+                        class="bm-form-control"
+                        :placeholder="oauthAttempt.mode === 'code' ? '粘贴授权码' : '粘贴浏览器地址栏里的回调 URL'"
+                        @keydown.enter.prevent="submitOAuthCode"
+                      >
+                      <div class="bp-kimi-settings-actions">
+                        <button type="button" class="bm-btn" :disabled="oauthSubmitting" @click="submitOAuthCode">{{ oauthSubmitting ? '提交中…' : '提交授权信息' }}</button>
+                      </div>
+                    </template>
+                  </div>
+                  <p v-if="oauthError" class="bp-kimi-settings-error" role="alert">{{ oauthError }}</p>
+                  <div class="bp-oc-divider">或填写 API Key</div>
+                </template>
                 <p class="bp-kimi-settings-note">为 {{ selected.name }} 填写 API Key</p>
                 <input v-model="keyInput" type="password" class="bm-form-control" :placeholder="`${selected.name} API Key`" @keydown.enter.prevent="connect">
                 <div class="bp-kimi-settings-actions">
@@ -761,6 +936,9 @@ async function restartKernel() {
 .bp-oc-provider.active { border-color: var(--bm-accent-blue); background: color-mix(in srgb, var(--bm-accent-blue) 7%, transparent); }
 .bp-oc-provider small { color: var(--bm-text-muted); font: 9.5px var(--bm-font-data); }
 .bp-oc-connect { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
+.bp-oc-oauth-box { display: flex; flex-direction: column; gap: 6px; padding: 7px 8px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-sidebar); }
+.bp-oc-divider { display: flex; align-items: center; gap: 8px; color: var(--bm-text-muted); font-size: 10.5px; }
+.bp-oc-divider::before, .bp-oc-divider::after { content: ''; height: 1px; flex: 1; background: var(--bm-border-subtle); }
 .bp-oc-cred-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
 .bp-oc-skill-source { display: flex; flex-direction: column; gap: 2px; padding: 5px 7px; border-radius: 6px; background: var(--bm-bg-sidebar); font-size: 10.5px; }
 .bp-oc-skill-source span { color: var(--bm-text-secondary); }

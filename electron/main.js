@@ -1658,6 +1658,20 @@ function setupHandlers() {
   receive('opencode:integrations', () => opencodeKernel.listIntegrations())
   receive('opencode:credentials', () => opencodeKernel.listCredentials())
   receive('opencode:connectKey', (id, key, options) => opencodeKernel.connectIntegrationKey(String(id || ''), String(key || ''), options || {}))
+  receive('opencode:connectOAuth', async (id, methodID, options) => {
+    const attempt = await opencodeKernel.connectIntegrationOAuth(String(id || ''), String(methodID || ''), options || {})
+    if (attempt?.url && /^https?:\/\//i.test(attempt.url)) {
+      try {
+        await shell.openExternal(attempt.url)
+      } catch (error) {
+        attempt.openError = error?.message || '无法打开浏览器'
+      }
+    }
+    return attempt
+  })
+  receive('opencode:oauthStatus', (id, attemptID) => opencodeKernel.oauthAttemptStatus(String(id || ''), String(attemptID || '')))
+  receive('opencode:oauthComplete', (id, attemptID, code) => opencodeKernel.completeIntegrationOAuth(String(id || ''), String(attemptID || ''), code))
+  receive('opencode:oauthCancel', (id, attemptID) => opencodeKernel.cancelIntegrationOAuth(String(id || ''), String(attemptID || '')))
   receive('opencode:removeCredential', id => opencodeKernel.removeCredential(String(id || '')))
   receive('opencode:activateCredential', id => opencodeKernel.activateCredential(String(id || '')))
   receive('opencode:openSkillsFolder', async () => {

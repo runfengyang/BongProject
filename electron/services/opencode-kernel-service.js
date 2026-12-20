@@ -1842,6 +1842,45 @@ class OpenCodeKernelService {
     return { ok: true }
   }
 
+  async connectIntegrationOAuth(integrationID, methodID, options = {}) {
+    if (!integrationID) throw new OpenCodeApiError('缺少 Provider 标识')
+    const method = String(methodID || '').trim()
+    if (!method) throw new OpenCodeApiError('缺少 OAuth 登录方式')
+    const attempt = await this.apiData('POST', `/api/integration/${encodeURIComponent(integrationID)}/connect/oauth`, {
+      body: { methodID: method, ...(options.label ? { label: options.label } : {}) },
+      timeout: 30000
+    })
+    this.integrationCache = null
+    if (!attempt || !attempt.attemptID) throw new OpenCodeApiError('OpenCode 没有返回授权信息')
+    return attempt
+  }
+
+  async oauthAttemptStatus(integrationID, attemptID) {
+    if (!integrationID || !attemptID) throw new OpenCodeApiError('缺少授权信息')
+    return this.apiData('GET', `/api/integration/${encodeURIComponent(integrationID)}/connect/oauth/${encodeURIComponent(attemptID)}`, { timeout: 10000 })
+  }
+
+  async completeIntegrationOAuth(integrationID, attemptID, code) {
+    if (!integrationID || !attemptID) throw new OpenCodeApiError('缺少授权信息')
+    const value = String(code || '').trim()
+    if (!value) throw new OpenCodeApiError('请填写授权码或回调地址')
+    await this.request('POST', `/api/integration/${encodeURIComponent(integrationID)}/connect/oauth/${encodeURIComponent(attemptID)}/complete`, {
+      body: { code: value },
+      timeout: 30000
+    })
+    this.integrationCache = null
+    return { ok: true }
+  }
+
+  async cancelIntegrationOAuth(integrationID, attemptID) {
+    if (!integrationID || !attemptID) return { ok: true }
+    try {
+      await this.request('DELETE', `/api/integration/${encodeURIComponent(integrationID)}/connect/oauth/${encodeURIComponent(attemptID)}`, { timeout: 10000 })
+    } catch { /* 授权已结束或已过期时取消失败可忽略 */ }
+    this.integrationCache = null
+    return { ok: true }
+  }
+
   async removeCredential(id) {
     if (!id) throw new OpenCodeApiError('缺少凭据 id')
     await this.request('DELETE', `/api/credential/${encodeURIComponent(id)}`)
