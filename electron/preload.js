@@ -353,6 +353,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return () => ipcRenderer.removeListener('app:toggle-navbar', listener)
   },
   updateNavFloat: state => ipcRenderer.send('app:nav-float:update', state || {}),
+  closeNavFloatMenu: () => ipcRenderer.send('app:nav-float:closemenu'),
   onNavFloatClick: callback => {
     const listener = () => callback()
     ipcRenderer.on('app:nav-float-click', listener)

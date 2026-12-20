@@ -73,9 +73,6 @@ const navFloatRecent = computed(() => {
       section: tabsStore.tabs.find(tab => Number(tab.id) === id)?.section || 'assets'
     }))
 })
-const navFloatMenu = ref({ visible: false, x: 0, y: 0 })
-const navFloatMenuRef = ref(null)
-const navFloatMenuStyle = computed(() => ({ left: `${navFloatMenu.value.x}px`, top: `${navFloatMenu.value.y}px` }))
 function navFloatProjectLabel(id) {
   return projectStore.projects.find(item => Number(item.id) === Number(id))?.name || `项目 ${id}`
 }
@@ -183,10 +180,8 @@ function toggleNavbarFromRail() {
   navbarOpen.value = true
   clearNavbarTimer()
 }
-function openNavbarMenuFromRail(event) {
-  const { x, y } = event?.detail || {}
-  if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) return
-  openNavFloatMenu({ x: Number(x), y: Number(y) })
+function openNavbarMenuFromRail() {
+  // 浮动按钮在独立子窗口里，右键菜单也在那个窗口内弹出；这里直接忽略旧入口。
 }
 watch(isOverview, overview => {
   if (overview) closeNavbar()
@@ -196,7 +191,7 @@ function onNavbarInteraction() {
 }
 function onNavbarDocumentKeydown(event) {
   if (event.key === 'Escape') {
-    if (navFloatMenu.value.visible) closeNavFloatMenu()
+    closeNavFloatMenu()
     if (navbarOpen.value) closeNavbar()
     return
   }
@@ -206,36 +201,8 @@ function onNavbarDocumentKeydown(event) {
     toggleNavbarFromKeyboard()
   }
 }
-function openNavFloatMenu(anchor = {}) {
-  if (navbarOpen.value) closeNavbar()
-  const pad = 8
-  const margin = 6
-  const cursorX = Number(anchor.x)
-  const cursorY = Number(anchor.y)
-  if (!Number.isFinite(cursorX) || !Number.isFinite(cursorY)) return
-  const width = 132
-  const height = 42 + (navFloatRecent.value.length + navFloatRunning.value.length + navFloatErrors.value.length + navFloatDone.value.length) * 27
-  const float = anchor.float && Number.isFinite(Number(anchor.float.x)) ? anchor.float : null
-  const menuWidth = 150
-  const menuHeight = Math.min(height, window.innerHeight - pad * 2)
-  let x = Math.min(Math.max(pad, cursorX + 4), Math.max(pad, window.innerWidth - menuWidth - pad))
-  let y = Math.min(Math.max(pad, cursorY + 4), Math.max(pad, window.innerHeight - menuHeight - pad))
-  if (float) {
-    const f = { left: float.x, top: float.y, right: float.x + float.width, bottom: float.y + float.height }
-    x = Math.min(Math.max(pad, f.right + margin), Math.max(pad, window.innerWidth - menuWidth - pad))
-    y = Math.min(Math.max(pad, f.top), Math.max(pad, window.innerHeight - menuHeight - pad))
-    if (x + menuWidth > window.innerWidth - pad || (f.right + margin + menuWidth > window.innerWidth - pad && f.left - margin - menuWidth >= pad)) {
-      x = Math.max(pad, f.left - menuWidth - margin)
-    }
-    if (f.bottom + margin + menuHeight <= window.innerHeight - pad) y = Math.max(pad, f.top)
-    else if (f.top - margin - menuHeight >= pad) y = Math.max(pad, f.bottom - menuHeight)
-  }
-  const pos = avoidMenuOverWebview({ x, y }, menuWidth, menuHeight)
-  navFloatMenu.value = { visible: true, x: Math.round(pos.x), y: Math.round(pos.y) }
-}
 function closeNavFloatMenu() {
-  if (!navFloatMenu.value.visible) return
-  navFloatMenu.value = { visible: false, x: 0, y: 0 }
+  window.electronAPI?.closeNavFloatMenu?.()
 }
 function onNavbarBlankPointerDown(event) {
   if (!navbarOpen.value) return
@@ -244,25 +211,6 @@ function onNavbarBlankPointerDown(event) {
   if (target.matches('.bp-workspace-rail')) return
   if (target.closest('a, button, input, select, textarea, label, summary, [role="button"], [role="menuitem"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])')) return
   closeNavbar()
-}
-function onNavFloatMenuPointerDown(event) {
-  if (!navFloatMenu.value.visible) return
-  if (event.target instanceof Element && event.target.closest('.bp-nav-float-menu')) return
-  closeNavFloatMenu()
-}
-function goHomeFromNavFloatMenu() {
-  closeNavFloatMenu()
-  goHome()
-}
-function openNavFloatStatus(item) {
-  closeNavFloatMenu()
-  if (!item?.projectId) return
-  router.push({ name: 'Project', params: { id: item.projectId, section: 'chat' }, query: item.sessionId ? { session: item.sessionId } : {} }).catch(() => {})
-}
-function openNavFloatRecent(item) {
-  closeNavFloatMenu()
-  if (!item?.projectId) return
-  router.push({ name: 'Project', params: { id: item.projectId, section: item.section || 'assets' } }).catch(() => {})
 }
 watch(navbarOpen, open => {
   document.body.classList.toggle('bp-navbar-open', open)
@@ -463,6 +411,7 @@ onMounted(() => {
   window.addEventListener('drop', preventFileDrop)
   window.addEventListener('resize', closeNavFloatMenu)
   window.addEventListener('blur', closeNavFloatMenu)
+  document.addEventListener('pointerdown', closeNavFloatMenu, true)
   document.addEventListener('keydown', onNavbarDocumentKeydown)
   window.addEventListener('bp:toggle-navbar-from-rail', toggleNavbarFromRail)
   window.addEventListener('bp:open-navbar-menu', openNavbarMenuFromRail)
@@ -471,14 +420,17 @@ onMounted(() => {
     closeNavFloatMenu()
     toggleNavbar()
   }) || null
-  unsubscribeNavFloatMenu = window.electronAPI?.onNavFloatMenu?.(pos => openNavFloatMenu(pos)) || null
+  unsubscribeNavFloatMenu = null
   unsubscribeNavFloatAction = window.electronAPI?.onNavFloatAction?.(payload => {
-    if (payload.action === 'home') goHomeFromNavFloatMenu()
-    else if (payload.action === 'recent') openNavFloatRecent({ projectId: payload.projectId, section: payload.section })
-    else if (payload.action === 'status') openNavFloatStatus({ projectId: payload.projectId, sessionId: payload.sessionId })
+    if (payload.action === 'home') goHome()
+    else if (payload.action === 'recent') {
+      if (payload.projectId) router.push({ name: 'Project', params: { id: payload.projectId, section: payload.section || 'assets' } }).catch(() => {})
+    } else if (payload.action === 'status') {
+      if (payload.projectId) router.push({ name: 'Project', params: { id: payload.projectId, section: 'chat' }, query: payload.sessionId ? { session: payload.sessionId } : {} }).catch(() => {})
+    }
   }) || null
   unsubscribeTitlebarHover = window.electronAPI?.onTitlebarHover?.(payload => {
-    if (isOverview.value || navFloatMenu.value.visible) return
+    if (isOverview.value) return
     if (isTitlebarOverSplitClone(payload?.x)) {
       if (navbarOpen.value) closeNavbar()
       window.dispatchEvent(new CustomEvent('bp:reveal-workbench-chrome', { detail: { paneKey: 'clone' } }))
@@ -487,7 +439,6 @@ onMounted(() => {
     if (navbarOpen.value) return
     openNavbar()
   }) || null
-  document.addEventListener('pointerdown', onNavFloatMenuPointerDown)
   document.addEventListener('pointerdown', onNavbarBlankPointerDown)
   window.electronAPI?.updateNavFloat?.(navFloatState.value)
   unsubscribeProject = window.electronAPI?.onProjectDbChange?.(scheduleProjectSync) || null
@@ -510,6 +461,7 @@ onUnmounted(() => {
   window.removeEventListener('drop', preventFileDrop)
   window.removeEventListener('resize', closeNavFloatMenu)
   window.removeEventListener('blur', closeNavFloatMenu)
+  document.removeEventListener('pointerdown', closeNavFloatMenu, true)
   document.removeEventListener('keydown', onNavbarDocumentKeydown)
   window.removeEventListener('bp:toggle-navbar-from-rail', toggleNavbarFromRail)
   window.removeEventListener('bp:open-navbar-menu', openNavbarMenuFromRail)
@@ -519,7 +471,6 @@ onUnmounted(() => {
   unsubscribeNavFloatMenu?.()
   unsubscribeNavFloatAction?.()
   window.electronAPI?.updateNavFloat?.({ visible: false })
-  document.removeEventListener('pointerdown', onNavFloatMenuPointerDown)
   document.removeEventListener('pointerdown', onNavbarBlankPointerDown)
   clearNavbarTimer()
   document.body.classList.remove('bp-navbar-open')
@@ -527,40 +478,6 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div v-if="navFloatMenu.visible" ref="navFloatMenuRef" class="bp-overview-menu bp-cmenu bp-nav-float-menu" :style="navFloatMenuStyle" role="menu" aria-label="项目快捷跳转" @click.stop @contextmenu.prevent>
-    <button type="button" class="bp-overview-menu-item" role="menuitem" @click="goHomeFromNavFloatMenu">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="7" height="7" rx="1.6"/><rect x="13.5" y="4" width="7" height="7" rx="1.6"/><rect x="3.5" y="13" width="7" height="7" rx="1.6"/><rect x="13.5" y="13" width="7" height="7" rx="1.6"/></svg>
-      <span>项目概况</span>
-    </button>
-    <template v-if="navFloatRecent.length">
-      <button v-for="item in navFloatRecent" :key="`recent-${item.projectId}`" type="button" class="bp-overview-menu-item bp-nav-float-menu-item" role="menuitem" @click="openNavFloatRecent(item)">
-        <span class="bp-nav-float-menu-name" :title="item.projectName">{{ item.projectName }}</span>
-      </button>
-    </template>
-    <template v-if="navFloatHasStatuses">
-      <div class="bp-overview-menu-divider" role="separator"></div>
-      <template v-if="navFloatRunning.length">
-        <button v-for="item in navFloatRunning" :key="`run-${item.projectId}`" type="button" class="bp-overview-menu-item bp-nav-float-menu-item" role="menuitem" @click="openNavFloatStatus(item)">
-          <span class="bp-nav-float-menu-name" :title="item.projectName">{{ item.projectName }}</span>
-          <span class="bp-nav-float-menu-meta is-running">运行中</span>
-        </button>
-      </template>
-      <template v-if="navFloatErrors.length">
-        <div v-if="navFloatRunning.length" class="bp-overview-menu-divider" role="separator"></div>
-        <button v-for="item in navFloatErrors" :key="`err-${item.projectId}`" type="button" class="bp-overview-menu-item bp-nav-float-menu-item" role="menuitem" @click="openNavFloatStatus(item)">
-          <span class="bp-nav-float-menu-name" :title="item.projectName">{{ item.projectName }}</span>
-          <span class="bp-nav-float-menu-meta is-error">报错</span>
-        </button>
-      </template>
-      <template v-if="navFloatDone.length">
-        <div v-if="navFloatRunning.length || navFloatErrors.length" class="bp-overview-menu-divider" role="separator"></div>
-        <button v-for="item in navFloatDone" :key="`done-${item.projectId}`" type="button" class="bp-overview-menu-item bp-nav-float-menu-item" role="menuitem" @click="openNavFloatStatus(item)">
-          <span class="bp-nav-float-menu-name" :title="item.projectName">{{ item.projectName }}</span>
-          <span class="bp-nav-float-menu-meta is-done">{{ item.count > 1 ? `${item.count} 条完成` : '已完成' }}</span>
-        </button>
-      </template>
-    </template>
-  </div>
   <div id="bp-navbar-shell" class="bp-navbar-shell" :class="{ 'is-open': navbarShown, 'is-docked': isOverview || isPaperWatch }" @pointermove="onNavbarInteraction" @pointerdown="onNavbarInteraction" @wheel="onNavbarInteraction" @keydown="onNavbarInteraction" @focusin="onNavbarInteraction">
     <header class="bp-navbar" :inert="!navbarShown">
       <div class="bp-navbar-brand">

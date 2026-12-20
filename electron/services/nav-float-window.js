@@ -1,4 +1,4 @@
-const { BrowserWindow, Menu, ipcMain } = require('electron')
+const { BrowserWindow, ipcMain } = require('electron')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -13,6 +13,9 @@ const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 // 所以可以盖在网页上任意摆放、拖动。位置按主窗口内容区的比例保存（userData/nav-float.json）。
 class NavFloatWindow {
   constructor({ mainWindow, userDataDir, htmlPath, preloadPath }) {
+    this.menuOpen = false
+    this.menuSize = null
+    this.buttonBounds = null
     this.mainWindow = mainWindow
     this.file = path.join(userDataDir, 'nav-float.json')
     this.htmlPath = htmlPath
@@ -96,43 +99,57 @@ class NavFloatWindow {
         if (main && !main.isDestroyed()) main.webContents.send('app:nav-float-click')
       },
       'nav-float:contextmenu': () => {
-        this.popupMenu()
+        if (this.win && !this.win.isDestroyed() && this.loaded) this.win.webContents.send('nav-float:menuMode', { open: true })
+      },
+      'nav-float:menuOpen': (event, size) => {
+        if (!valid(event.sender)) return
+        this.openMenu(size || {})
+      },
+      'nav-float:menuAction': (event, payload) => {
+        if (!valid(event.sender)) return
+        this.closeMenu()
+        const main = this.mainWindow
+        if (main && !main.isDestroyed()) main.webContents.send('app:nav-float-action', payload || {})
       }
     }
     for (const [channel, handler] of Object.entries(this.handlers)) ipcMain.on(channel, handler)
   }
 
-  // 右键菜单用原生 Menu 弹出：原生菜单不受网页视图层级影响，可以贴着浮动按钮出现。
-  popupMenu() {
-    const main = this.mainWindow
+  // 右键菜单渲染在同一透明子窗口里（DOM 菜单，样式与原来的 .bp-cmenu 一致），
+  // 菜单打开时子窗口临时改成菜单大小并移到按钮旁，关闭后恢复按钮大小。
+  openMenu(size) {
     const win = this.win
-    if (!main || main.isDestroyed() || !win || win.isDestroyed()) return
-    const items = Array.isArray(this.state.menu) ? this.state.menu : []
-    const template = []
-    for (const item of items) {
-      if (item?.separator) {
-        if (template.length && template[template.length - 1].type !== 'separator') template.push({ type: 'separator' })
-        continue
-      }
-      if (!item?.label) continue
-      const payload = {
-        action: String(item.action || ''),
-        projectId: Number(item.projectId) || 0,
-        sessionId: String(item.sessionId || ''),
-        section: String(item.section || '')
-      }
-      template.push({
-        label: String(item.label),
-        sublabel: item.meta ? String(item.meta) : undefined,
-        click: () => {
-          if (!main.isDestroyed()) main.webContents.send('app:nav-float-action', payload)
-        }
-      })
+    const main = this.mainWindow
+    if (!win || win.isDestroyed() || !main || main.isDestroyed() || !this.loaded) return
+    const width = Math.max(80, Math.round(Number(size?.width) || 160))
+    const height = Math.max(24, Math.round(Number(size?.height) || 72))
+    const bounds = win.getBounds()
+    if (!this.menuOpen) this.buttonBounds = { ...bounds }
+    const content = main.getContentBounds()
+    const anchor = this.buttonBounds || bounds
+    const pad = 8
+    const shadow = 16
+    let x = Math.round(anchor.x + anchor.width - 14 - shadow)
+    let y = Math.round(anchor.y + anchor.height - 4 - shadow)
+    if (x + width > content.x + content.width - pad) x = Math.round(anchor.x + anchor.width - width + shadow + 6)
+    if (y + height > content.y + content.height - pad) y = Math.round(anchor.y - height + 4 + shadow)
+    x = Math.round(clamp(x, content.x + pad, Math.max(content.x + pad, content.x + content.width - width - pad)))
+    y = Math.round(clamp(y, content.y + pad, Math.max(content.y + pad, content.y + content.height - height - pad)))
+    this.menuOpen = true
+    this.menuSize = { width, height }
+    win.setBounds({ x, y, width, height })
+  }
+
+  closeMenu() {
+    if (!this.menuOpen) return
+    this.menuOpen = false
+    this.menuSize = null
+    this.buttonBounds = null
+    const win = this.win
+    if (win && !win.isDestroyed()) {
+      if (this.loaded) win.webContents.send('nav-float:menuMode', { open: false })
+      this.layout()
     }
-    while (template.length && template[template.length - 1].type === 'separator') template.pop()
-    if (!template.length) return
-    const menu = Menu.buildFromTemplate(template)
-    menu.popup({ window: win })
   }
 
   ensureWindow() {
@@ -194,6 +211,7 @@ class NavFloatWindow {
     const win = this.win
     const main = this.mainWindow
     if (!win || win.isDestroyed() || !main || main.isDestroyed()) return
+    if (this.menuOpen) { this.closeMenu(); return }
     const content = main.getContentBounds()
     const { width, height } = this.size
     const minX = content.x + MARGIN
@@ -219,6 +237,7 @@ class NavFloatWindow {
 
   show() {
     if (!this.state.visible) return
+    if (this.menuOpen) this.closeMenu()
     const win = this.ensureWindow()
     if (!win || !this.loaded) return
     this.layout()
@@ -236,6 +255,7 @@ class NavFloatWindow {
     if (typeof patch.title === 'string') next.title = patch.title
     if (Array.isArray(patch.menu)) next.menu = patch.menu
     this.state = next
+    if (this.menuOpen && this.loaded && this.win && !this.win.isDestroyed()) this.win.webContents.send('nav-float:menuMode', { open: true })
     if (next.visible) {
       if (!this.win || this.win.isDestroyed()) this.ensureWindow()
       if (this.loaded) this.show()

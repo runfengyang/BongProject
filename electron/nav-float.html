@@ -35,6 +35,42 @@
   @keyframes bpNavFloatRingPulse { 0%, 100% { box-shadow: 0 1px 2px rgba(35, 33, 27, .13), 0 4px 12px -5px rgba(35, 33, 27, .30), inset 0 1px 0 rgba(255, 255, 255, .72); } 45% { border-color: color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 32%, #c3c3bd); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 12%, transparent), 0 5px 14px -5px rgba(35, 33, 27, .28), inset 0 1px 0 rgba(255, 255, 255, .7); } }
   @keyframes bpNavFloatPaperGlow { 0% { box-shadow: 0 1px 2px rgba(35, 33, 27, .13), 0 4px 12px -5px rgba(35, 33, 27, .30), inset 0 1px 0 rgba(255, 255, 255, .72); } 45% { background: linear-gradient(180deg, #f7f7f5, #ebece9); border-color: color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 28%, #c3c3bd); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 9%, transparent), 0 4px 12px -4px rgba(35, 33, 27, .2), inset 0 1px 0 #fff; } 100% { box-shadow: 0 1px 2px rgba(35, 33, 27, .13), 0 4px 12px -5px rgba(35, 33, 27, .30), inset 0 1px 0 rgba(255, 255, 255, .72); } }
   @media (prefers-reduced-motion: reduce) { .bp-nav-float, .bp-nav-float::before, .bp-nav-float svg { animation: none !important; transition: none; } }
+
+  /* ---- 右键菜单（复刻 .bp-cmenu / .bp-nav-float-menu 的 DOM 样式） ---- */
+  :root {
+    --bm-font-ui: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', 'Helvetica Neue', Arial, sans-serif;
+    --bm-text-primary: #37352f;
+    --bm-text-tertiary: rgba(55, 53, 47, 0.4);
+    --bm-bg-card: #ffffff;
+    --bm-bg-hover: #efedea;
+  }
+  #menu { position: fixed; left: 16px; top: 16px; z-index: 10; }
+  #menu[hidden] { display: none !important; }
+  .bp-overview-menu { padding: 5px; border: 1px solid rgb(0 0 0 / .08); border-radius: 10px; background: rgb(250 250 252 / .97); box-shadow: 0 12px 32px rgb(0 0 0 / .18), 0 1px 3px rgb(0 0 0 / .08); animation: bp-overview-menu-in 120ms cubic-bezier(.22, 1, .36, 1); }
+  .bp-overview-menu-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-primary); font-size: 12px; font-family: var(--bm-font-ui); line-height: 1.35; text-align: left; cursor: default; }
+  .bp-overview-menu-item svg { width: 14px; height: 14px; flex: none; color: var(--bm-text-tertiary); }
+  .bp-overview-menu-item:hover { background: var(--bm-bg-hover); }
+  .bp-overview-menu-divider { height: 1px; margin: 4px 7px; background: rgb(0 0 0 / .08); }
+  @keyframes bp-overview-menu-in { from { opacity: 0; transform: scale(.97) translateY(-3px); } to { opacity: 1; transform: none; } }
+  .bp-cmenu { width: max-content; max-width: min(300px, calc(100vw - 16px)); min-width: 172px; padding: 4px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 7%, transparent); border-radius: 14px; background: color-mix(in srgb, var(--bm-bg-card) 93%, transparent); color: var(--bm-text-primary); font-family: var(--bm-font-ui); box-shadow: 0 0 0 .5px rgb(0 0 0 / .04), 0 2px 8px rgb(0 0 0 / .05), 0 14px 34px rgb(0 0 0 / .13), 0 34px 68px -26px rgb(0 0 0 / .2); animation: bp-cmenu-in 140ms cubic-bezier(.22, 1, .36, 1); transform-origin: top left; }
+  @keyframes bp-cmenu-in { from { opacity: 0; transform: scale(.96) translateY(-2px); } to { opacity: 1; transform: none; } }
+  .bp-cmenu .bp-overview-menu-item,
+  .bp-cmenu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 29px; padding: 3px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-primary); font-family: var(--bm-font-ui); font-size: 13px; font-weight: 400; line-height: 1.35; letter-spacing: -.004em; text-align: left; white-space: nowrap; cursor: default; }
+  .bp-cmenu .bp-overview-menu-item:hover,
+  .bp-cmenu button:hover { background: color-mix(in srgb, var(--bm-text-primary) 6%, transparent); }
+  .bp-cmenu .bp-overview-menu-item > svg,
+  .bp-cmenu button > svg { width: 15px; height: 15px; flex: none; color: color-mix(in srgb, var(--bm-text-primary) 48%, transparent); stroke-width: 1.7; }
+  .bp-cmenu .bp-overview-menu-divider { display: block; height: 1px; margin: 3px 5px; border: 0; background: color-mix(in srgb, var(--bm-text-primary) 9%, transparent); }
+  .bp-cmenu.bp-nav-float-menu { width: 128px; min-width: 128px; max-width: 128px; padding: 3px; max-height: 430px; overflow-y: auto; scrollbar-width: thin; }
+  .bp-cmenu.bp-nav-float-menu button { gap: 6px; padding: 3px 6px; font-size: 12.5px; }
+  .bp-cmenu.bp-nav-float-menu button > svg { width: 13px; height: 13px; }
+  .bp-nav-float-menu-item { min-width: 0; }
+  .bp-nav-float-menu-name { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: clip; -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 11px), transparent); mask-image: linear-gradient(90deg, #000 calc(100% - 11px), transparent); }
+  .bp-nav-float-menu-meta { flex: none; margin-left: 0; padding-left: 0; color: var(--bm-text-tertiary); font-size: 10px; }
+  .bp-nav-float-menu-meta.is-running { color: #2e6e8e; }
+  .bp-nav-float-menu-meta.is-error { color: #b13f37; }
+  .bp-nav-float-menu-meta.is-done { color: #1b5aa5; }
+  body.menu-mode #wrap { display: none; }
 </style>
 </head>
 <body>
@@ -44,6 +80,7 @@
     <span id="badge" class="bp-nav-float-badge done" hidden></span>
   </button>
 </div>
+<div id="menu" class="bp-overview-menu bp-cmenu bp-nav-float-menu" role="menu" aria-label="项目快捷跳转" hidden></div>
 <script>
 (() => {
   const api = window.navFloat
@@ -110,6 +147,92 @@
     requestAnimationFrame(reportSize)
   }
 
+  const menuEl = document.getElementById('menu')
+  const HOME_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="7" height="7" rx="1.6"/><rect x="13.5" y="4" width="7" height="7" rx="1.6"/><rect x="3.5" y="13" width="7" height="7" rx="1.6"/><rect x="13.5" y="13" width="7" height="7" rx="1.6"/></svg>'
+  let currentState = {}
+  let menuMode = false
+
+  function renderMenu(state) {
+    const items = Array.isArray(state.menu) ? state.menu : []
+    menuEl.textContent = ''
+    for (const item of items) {
+      if (item?.separator) {
+        const sep = document.createElement('div')
+        sep.className = 'bp-overview-menu-divider'
+        sep.setAttribute('role', 'separator')
+        menuEl.appendChild(sep)
+        continue
+      }
+      if (!item?.label) continue
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.setAttribute('role', 'menuitem')
+      const isHome = item.action === 'home'
+      button.className = isHome ? 'bp-overview-menu-item' : 'bp-overview-menu-item bp-nav-float-menu-item'
+      if (isHome) button.innerHTML = HOME_ICON
+      const name = document.createElement('span')
+      if (isHome) name.textContent = item.label
+      else {
+        name.className = 'bp-nav-float-menu-name'
+        name.title = item.label
+        name.textContent = item.label
+      }
+      button.appendChild(name)
+      if (item.meta) {
+        const meta = document.createElement('span')
+        meta.className = 'bp-nav-float-menu-meta ' + (item.meta === '运行中' ? 'is-running' : item.meta === '报错' ? 'is-error' : 'is-done')
+        meta.textContent = item.meta
+        button.appendChild(meta)
+      }
+      button.addEventListener('click', event => {
+        event.preventDefault()
+        event.stopPropagation()
+        api.menuAction({ action: item.action || '', projectId: item.projectId || 0, sessionId: item.sessionId || '', section: item.section || '' })
+      })
+      menuEl.appendChild(button)
+    }
+  }
+
+  function enterMenu() {
+    if (!menuMode) {
+      menuMode = true
+      document.body.classList.add('menu-mode')
+      menuEl.hidden = false
+      renderMenu(currentState)
+    }
+    requestAnimationFrame(() => {
+      const rect = menuEl.getBoundingClientRect()
+      api.menuOpen({ width: Math.ceil(rect.width) + 32, height: Math.ceil(rect.height) + 32 })
+    })
+  }
+
+  function leaveMenu() {
+    menuMode = false
+    document.body.classList.remove('menu-mode')
+    menuEl.hidden = true
+    menuEl.textContent = ''
+    lastWidth = 0
+    lastHeight = 0
+    requestAnimationFrame(reportSize)
+  }
+
+  api.onMenuMode(payload => {
+    if (payload.open) enterMenu()
+    else leaveMenu()
+  })
+
+  const baseApplyState = applyState
+  applyState = state => {
+    currentState = state
+    baseApplyState(state)
+    if (menuMode) {
+      renderMenu(state)
+      requestAnimationFrame(() => {
+        const rect = menuEl.getBoundingClientRect()
+        api.menuOpen({ width: Math.ceil(rect.width) + 32, height: Math.ceil(rect.height) + 32 })
+      })
+    }
+  }
   api.onState(applyState)
 
   btn.addEventListener('pointerenter', playHover)
@@ -159,6 +282,10 @@
     event.stopPropagation()
     if (drag) return
     api.contextMenu()
+  })
+  menuEl.addEventListener('contextmenu', event => { event.preventDefault() })
+  window.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && menuMode) api.menuAction({ action: 'close' })
   })
 })()
 </script>

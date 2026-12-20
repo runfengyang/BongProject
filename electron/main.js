@@ -1097,6 +1097,10 @@ function setupHandlers() {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return
     navFloat?.update(state || {})
   })
+  ipcMain.on('app:nav-float:closemenu', (event, state) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return
+    navFloat?.closeMenu()
+  })
   receive('update:check', force => {
     if (!opencodeOnlyMode()) {
       return { available: false, disabled: true, reason: 'personal-build', currentVersion: app.getVersion(), latestVersion: '', releaseUrl: '', notes: '', asset: null, parts: [], packaged: app.isPackaged, platform: process.platform }

@@ -10,5 +10,12 @@ contextBridge.exposeInMainWorld('navFloat', {
   dragMove: pos => ipcRenderer.send('nav-float:dragMove', pos || {}),
   dragEnd: () => ipcRenderer.send('nav-float:dragEnd'),
   click: () => ipcRenderer.send('nav-float:click'),
-  contextMenu: () => ipcRenderer.send('nav-float:contextmenu')
+  contextMenu: () => ipcRenderer.send('nav-float:contextmenu'),
+  menuOpen: size => ipcRenderer.send('nav-float:menuOpen', size || {}),
+  menuAction: payload => ipcRenderer.send('nav-float:menuAction', payload || {}),
+  onMenuMode: callback => {
+    const listener = (_event, payload) => callback(payload || {})
+    ipcRenderer.on('nav-float:menuMode', listener)
+    return () => ipcRenderer.removeListener('nav-float:menuMode', listener)
+  }
 })
