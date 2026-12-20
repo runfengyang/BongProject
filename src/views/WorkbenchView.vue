@@ -1,0 +1,961 @@
+<script setup>
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import WorkbenchPane from '../components/workbench/WorkbenchPane.vue'
+import BrowserPane from '../components/workbench/BrowserPane.vue'
+import PdfToolsDialog from '../components/pdf/PdfToolsDialog.vue'
+import BrowserSettingsDialog from '../components/workbench/BrowserSettingsDialog.vue'
+import { dateTime, errorMessage } from '../stores/project-store'
+import { MAX_WORKBENCH_FILES, useWorkbenchStore } from '../stores/workbench-store'
+import { useThemeStore } from '../stores/theme-store'
+import { normalizeWebUrl } from '../utils/web-tab.mjs'
+import { QUOTE_CHAT_EVENT, buildQuoteMessage } from '../utils/quote-to-chat.mjs'
+import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
+
+const props = defineProps({ projectId: { type: Number, required: true }, visible: { type: Boolean, default: true }, paneKey: { type: String, default: 'main' } })
+const workbenchRoot = ref(null)
+const autoChrome = computed(() => props.paneKey === 'clone')
+const chromeRevealed = ref(false)
+let chromeHideTimer = null
+const router = useRouter()
+const store = useWorkbenchStore()
+const { menuOpen: themeMenuOpen } = useThemeStore()
+const notice = ref('')
+const moreOpen = ref(false)
+const bookmarksOpen = ref(false)
+const addressMenu = ref({ visible: false, x: 0, y: 0 })
+const reloadTokens = ref({})
+const resolvedPath = ref('')
+const pathToken = ref(0)
+const picker = ref(null)
+const pdfTools = ref(null)
+const pickerSearch = ref('')
+const pickerLoading = ref(false)
+const pickerLoaded = ref(false)
+const pickerError = ref('')
+const pickerNotice = ref('')
+const pickerAssets = ref([])
+const pickerLiterature = ref([])
+const pdfNotice = ref('')
+const tablistEl = ref(null)
+let tabDrag = null
+const webStates = ref({})
+const addressDraft = ref('')
+const addressInput = ref(null)
+const addressActiveIndex = ref(-1)
+const historyDialog = ref(null)
+const historyOpen = ref(false)
+const settingsDialog = ref(null)
+const settingsOpen = ref(false)
+const browserSettings = ref(null)
+const chromeState = ref({ profile: '', bookmarks: [], tree: [], settingsManaged: false, importedAt: 0, syncedAt: 0 })
+const bookmarkSearch = ref('')
+const expandedBookmarkFolders = ref(new Set())
+const bookmarkFoldersInitialized = ref(false)
+const savingLiterature = ref(false)
+const savePopover = ref({ open: false, loading: false, error: '', meta: null, hasPdf: false, collections: [], collectionId: '', attachPdf: true, saving: false, key: '' })
+const toast = ref('')
+function clearChromeHideTimer() {
+  if (chromeHideTimer) { clearTimeout(chromeHideTimer); chromeHideTimer = null }
+}
+function hideChrome() {
+  if (!autoChrome.value) return
+  clearChromeHideTimer()
+  chromeRevealed.value = false
+  bookmarksOpen.value = false
+  savePopover.value = { ...savePopover.value, open: false }
+  moreOpen.value = false
+  addressMenu.value.visible = false
+}
+function revealChrome() {
+  if (!autoChrome.value) return
+  clearChromeHideTimer()
+  chromeRevealed.value = true
+}
+function onRevealWorkbenchChrome(event) {
+  if (!autoChrome.value || !props.visible) return
+  const paneKey = event?.detail?.paneKey
+  if (paneKey && paneKey !== props.paneKey) return
+  revealChrome()
+}
+function cancelHideChrome() {
+  if (!autoChrome.value) return
+  clearChromeHideTimer()
+}
+function scheduleHideChrome() {
+  if (!autoChrome.value) return
+  clearChromeHideTimer()
+  chromeHideTimer = setTimeout(() => {
+    chromeHideTimer = null
+    const head = workbenchRoot.value?.querySelector('.wb-chrome-head')
+    if (head && document.activeElement instanceof Element && head.contains(document.activeElement)) return
+    chromeRevealed.value = false
+    bookmarksOpen.value = false
+    savePopover.value = { ...savePopover.value, open: false }
+    moreOpen.value = false
+    addressMenu.value.visible = false
+  }, 1500)
+}
+let unsubscribeBrowserState = null
+let unsubscribeBrowserNotice = null
+let unsubscribeBrowserAction = null
+let unsubscribeBrowserQuote = null
+let unsubscribeChromeState = null
+let addressMenuTarget = null
+let copyNoticeTimer = null
+let toastTimer = null
+
+const paneScope = computed(() => props.paneKey === 'clone' ? 'clone' : 'main')
+const state = computed(() => store.viewState(props.projectId, paneScope.value))
+const files = computed(() => state.value.files)
+const bookmarks = computed(() => state.value.bookmarks)
+const activeFile = computed(() => files.value.find(file => file.key === state.value.active) || null)
+const activeBookmarked = computed(() => Boolean(activeFile.value && bookmarks.value.some(file => file.key === activeFile.value.key)))
+const browserPaused = computed(() => settingsOpen.value || themeMenuOpen.value || addressMenu.value.visible || bookmarksOpen.value || moreOpen.value || savePopover.value.open)
+const activeWebState = computed(() => activeFile.value?.type === 'web' ? (webStates.value[activeFile.value.key] || {}) : null)
+const displayPath = computed(() => {
+  if (!activeFile.value) return '从资产或文献打开文件'
+  if (activeFile.value.type === 'blank') return '新标签页 · 打开文件或网页'
+  if (activeFile.value.type === 'web') return activeFile.value.url
+  return resolvedPath.value || activeFile.value.path || activeFile.value.name || '工作台'
+})
+const canBack = computed(() => activeFile.value?.type === 'web' ? Boolean(activeWebState.value?.canBack) : state.value.cursor > 0)
+const canForward = computed(() => activeFile.value?.type === 'web' ? Boolean(activeWebState.value?.canForward) : state.value.cursor < state.value.history.length - 1)
+const webHistory = computed(() => state.value.webHistory || [])
+const chromeBookmarks = computed(() => chromeState.value.bookmarks || [])
+const chromeTree = computed(() => Array.isArray(chromeState.value.tree) ? chromeState.value.tree : [])
+const bookmarkTotal = computed(() => bookmarks.value.length + chromeBookmarks.value.length)
+const filteredLocalBookmarks = computed(() => {
+  const needle = bookmarkSearch.value.trim().toLocaleLowerCase()
+  return bookmarks.value.filter(file => !needle || `${file.name || ''} ${file.url || ''}`.toLocaleLowerCase().includes(needle))
+})
+function countFolder(node) {
+  if (!node) return 0
+  if (node.type === 'url') return 1
+  return (node.children || []).reduce((sum, child) => sum + countFolder(child), 0)
+}
+function isBookmarkFolderOpen(path) {
+  return expandedBookmarkFolders.value.has(path)
+}
+function toggleBookmarkFolder(path) {
+  const next = new Set(expandedBookmarkFolders.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  expandedBookmarkFolders.value = next
+}
+function ensureBookmarkRoots(tree) {
+  if (bookmarkFoldersInitialized.value) return
+  const next = new Set()
+  for (const root of tree || []) next.add(`/${root.name}`)
+  expandedBookmarkFolders.value = next
+  bookmarkFoldersInitialized.value = true
+}
+const bookmarkRows = computed(() => {
+  const needle = bookmarkSearch.value.trim().toLocaleLowerCase()
+  const rows = []
+  if (needle) {
+    for (const item of chromeBookmarks.value) {
+      if (!`${item.name || ''} ${item.url || ''} ${item.folder || ''}`.toLocaleLowerCase().includes(needle)) continue
+      rows.push({ key: `url:${item.url}:${rows.length}`, type: 'url', depth: 0, item })
+      if (rows.length >= 300) break
+    }
+    return rows
+  }
+  const walk = (nodes, depth, parentPath) => {
+    for (const node of nodes || []) {
+      if (!node) continue
+      if (node.type === 'folder') {
+        const path = `${parentPath}/${node.name}`
+        rows.push({ key: `folder:${path}`, type: 'folder', depth, path, node })
+        if (isBookmarkFolderOpen(path)) walk(node.children, depth + 1, path)
+      } else if (node.type === 'url') {
+        rows.push({ key: `url:${node.url}:${rows.length}`, type: 'url', depth, item: node })
+      }
+    }
+  }
+  walk(chromeTree.value, 0, '')
+  return rows
+})
+const searchEngineName = computed(() => (browserSettings.value?.engines || []).find(item => item.id === browserSettings.value?.searchEngine)?.name || 'Google')
+const searchPlaceholder = computed(() => `搜索 ${searchEngineName.value} 或输入网址`)
+const homepage = computed(() => browserSettings.value?.homepage || '')
+const addressListId = computed(() => `wb-address-list-${props.projectId}`)
+const addressInputId = computed(() => `wb-address-input-${props.projectId}`)
+function suggestionTitle(entry) {
+  const raw = String(entry.title || entry.name || '').trim()
+  if (raw && !/^https?:\/\//i.test(raw) && !/%[0-9a-f]{2}/i.test(raw) && raw.length <= 120) return raw
+  try { return new URL(entry.url).hostname.replace(/^www\./, '') } catch { return '网页' }
+}
+function isUsefulSuggestion(entry, needle) {
+  const url = String(entry.url || '')
+  if (!url || url.length > 300) return false
+  if (/^(?:https?:\/\/)?(?:accounts|consent)\.google\.com|\/sorry\/index|\/signin(?:\/|\?|$)/i.test(url)) return false
+  if (/google\.[^/]+\/search\?/i.test(url) || /bing\.com\/search\?/i.test(url)) return false
+  if (url.length > 100 && /%[0-9a-f]{2}/i.test(url)) return false
+  return !needle || `${suggestionTitle(entry)} ${url}`.toLocaleLowerCase().includes(needle)
+}
+const addressSuggestions = computed(() => {
+  const needle = addressDraft.value.trim().toLocaleLowerCase()
+  const seen = new Set()
+  return [...bookmarks.value.filter(file => file.type === 'web'), ...webHistory.value, ...chromeBookmarks.value.map(item => ({ url: item.url, title: item.name }))].flatMap(entry => {
+    const url = String(entry.url || '')
+    if (!isUsefulSuggestion(entry, needle) || seen.has(url)) return []
+    seen.add(url)
+    return [{ url, title: suggestionTitle(entry) }]
+  }).slice(0, 8)
+})
+
+const filteredAssets = computed(() => {
+  const needle = pickerSearch.value.trim().toLocaleLowerCase()
+  return pickerAssets.value
+    .filter(asset => !needle || `${asset.name} ${asset.path} ${asset.source_name}`.toLocaleLowerCase().includes(needle))
+    .slice(0, 80)
+})
+const filteredLiterature = computed(() => {
+  const needle = pickerSearch.value.trim().toLocaleLowerCase()
+  return pickerLiterature.value
+    .filter(item => !needle || `${item.title} ${item.attachment_name}`.toLocaleLowerCase().includes(needle))
+    .slice(0, 30)
+})
+
+function extension(file) {
+  if (file?.type === 'blank') return 'NEW'
+  if (file?.type === 'web') return 'WEB'
+  const name = file?.name || ''
+  const value = name.includes('.') ? name.split('.').pop() : ''
+  return (value || 'FILE').toUpperCase().slice(0, 4)
+}
+function badgeKind(file) {
+  if (file?.type === 'blank') return 'blank'
+  if (file?.type === 'web') return 'web'
+  const ext = extension(file).toLocaleLowerCase()
+  if (ext === 'pdf') return 'pdf'
+  if (['xlsx', 'xls', 'csv', 'tsv', 'ods'].includes(ext)) return 'sheet'
+  if (['py', 'r', 'do', 'm', 'jl', 'js', 'ts', 'jsx', 'tsx', 'sh', 'zsh', 'sql', 'ipynb'].includes(ext)) return 'code'
+  if (['tex', 'bib', 'md', 'markdown', 'qmd', 'rmd'].includes(ext)) return 'tex'
+  if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp', 'tif', 'tiff'].includes(ext)) return 'img'
+  return 'other'
+}
+function cleanError(failure) {
+  return String(failure?.message || failure).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+}
+function hostOf(url) {
+  try { return new URL(url).hostname.replace(/^www\./, '') } catch { return '' }
+}
+function looksLikeUrl(value) {
+  const input = String(value || '').trim()
+  if (!input || /\s/.test(input)) return false
+  if (/^[a-z][a-z\d+.-]*:/i.test(input)) return true
+  if (/^(?:localhost|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?(?:[/?#]|$)/i.test(input)) return true
+  return /^[\w-]+(?:\.[\w-]+)+(?::\d+)?(?:[/?#]|$)/.test(input)
+}
+function resolveAddressInput(value) {
+  const input = String(value || '').trim()
+  if (!input) throw new Error('请输入网址')
+  if (looksLikeUrl(input)) return normalizeWebUrl(input)
+  const engines = browserSettings.value?.engines || []
+  const engine = engines.find(item => item.id === browserSettings.value?.searchEngine) || engines[0] || { url: 'https://www.google.com/search?q=%s' }
+  return engine.url.replace('%s', encodeURIComponent(input))
+}
+function showToast(message) {
+  toast.value = String(message || '')
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toast.value = '' }, 2400)
+}
+async function loadBrowserSettings() {
+  try { browserSettings.value = await window.electronAPI.browser.settings.get() } catch { /* 设置服务不可用时保留默认搜索引擎 */ }
+}
+async function loadChromeState() {
+  try {
+    chromeState.value = await window.electronAPI.browser.chrome.state()
+    ensureBookmarkRoots(chromeState.value.tree)
+  } catch { /* 没有导入过 Chrome 数据 */ }
+}
+function openSettings(tab = 'search') {
+  moreOpen.value = false
+  settingsDialog.value?.show(tab)
+}
+async function onSettingsSaved(next) {
+  if (next) browserSettings.value = next
+  else await loadBrowserSettings()
+}
+async function openHomepage() {
+  if (!homepage.value) return
+  moreOpen.value = false
+  await openChromeBookmark({ url: homepage.value, name: '主页' })
+}
+async function openChromeBookmark(item) {
+  try {
+    if (activeFile.value?.type === 'web') {
+      await window.electronAPI.browser.navigate({ projectId: props.projectId, key: activeFile.value.key, url: item.url })
+      store.updateWeb(props.projectId, activeFile.value.key, { url: item.url, title: item.name || item.url })
+    } else {
+      const result = await store.openWeb(props.projectId, item.url, '', paneScope.value)
+      if (result === 'limit') notice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个。`
+      else if (result === 'invalid') notice.value = '这个网址不能在工作台打开。'
+    }
+  } catch (failure) { notice.value = cleanError(failure) }
+}
+async function saveToLiterature() {
+  const file = activeFile.value
+  if (!file || file.type !== 'web' || savingLiterature.value) return
+  savingLiterature.value = true
+  notice.value = ''
+  try {
+    const result = await window.electronAPI.browser.saveLiterature(props.projectId, file.key)
+    const title = result?.item?.title || file.name
+    if (result?.duplicate) showToast(result.attached ? `文献库已有《${title}》，已补充 PDF` : `文献库已有《${title}》`)
+    else showToast(`已存入文献库《${title}》${result?.attached ? '（含 PDF）' : ''}`)
+  } catch (failure) {
+    notice.value = cleanError(failure)
+  } finally {
+    savingLiterature.value = false
+  }
+}
+function closeSavePopover() {
+  savePopover.value = { ...savePopover.value, open: false }
+}
+async function openSavePopover() {
+  const file = activeFile.value
+  if (!file || file.type !== 'web') return
+  if (savePopover.value.open && savePopover.value.key === file.key) { closeSavePopover(); return }
+  savePopover.value = { open: true, loading: true, error: '', meta: null, hasPdf: false, collections: [], collectionId: '', attachPdf: true, saving: false, key: file.key }
+  try {
+    const [preview, collections] = await Promise.all([
+      window.electronAPI.browser.previewLiterature(props.projectId, file.key),
+      window.electronAPI.listLiteratureCollections(props.projectId).catch(() => [])
+    ])
+    if (!savePopover.value.open || savePopover.value.key !== file.key) return
+    savePopover.value.meta = preview?.meta || null
+    savePopover.value.hasPdf = Boolean(preview?.hasPdf)
+    savePopover.value.collections = Array.isArray(collections) ? collections : []
+  } catch (failure) {
+    if (savePopover.value.open) savePopover.value.error = cleanError(failure)
+  } finally {
+    if (savePopover.value.open) savePopover.value.loading = false
+  }
+}
+async function confirmSavePopover() {
+  const pop = savePopover.value
+  if (!pop.meta || pop.saving) return
+  pop.saving = true
+  pop.error = ''
+  try {
+    const result = await window.electronAPI.browser.saveLiterature(props.projectId, pop.key, {
+      collectionId: pop.collectionId || undefined,
+      attachPdf: pop.attachPdf
+    })
+    const title = result?.item?.title || pop.meta.title
+    if (result?.duplicate) showToast(result.attached ? `文献库已有《${title}》，已补充 PDF` : `文献库已有《${title}》`)
+    else showToast(`已存入文献库《${title}》${result?.attached ? '（含 PDF）' : ''}`)
+    closeSavePopover()
+  } catch (failure) {
+    pop.error = cleanError(failure)
+    pop.saving = false
+  }
+}
+function toggleWebBookmark() {
+  const file = activeFile.value
+  if (!file || file.type !== 'web') return
+  const wasBookmarked = activeBookmarked.value
+  store.toggleBookmark(props.projectId, file)
+  showToast(wasBookmarked ? '已取消收藏' : '已收藏此页')
+}
+function onBrowserAction(payload) {
+  if (!props.visible) return
+  if (!payload || Number(payload.projectId) !== props.projectId) return
+  const file = files.value.find(item => item.key === payload.key)
+  if (!file) return
+  if (payload.action === 'address') { addressInput.value?.focus(); addressInput.value?.select(); return }
+  if (payload.action === 'new-tab') { newTab(); return }
+  if (payload.action === 'close-tab') { closeFile(file.key); return }
+  if (payload.action === 'bookmarks') {
+    bookmarksOpen.value = !bookmarksOpen.value
+    return
+  }
+  if (file.key !== state.value.active) return
+  if (payload.action === 'bookmark') toggleWebBookmark()
+  else if (payload.action === 'save-literature') saveToLiterature()
+}
+function onBrowserQuote(payload) {
+  if (!props.visible || !payload || Number(payload.projectId) !== props.projectId) return
+  const scope = payload.scope === 'clone' ? 'clone' : 'main'
+  if (scope !== paneScope.value) return
+  const file = files.value.find(item => item.key === payload.key)
+  if (!file || file.type !== 'web') return
+  const text = buildQuoteMessage({
+    text: payload.text,
+    source: { kind: 'web', title: payload.title || file.name || '', url: payload.url || file.url || '' }
+  })
+  if (!text) return
+  const accepted = window.dispatchEvent(new CustomEvent(QUOTE_CHAT_EVENT, {
+    detail: { projectId: props.projectId, paneKey: paneScope.value, text },
+    cancelable: true
+  }))
+  if (!accepted) showToast('请先在另一侧打开 AI 对话')
+}
+
+function assetRef(asset) {
+  return { type: 'asset', assetId: asset.id, name: asset.name, kind: asset.kind, path: asset.path }
+}
+function literatureRef(item) {
+  return { type: 'literature', itemId: item.id, attachmentId: item.attachment_id || 0, name: item.attachment_name, kind: badgeKind({ name: item.attachment_name }), path: item.attachment_path }
+}
+function expandLiteratureAttachments(item) {
+  const list = Array.isArray(item.attachments) && item.attachments.length
+    ? item.attachments
+    : [{ id: 0, path: item.attachment_path, name: item.attachment_name }]
+  return list.map(attachment => ({ ...item, attachment_id: attachment.id || 0, attachment_name: attachment.name, attachment_path: attachment.path }))
+}
+
+async function addFile(file) {
+  const result = await store.open(props.projectId, file, paneScope.value)
+  if (result === 'limit') { pickerNotice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个。`; return }
+  if (result === 'invalid') { pickerNotice.value = '这个文件不能在工作台打开。'; return }
+  pickerNotice.value = ''
+  if (picker.value?.open) picker.value.close()
+}
+function openPdfTools() {
+  pdfNotice.value = ''
+  pdfTools.value?.open()
+}
+function onPdfSaved(result) {
+  if (result?.output) pdfNotice.value = `PDF 副本已保存到 ${result.output}`
+}
+function activate(key) {
+  store.activate(props.projectId, key, paneScope.value)
+}
+function closeFile(key) {
+  const file = files.value.find(item => item.key === key)
+  if (file?.type === 'web') {
+    window.electronAPI.browser.close({ projectId: props.projectId, key }).catch(failure => { notice.value = cleanError(failure) })
+    delete webStates.value[key]
+  }
+  store.close(props.projectId, key, paneScope.value)
+  notice.value = ''
+}
+function closeAll() {
+  window.electronAPI.browser.closeProject(props.projectId).catch(failure => { notice.value = cleanError(failure) })
+  webStates.value = {}
+  store.closeAll(props.projectId)
+  moreOpen.value = false
+  notice.value = ''
+}
+function reloadActive() {
+  if (!activeFile.value || activeFile.value.type === 'blank') return
+  if (activeFile.value.type === 'web') {
+    const action = activeWebState.value?.loading ? 'stop' : 'reload'
+    window.electronAPI.browser.action({ projectId: props.projectId, key: activeFile.value.key, action }).catch(failure => { notice.value = cleanError(failure) })
+  } else {
+    reloadTokens.value = { ...reloadTokens.value, [activeFile.value.key]: (reloadTokens.value[activeFile.value.key] || 0) + 1 }
+  }
+  moreOpen.value = false
+}
+function goBack() {
+  if (activeFile.value?.type === 'web') window.electronAPI.browser.action({ projectId: props.projectId, key: activeFile.value.key, action: 'back' }).catch(failure => { notice.value = cleanError(failure) })
+  else store.back(props.projectId, paneScope.value)
+  moreOpen.value = false
+}
+function goForward() {
+  if (activeFile.value?.type === 'web') window.electronAPI.browser.action({ projectId: props.projectId, key: activeFile.value.key, action: 'forward' }).catch(failure => { notice.value = cleanError(failure) })
+  else store.forward(props.projectId, paneScope.value)
+  moreOpen.value = false
+}
+function backToProject() {
+  router.push({ name: 'Project', params: { id: props.projectId, section: 'assets' } })
+}
+function toggleBookmark() {
+  if (!activeFile.value || activeFile.value.type === 'blank') return
+  store.toggleBookmark(props.projectId, activeFile.value)
+}
+async function newTab() {
+  const result = await store.newTab(props.projectId, paneScope.value)
+  if (result === 'limit') { notice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个。`; return }
+  addressDraft.value = ''
+  await nextTick()
+  addressInput.value?.focus()
+}
+async function openAddress() {
+  if (!activeFile.value || !['blank', 'web'].includes(activeFile.value.type)) return
+  notice.value = ''
+  try {
+    const url = resolveAddressInput(addressDraft.value)
+    if (activeFile.value.type === 'blank') {
+      const result = await store.openWeb(props.projectId, url, '', paneScope.value)
+      if (result === 'limit') notice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个。`
+      if (result === 'invalid') notice.value = '这个网址不能在工作台打开。'
+    } else {
+      await window.electronAPI.browser.navigate({ projectId: props.projectId, key: activeFile.value.key, url })
+      store.updateWeb(props.projectId, activeFile.value.key, { url })
+    }
+  } catch (failure) {
+    notice.value = cleanError(failure)
+  }
+}
+function onAddressInput() {
+  addressActiveIndex.value = -1
+}
+function highlightSuggestion(offset) {
+  const suggestions = addressSuggestions.value
+  if (!suggestions.length) return
+  addressActiveIndex.value = (addressActiveIndex.value + offset + suggestions.length) % suggestions.length
+  addressDraft.value = suggestions[addressActiveIndex.value].url
+}
+function onAddressEnter(event) {
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  const suggestion = addressSuggestions.value[addressActiveIndex.value]
+  if (suggestion) addressDraft.value = suggestion.url
+  addressActiveIndex.value = -1
+  openAddress()
+}
+function openHistory() {
+  moreOpen.value = false
+  historyOpen.value = true
+  historyDialog.value?.showModal()
+}
+function clearHistory() {
+  if (!window.confirm('清空此项目的全部网页历史？收藏和登录状态不会受影响。')) return
+  store.clearWebHistory(props.projectId)
+}
+async function openHistoryEntry(entry) {
+  const current = activeFile.value
+  historyDialog.value?.close()
+  try {
+    if (current?.type === 'web') {
+      await window.electronAPI.browser.navigate({ projectId: props.projectId, key: current.key, url: entry.url })
+      store.updateWeb(props.projectId, current.key, { url: entry.url, title: entry.title })
+    } else {
+      const result = await store.openWeb(props.projectId, entry.url, '', paneScope.value)
+      if (result === 'limit') notice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个。`
+    }
+  } catch (failure) {
+    notice.value = cleanError(failure)
+  }
+}
+function reorderWorkbenchTabs(keys) {
+  store.reorder(props.projectId, keys)
+  return nextTick()
+}
+async function openBookmark(file) {
+  const result = await store.open(props.projectId, file, paneScope.value)
+  if (file.type === 'web' && result === 'existing') {
+    await window.electronAPI.browser.navigate({ projectId: props.projectId, key: file.key, url: file.url }).catch(() => {})
+  }
+}
+async function systemAction(mode) {
+  if (!activeFile.value) return
+  notice.value = ''
+  try {
+    if (activeFile.value.type === 'web') {
+      if (mode === 'open') await window.electronAPI.browser.openExternal(activeFile.value.url)
+    } else if (activeFile.value.type === 'asset') await window.electronAPI.openAsset(props.projectId, activeFile.value.assetId, mode)
+    else await window.electronAPI.openLiteratureAttachment(props.projectId, activeFile.value.itemId, mode, activeFile.value.attachmentId)
+  } catch (failure) {
+    notice.value = cleanError(failure)
+  }
+}
+
+async function openPicker() {
+  pickerNotice.value = ''
+  pickerError.value = ''
+  pickerSearch.value = ''
+  picker.value.showModal()
+  if (pickerLoaded.value) return
+  pickerLoading.value = true
+  try {
+    const [tree, literature] = await Promise.all([window.electronAPI.getTree(props.projectId), window.electronAPI.listLiterature(props.projectId)])
+    pickerAssets.value = tree.assets || []
+    pickerLiterature.value = (literature || []).filter(item => item.attachment_name).flatMap(expandLiteratureAttachments)
+    pickerLoaded.value = true
+  } catch (failure) {
+    pickerError.value = errorMessage(failure)
+  } finally {
+    pickerLoading.value = false
+  }
+}
+
+function onDocumentClick(event) {
+  if (!event.target.closest('.wb-more-wrap')) moreOpen.value = false
+  if (!event.target.closest('.wb-address-menu')) addressMenu.value.visible = false
+  if (autoChrome.value && chromeRevealed.value && event.target instanceof Element) {
+    if (!event.target.closest('a, button, input, select, textarea, label, summary, [role="tab"], [role="button"], [role="menuitem"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])')) hideChrome()
+  }
+}
+function openAddressMenu(event) {
+  if (!activeFile.value) return
+  addressMenuTarget = event.target
+  addressMenu.value = {
+    visible: true,
+    x: Math.max(6, Math.min(event.clientX, window.innerWidth - 232)),
+    y: Math.max(6, Math.min(event.clientY, window.innerHeight - 168))
+  }
+}
+function closeAddressMenu() {
+  addressMenu.value.visible = false
+}
+function selectedAddressText() {
+  const target = addressMenuTarget
+  if (target && typeof target.selectionStart === 'number' && target.selectionStart !== target.selectionEnd) {
+    return String(target.value || '').slice(target.selectionStart, target.selectionEnd)
+  }
+  return String(window.getSelection?.() || '').trim()
+}
+async function writeAddressClipboard(text) {
+  closeAddressMenu()
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    notice.value = '已复制'
+    clearTimeout(copyNoticeTimer)
+    copyNoticeTimer = setTimeout(() => { if (notice.value === '已复制') notice.value = '' }, 1200)
+  } catch (failure) {
+    notice.value = cleanError(failure)
+  }
+}
+function copyAddress() {
+  const text = selectedAddressText() || (activeFile.value?.type === 'web' ? activeFile.value.url : displayPath.value)
+  writeAddressClipboard(text)
+}
+function copyFullAddress() {
+  writeAddressClipboard(activeFile.value?.type === 'web' ? activeFile.value.url : displayPath.value)
+}
+function copyAddressFileName() {
+  writeAddressClipboard(activeFile.value?.name || '')
+}
+function revealAddress() {
+  closeAddressMenu()
+  systemAction('reveal')
+}
+function onAddressKeydown(event) {
+  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'c') return
+  const target = event.target
+  if (target.selectionStart !== target.selectionEnd) return
+  event.preventDefault()
+  writeAddressClipboard(target.value)
+}
+function isUsefulHistoryUrl(url) {
+  const value = String(url || '')
+  if (!value || value.length > 500) return false
+  return !/^(?:https?:\/\/)?(?:accounts|consent)\.google\.com|\/sorry\/index|\/signin(?:\/|\?|$)/i.test(value)
+}
+function visibleWorkbenchCount() {
+  return [...document.querySelectorAll('.bp-workbench')].filter(node => node.offsetParent !== null).length
+}
+function handlePaneZoomShortcut(event) {
+  if (!props.visible || event.altKey || !(event.metaKey || event.ctrlKey)) return false
+  if (activeFile.value?.type !== 'web') return false
+  const key = event.code === 'NumpadAdd' ? '+' : event.code === 'NumpadSubtract' ? '-' : event.code === 'Numpad0' ? '0' : event.key
+  const action = key === '=' || key === '+' ? 'zoom-in' : key === '-' || key === '_' ? 'zoom-out' : key === '0' ? 'zoom-reset' : ''
+  if (!action) return false
+  const root = workbenchRoot.value
+  const inside = Boolean(root && (root.contains(event.target) || (document.activeElement instanceof Node && root.contains(document.activeElement))))
+  if (!inside && visibleWorkbenchCount() > 1) return false
+  event.preventDefault()
+  window.electronAPI.browser.action({ projectId: props.projectId, key: activeFile.value.key, action }).catch(failure => { notice.value = cleanError(failure) })
+  return true
+}
+function onWorkbenchKeydown(event) {
+  if (!props.visible) return
+  if (handlePaneZoomShortcut(event)) return
+  if (event.key !== 'F5' || event.altKey || event.ctrlKey || event.metaKey) return
+  event.preventDefault()
+  reloadActive()
+}
+function onBrowserState(payload) {
+  if (payload.projectId !== props.projectId) return
+  webStates.value[payload.key] = payload
+  store.updateWeb(props.projectId, payload.key, { url: payload.url, title: payload.title })
+  if (isUsefulHistoryUrl(payload.url)) store.recordWebHistory(props.projectId, payload.key, payload)
+  if (payload.key === state.value.active && payload.error) notice.value = payload.error
+}
+
+onMounted(() => {
+  store.ensure(props.projectId).then(() => { if (paneScope.value === 'clone') store.ensureClone(props.projectId) }).catch(failure => { notice.value = errorMessage(failure) })
+  loadBrowserSettings()
+  loadChromeState()
+  unsubscribeBrowserState = window.electronAPI.browser.onState(onBrowserState)
+  unsubscribeBrowserNotice = window.electronAPI.browser.onNotice(message => {
+    if (/^缩放 /.test(String(message || ''))) showToast(message)
+    else notice.value = message
+  })
+  unsubscribeBrowserAction = window.electronAPI.browser.onAction(onBrowserAction)
+  unsubscribeBrowserQuote = window.electronAPI.browser.onQuote?.(onBrowserQuote) || null
+  unsubscribeChromeState = window.electronAPI.browser.onChromeState(state => {
+    chromeState.value = state
+    ensureBookmarkRoots(state.tree)
+  })
+  document.addEventListener('click', onDocumentClick)
+  window.addEventListener('keydown', onWorkbenchKeydown)
+  window.addEventListener('bp:reveal-workbench-chrome', onRevealWorkbenchChrome)
+  tabDrag = createFloatingTabDrag(tablistEl.value, {
+    itemSelector: '.wb-chrome-tab',
+    ignoreSelector: '.wb-chrome-close',
+    accent: '#2e6e8e',
+    onReorder: reorderWorkbenchTabs
+  })
+
+})
+onUnmounted(() => {
+  tabDrag?.destroy()
+  tabDrag = null
+  clearChromeHideTimer()
+  unsubscribeBrowserState?.()
+  unsubscribeBrowserNotice?.()
+  unsubscribeBrowserAction?.()
+  unsubscribeBrowserQuote?.()
+  unsubscribeChromeState?.()
+  clearTimeout(toastTimer)
+  document.removeEventListener('click', onDocumentClick)
+  window.removeEventListener('keydown', onWorkbenchKeydown)
+  window.removeEventListener('bp:reveal-workbench-chrome', onRevealWorkbenchChrome)
+})
+watch(() => props.projectId, id => {
+  notice.value = ''
+  closeSavePopover()
+  historyDialog.value?.close()
+  historyOpen.value = false
+  webStates.value = {}
+  pickerLoaded.value = false
+  store.ensure(id).then(() => { if (paneScope.value === 'clone') store.ensureClone(id) }).catch(failure => { notice.value = errorMessage(failure) })
+})
+watch(() => [activeFile.value?.key, activeFile.value?.url], () => {
+  addressDraft.value = activeFile.value?.type === 'web' ? activeFile.value.url : ''
+}, { immediate: true })
+watch(() => [activeFile.value?.key, activeFile.value?.type], () => {
+  bookmarksOpen.value = activeFile.value?.type === 'blank'
+}, { immediate: true })
+watch(activeFile, async file => {
+  const token = ++pathToken.value
+  resolvedPath.value = ''
+  if (!file || ['blank', 'web'].includes(file.type) || !window.electronAPI?.resolveWorkbenchFile) return
+  try {
+    const ref = { type: file.type, assetId: file.assetId, itemId: file.itemId, attachmentId: file.attachmentId }
+    const resolved = await window.electronAPI.resolveWorkbenchFile(props.projectId, ref)
+    if (token === pathToken.value && resolved?.path) resolvedPath.value = resolved.path
+  } catch { /* 来源暂时不可用时退回存储中的相对路径 */ }
+}, { immediate: true })
+</script>
+
+<template>
+  <div ref="workbenchRoot" class="bp-workbench wb-chrome" :class="{ 'is-auto-chrome': autoChrome, 'chrome-revealed': chromeRevealed }">
+    <div class="wb-chrome-head" @mouseenter="cancelHideChrome" @mouseleave="scheduleHideChrome" @focusin="cancelHideChrome" @focusout="scheduleHideChrome">
+    <div class="wb-chrome-tabs">
+      <div ref="tablistEl" class="wb-chrome-tablist" role="tablist" aria-label="工作台文件">
+        <div v-for="file in files" :key="file.key" class="wb-chrome-tab" :class="{ active: file.key === state.active }" role="tab" tabindex="0" :aria-selected="file.key === state.active" :title="file.name" :data-drag-key="file.key" @click="activate(file.key)" @keydown.enter="activate(file.key)">
+          <span class="wb-chrome-favicon" :data-kind="badgeKind(file)" aria-hidden="true">
+            <svg v-if="file.type === 'blank' || file.type === 'web'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.1 2.2 3.2 5 3.2 8s-1.1 5.8-3.2 8c-2.1-2.2-3.2-5-3.2-8S9.9 6.2 12 4Z"/></svg>
+            <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg>
+          </span>
+          <span class="wb-chrome-name">{{ file.name }}</span>
+          <button type="button" class="wb-chrome-close" :aria-label="`关闭 ${file.name}`" @click.stop="closeFile(file.key)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18"/></svg>
+          </button>
+        </div>
+      </div>
+      <button type="button" class="wb-chrome-add" title="新建标签页" aria-label="新建标签页" @click.stop="newTab">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+    </div>
+
+    <div class="wb-chrome-toolbar">
+      <div class="wb-chrome-nav">
+        <button type="button" class="wb-chrome-icon" title="后退" aria-label="后退" :disabled="!canBack" @click="goBack"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5m6-6-6 6 6 6"/></svg></button>
+        <button type="button" class="wb-chrome-icon" title="前进" aria-label="前进" :disabled="!canForward" @click="goForward"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+        <button type="button" class="wb-chrome-icon" :class="{ loading: activeWebState?.loading }" :title="activeWebState?.loading ? '停止加载' : '重新加载'" :aria-label="activeWebState?.loading ? '停止加载' : '重新加载'" :disabled="!activeFile || activeFile.type === 'blank'" @click="reloadActive"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg></button>
+        <button type="button" class="wb-chrome-icon" title="返回项目文件" aria-label="返回项目文件" @click="backToProject"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5"/><path d="M6 9.5V20h12V9.5"/><path d="M10 20v-5h4v5"/></svg></button>
+      </div>
+      <div class="wb-chrome-omnibox">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
+        <template v-if="activeFile && ['blank', 'web'].includes(activeFile.type)">
+          <label class="wb-chrome-address-label" :for="addressInputId">网址</label>
+          <input :id="addressInputId" ref="addressInput" v-model="addressDraft" class="wb-chrome-address" type="text" name="web-address" inputmode="url" enterkeyhint="go" autocorrect="off" autocapitalize="none" spellcheck="false" autocomplete="off" :list="addressListId" :placeholder="searchPlaceholder" @input="onAddressInput" @keydown.down.prevent="highlightSuggestion(1)" @keydown.up.prevent="highlightSuggestion(-1)" @keydown.enter="onAddressEnter" @keydown="onAddressKeydown" @contextmenu.prevent="openAddressMenu">
+          <datalist :id="addressListId">
+            <option v-for="suggestion in addressSuggestions" :key="suggestion.url" :value="suggestion.url" :label="suggestion.title"></option>
+          </datalist>
+        </template>
+        <input v-else-if="activeFile" :value="displayPath" class="wb-chrome-address wb-chrome-address-path" type="text" readonly :title="displayPath" aria-label="当前文件路径" @focus="$event.target.select()" @keydown="onAddressKeydown" @contextmenu.prevent="openAddressMenu">
+        <span v-else :title="displayPath">{{ displayPath }}</span>
+        <button v-if="activeFile && ['asset', 'literature'].includes(activeFile.type) && /\.pdf$/i.test(activeFile.name)" type="button" class="wb-chrome-icon" title="编辑 PDF：标注、页面整理、导出、OCR" aria-label="编辑 PDF" @click="openPdfTools">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.6 19.4l1.1-4.1L15.8 5.2a2.05 2.05 0 0 1 2.9 0l.1.1a2.05 2.05 0 0 1 0 2.9L8.7 18.3z"/><path d="M14.3 6.7l3 3"/></svg>
+        </button>
+        <span class="wb-chrome-omnibox-divider" aria-hidden="true"></span>
+        <button type="button" class="wb-chrome-icon star" :class="{ on: activeBookmarked }" title="收藏当前文件" aria-label="收藏当前文件" :aria-pressed="activeBookmarked" :disabled="!activeFile || activeFile.type === 'blank'" @click="toggleBookmark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m12 4 2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4L4.2 9.7l5.4-.8Z"/></svg></button>
+        <button type="button" class="wb-chrome-icon wb-bookmarks-toggle" :class="{ on: bookmarksOpen }" :title="bookmarksOpen ? '隐藏收藏' : '显示收藏'" aria-label="收藏" :aria-pressed="bookmarksOpen" :disabled="!bookmarkTotal" @click="bookmarksOpen = !bookmarksOpen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M7 4.5h10a1 1 0 0 1 1 1V19l-6-3.6L6 19V5.5a1 1 0 0 1 1-1Z"/><path d="m9.5 9.5 2.5 2.5 2.5-2.5" stroke-linecap="round"/></svg></button>
+      </div>
+      <div class="wb-chrome-actions">
+        <button v-if="activeFile?.type === 'web'" type="button" class="wb-chrome-icon" :disabled="savingLiterature" title="保存到文献库（⌘⇧S）" aria-label="保存到文献库" @click="openSavePopover" data-save-literature><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6H2v14a2 2 0 0 0 2 2h14v-2H4V6Zm16-4H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm-1 9h-4v4h-2v-4H9V9h4V5h2v4h4v2Z"/></svg></button>
+        <button type="button" class="wb-chrome-icon" title="在 Finder 中显示" aria-label="在 Finder 中显示" :disabled="!activeFile || !['asset', 'literature'].includes(activeFile.type)" @click="systemAction('reveal')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
+        <button type="button" class="wb-chrome-icon" :title="activeFile?.type === 'web' ? '在 Google Chrome 中打开' : '用系统应用打开'" :aria-label="activeFile?.type === 'web' ? '在 Google Chrome 中打开' : '用系统应用打开'" :disabled="!activeFile || activeFile.type === 'blank'" @click="systemAction('open')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 4h6v6M20 4l-8 8M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></button>
+        <button type="button" class="wb-chrome-icon" title="浏览器设置" aria-label="浏览器设置" @click="openSettings('search')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.36.48.6.87.6H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg></button>
+        <div class="wb-more-wrap">
+          <button type="button" class="wb-chrome-icon" title="更多" aria-label="更多" @click.stop="moreOpen = !moreOpen"><svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg></button>
+          <div v-if="moreOpen" class="wb-more-menu" @click.stop>
+            <button type="button" @click="openHistory">网页历史</button>
+            <button type="button" @click="openSettings('search')">浏览器设置…</button>
+            <button type="button" @click="openSettings('chrome')">Chrome 收藏夹与设置…</button>
+            <button v-if="homepage" type="button" @click="openHomepage">打开主页</button>
+            <button type="button" :disabled="!activeFile || activeFile.type === 'blank'" @click="reloadActive">重新加载</button>
+            <button type="button" :disabled="!files.length" @click="closeAll">关闭全部标签</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    </div>
+
+    <div v-if="autoChrome && !chromeRevealed" class="wb-auto-chrome-trigger" aria-hidden="true" @mouseenter="revealChrome"></div>
+
+    <p v-if="notice" class="bp-error wb-browser-notice" role="alert">{{ notice }}</p>
+    <p v-if="toast" class="wb-browser-toast" role="status">{{ toast }}</p>
+
+    <div v-if="bookmarksOpen && bookmarkTotal" class="wb-bookmarks-panel">
+      <header class="wb-bookmarks-head">
+        <span class="wb-bookmarks-title">收藏</span>
+        <input v-model="bookmarkSearch" type="search" class="wb-chromebooks-search" placeholder="搜索本地与 Chrome 收藏" aria-label="搜索收藏">
+        <button type="button" class="wb-chromebooks-settings" @click="openSettings('chrome')">Chrome 设置</button>
+      </header>
+      <div class="wb-bookmarks-body">
+        <section v-if="filteredLocalBookmarks.length" class="wb-bookmarks-section">
+          <h3 class="wb-bookmarks-sect">本地收藏 <small>{{ filteredLocalBookmarks.length }}</small></h3>
+          <div class="wb-bookmarks-local">
+            <button v-for="file in filteredLocalBookmarks" :key="file.key" type="button" class="wb-bookmark-chip" :title="file.name" @click="openBookmark(file)">
+              <span class="wb-chrome-badge" :data-kind="badgeKind(file)">{{ extension(file) }}</span>{{ file.name }}
+            </button>
+          </div>
+        </section>
+        <section v-if="bookmarkRows.length" class="wb-bookmarks-section">
+          <h3 class="wb-bookmarks-sect">Chrome 收藏 <small>{{ chromeBookmarks.length }}</small><em v-if="chromeState.profile">{{ chromeState.profile }}</em></h3>
+          <div class="wb-bookmarks-tree">
+            <template v-for="row in bookmarkRows" :key="row.key">
+              <button v-if="row.type === 'folder'" type="button" class="wb-bookmarks-folder" :style="{ paddingLeft: `${8 + row.depth * 16}px` }" :aria-expanded="isBookmarkFolderOpen(row.path)" @click="toggleBookmarkFolder(row.path)">
+                <svg class="wb-bookmarks-chev" :class="{ open: isBookmarkFolderOpen(row.path) }" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                <span class="wb-bookmarks-folder-name">{{ row.node.name }}</span>
+                <small>{{ countFolder(row.node) }}</small>
+              </button>
+              <button v-else type="button" class="wb-bookmarks-row" :style="{ paddingLeft: `${8 + row.depth * 16}px` }" :title="row.item.url" @click="openChromeBookmark(row.item)">
+                <span class="wb-chromebooks-dot" aria-hidden="true">{{ (row.item.name || hostOf(row.item.url)).slice(0, 1).toUpperCase() }}</span>
+                <span class="wb-chromebooks-copy"><strong>{{ row.item.name }}</strong><small>{{ row.item.folder }} · {{ hostOf(row.item.url) }}</small></span>
+              </button>
+            </template>
+          </div>
+        </section>
+        <p v-if="!filteredLocalBookmarks.length && !bookmarkRows.length" class="wb-chromebooks-empty">没有匹配的收藏</p>
+      </div>
+      <footer class="wb-chromebooks-foot">本地 {{ bookmarks.length }} 个<span v-if="chromeBookmarks.length"> · Chrome「{{ chromeState.profile }}」{{ chromeBookmarks.length }} 个 · 自动单向同步</span><span v-else> · 可在 Chrome 设置中导入收藏夹</span></footer>
+    </div>
+
+    <div v-if="savePopover.open" class="wb-save-bar">
+      <header class="wb-save-head">
+        <span>保存到文献库</span>
+        <button type="button" aria-label="关闭" @click="closeSavePopover">×</button>
+      </header>
+      <div v-if="savePopover.loading" class="wb-save-loading">正在读取页面信息…</div>
+      <div v-else-if="savePopover.error" class="wb-save-error">{{ savePopover.error }}</div>
+      <template v-else-if="savePopover.meta">
+        <div class="wb-save-preview">
+          <span class="wb-save-kind">{{ savePopover.meta.journal ? '期刊文章' : '网页' }}</span>
+          <div class="wb-save-copy">
+            <strong>{{ savePopover.meta.title }}</strong>
+            <small v-if="savePopover.meta.authors">{{ savePopover.meta.authors }}</small>
+            <small>{{ [savePopover.meta.year, savePopover.meta.journal].filter(Boolean).join(' · ') || hostOf(savePopover.meta.url) }}</small>
+            <small v-if="savePopover.meta.doi" class="wb-save-doi">DOI {{ savePopover.meta.doi }}</small>
+          </div>
+        </div>
+        <label v-if="savePopover.collections.length" class="wb-save-field">
+          <span>分类</span>
+          <select v-model="savePopover.collectionId">
+            <option value="">不分类</option>
+            <option v-for="collection in savePopover.collections" :key="collection.id" :value="String(collection.id)">{{ collection.name }}</option>
+          </select>
+        </label>
+        <label v-if="savePopover.hasPdf" class="wb-save-check"><input v-model="savePopover.attachPdf" type="checkbox"> 同时保存 PDF 附件</label>
+        <footer class="wb-save-actions">
+          <button type="button" class="wb-save-cancel" @click="closeSavePopover">取消</button>
+          <button type="button" class="wb-save-ok" :disabled="savePopover.saving" @click="confirmSavePopover">{{ savePopover.saving ? '保存中…' : '保存到文献库' }}</button>
+        </footer>
+      </template>
+    </div>
+
+    <div class="wb-chrome-body" :class="{ 'is-under-auto-chrome': autoChrome && chromeRevealed && activeFile?.type === 'web', 'is-web-collapsed': autoChrome && !chromeRevealed && activeFile?.type === 'web' }">
+      <div v-if="!files.length" class="wb-chrome-empty">
+        <div>
+          <h2>还没有打开内容</h2>
+          <button type="button" class="bm-btn bm-btn-primary" @click="openPicker">＋ 打开第一个文件</button>
+          <button type="button" class="bm-btn bm-btn-ghost" @click="newTab">新建网页标签</button>
+        </div>
+      </div>
+      <div v-else-if="activeFile?.type === 'blank'" class="wb-blank-page">
+        <div class="wb-blank-inner">
+          <p class="bp-eyebrow">新标签页</p>
+          <h2>从这里打开文件或网页</h2>
+          <button type="button" class="bm-btn bm-btn-primary" @click="openPicker">打开文件</button>
+          <button type="button" class="bm-btn bm-btn-ghost" @click="addressInput?.focus()">输入网址</button>
+        </div>
+      </div>
+      <BrowserPane v-if="activeFile?.type === 'web'" :key="activeFile.key" :project-id="projectId" :file="activeFile" :pane-key="paneKey" :visible="visible && !historyOpen" :paused="browserPaused" @error="notice = $event" />
+      <KeepAlive v-else-if="activeFile && activeFile.type !== 'blank'" :max="MAX_WORKBENCH_FILES">
+        <WorkbenchPane :key="activeFile.key" :project-id="projectId" :file="activeFile" :pane-key="paneKey" chrome :reload-token="reloadTokens[activeFile.key] || 0" @close="closeFile" />
+      </KeepAlive>
+    </div>
+
+    <PdfToolsDialog v-if="activeFile && ['asset', 'literature'].includes(activeFile.type)" ref="pdfTools" :project-id="projectId" :file-ref="activeFile.type === 'asset' ? { type: 'asset', assetId: activeFile.assetId } : { type: 'literature', itemId: activeFile.itemId, attachmentId: activeFile.attachmentId }" :name="activeFile.name" @saved="onPdfSaved" />
+
+    <dialog ref="historyDialog" class="bm-modal bp-dialog wb-history" aria-labelledby="wb-history-title" @close="historyOpen = false">
+      <header class="bm-modal-header"><h2 id="wb-history-title">项目网页历史</h2><button type="button" class="bm-modal-close" aria-label="关闭" @click="historyDialog.close()">×</button></header>
+      <div v-if="!webHistory.length" class="bp-empty">还没有网页访问记录</div>
+      <ol v-else class="wb-history-list">
+        <li v-for="entry in webHistory" :key="entry.url">
+          <button type="button" @click="openHistoryEntry(entry)">
+            <strong>{{ entry.title }}</strong>
+            <small>{{ entry.url }}</small>
+            <time :datetime="new Date(entry.lastVisitedAt).toISOString()">{{ dateTime(entry.lastVisitedAt) }} · {{ entry.visitCount }} 次</time>
+          </button>
+        </li>
+      </ol>
+      <footer class="bm-modal-footer"><span class="wb-history-note">仅当前项目 · 最多 200 条</span><button type="button" class="bm-btn bm-btn-ghost" :disabled="!webHistory.length" @click="clearHistory">清空历史</button><button type="button" class="bm-btn bm-btn-ghost" @click="historyDialog.close()">关闭</button></footer>
+    </dialog>
+
+    <dialog ref="picker" class="bm-modal bp-dialog wb-picker" aria-labelledby="wb-picker-title">
+      <header class="bm-modal-header"><h2 id="wb-picker-title">打开文件到工作台</h2><button type="button" class="bm-modal-close" aria-label="关闭" @click="picker.close()">×</button></header>
+      <div class="wb-picker-search"><input v-model="pickerSearch" type="search" class="bm-form-control" placeholder="搜索项目文件或文献附件" aria-label="搜索文件" autofocus></div>
+      <p v-if="pickerNotice" class="bp-notice wb-picker-notice" role="status">{{ pickerNotice }}</p>
+      <div v-if="pickerLoading" class="bp-empty">正在读取项目文件…</div>
+      <div v-else-if="pickerError" class="bp-error wb-picker-notice">{{ pickerError }}</div>
+      <div v-else class="wb-picker-body">
+        <section><h3>项目文件 <span>{{ pickerAssets.length }}</span></h3><button v-for="asset in filteredAssets" :key="asset.id" type="button" class="wb-picker-row" @click="addFile(assetRef(asset))"><span class="wb-picker-ext">{{ (asset.name.split('.').pop() || 'FILE').slice(0, 4).toUpperCase() }}</span><span><strong>{{ asset.name }}</strong><small>{{ asset.path }} · {{ asset.source_name }}</small></span></button><p v-if="!filteredAssets.length" class="bp-empty-text">没有匹配的项目文件</p></section>
+        <section><h3>文献附件 <span>{{ pickerLiterature.length }}</span></h3><button v-for="item in filteredLiterature" :key="item.id" type="button" class="wb-picker-row" @click="addFile(literatureRef(item))"><span class="wb-picker-ext">{{ extension({ name: item.attachment_name }) }}</span><span><strong>{{ item.attachment_name }}</strong><small>{{ item.title }}</small></span></button><p v-if="!filteredLiterature.length" class="bp-empty-text">还没有带附件的文献</p></section>
+      </div>
+      <footer class="bm-modal-footer"><button type="button" class="bm-btn bm-btn-ghost" @click="picker.close()">关闭</button></footer>
+    </dialog>
+
+    <div v-if="addressMenu.visible" class="wb-address-menu bp-cmenu" :style="{ left: `${addressMenu.x}px`, top: `${addressMenu.y}px` }" role="menu" @click.stop @contextmenu.prevent>
+      <button type="button" @click="copyAddress">复制<span class="wb-address-menu-key">⌘C</span></button>
+      <button v-if="activeFile" type="button" @click="copyFullAddress">{{ activeFile.type === 'web' ? '复制网址' : '复制完整路径' }}</button>
+      <button v-if="activeFile && activeFile.type !== 'web'" type="button" @click="copyAddressFileName">复制文件名</button>
+      <template v-if="activeFile && ['asset', 'literature'].includes(activeFile.type)">
+        <span class="wb-address-menu-sep" aria-hidden="true"></span>
+        <button type="button" @click="revealAddress">在 Finder 中显示</button>
+      </template>
+    </div>
+
+    <BrowserSettingsDialog ref="settingsDialog" @saved="onSettingsSaved" @open="settingsOpen = true" @close="settingsOpen = false" />
+  </div>
+</template>
+
+
+<style scoped>
+.bp-workbench { position: relative; }
+.wb-chrome-head { display: flex; flex-direction: column; flex: none; min-width: 0; }
+.bp-workbench.is-auto-chrome .wb-chrome-head {
+  position: absolute; top: 0; left: 0; right: 0; z-index: 30;
+  transform: translateY(-100%); opacity: 0; pointer-events: none;
+  transition: transform 220ms cubic-bezier(.22, 1, .36, 1), opacity 140ms ease;
+  box-shadow: 0 10px 24px rgb(0 0 0 / .12);
+}
+.bp-workbench.is-auto-chrome.chrome-revealed .wb-chrome-head { transform: translateY(0); opacity: 1; pointer-events: auto; }
+.wb-auto-chrome-trigger { position: absolute; top: 0; left: 0; right: 0; height: 10px; z-index: 31; }
+.wb-chrome-body.is-under-auto-chrome { padding-top: 88px; }
+.wb-chrome-body.is-web-collapsed { padding-top: 24px; }
+@media (prefers-reduced-motion: reduce) { .bp-workbench.is-auto-chrome .wb-chrome-head { transition: none; } }
+</style>

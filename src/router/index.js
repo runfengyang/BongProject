@@ -1,0 +1,41 @@
+import { createRouter, createWebHashHistory } from 'vue-router'
+import ProjectOverviewView from '../views/ProjectOverviewView.vue'
+import ProjectWorkspaceView from '../views/ProjectWorkspaceView.vue'
+import PaperWatchView from '../paper-watch/PaperWatchView.vue'
+import PaperWatchSearchView from '../paper-watch/views/SearchView.vue'
+import PaperWatchRrLayout from '../paper-watch/components/RrLayout.vue'
+import PaperWatchRrView from '../paper-watch/views/RrView.vue'
+import PaperWatchPapersView from '../paper-watch/views/PapersView.vue'
+import PaperWatchReviewView from '../paper-watch/views/ReviewView.vue'
+import PaperWatchAuthorsView from '../paper-watch/views/AuthorsView.vue'
+import PaperWatchRunsView from '../paper-watch/views/RunsView.vue'
+import PaperWatchSettingsView from '../paper-watch/views/SettingsView.vue'
+
+export default createRouter({
+  history: createWebHashHistory(),
+  routes: [
+    { path: '/', name: 'Projects', component: ProjectOverviewView },
+    { path: '/explore', redirect: '/' },
+    { path: '/projects/:id(\\d+)/:section(workbench|assets|detail|literature|notes|chat|tasks)?', name: 'Project', component: ProjectWorkspaceView, props: route => ({ projectId: Number(route.params.id), section: route.params.section || 'assets' }) },
+    {
+      path: '/paper-watch',
+      component: PaperWatchView,
+      children: [
+        { path: '', name: 'PaperWatchSearch', component: PaperWatchSearchView },
+        {
+          path: 'rr',
+          component: PaperWatchRrLayout,
+          children: [
+            { path: '', name: 'PaperWatchRr', component: PaperWatchRrView },
+            { path: 'records', name: 'PaperWatchRrRecords', component: PaperWatchPapersView },
+            { path: 'review', name: 'PaperWatchRrReview', component: PaperWatchReviewView },
+            { path: 'authors', name: 'PaperWatchRrAuthors', component: PaperWatchAuthorsView },
+            { path: 'runs', name: 'PaperWatchRrRuns', component: PaperWatchRunsView }
+          ]
+        },
+        { path: 'settings', name: 'PaperWatchSettings', component: PaperWatchSettingsView }
+      ]
+    },
+    { path: '/:pathMatch(.*)*', redirect: '/' }
+  ]
+})

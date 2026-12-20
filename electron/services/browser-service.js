@@ -1,0 +1,472 @@
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const crypto = require('node:crypto')
+const { spawn } = require('node:child_process')
+const { app, dialog, Menu, clipboard, session, shell, WebContentsView } = require('electron')
+
+const PARTITION = 'persist:workbench-browser'
+const MAX_PDF_BYTES = 200 * 1024 * 1024
+
+const LITERATURE_META_SCRIPT = `(() => {
+  const text = value => String(value || '').replace(/\\s+/g, ' ').trim()
+  const metas = name => Array.from(document.querySelectorAll('meta[name="' + name + '" i],meta[property="' + name + '" i]')).map(node => node.content).filter(Boolean)
+  const first = (...names) => {
+    for (const name of names) {
+      const value = metas(name)[0]
+      if (value) return text(value)
+    }
+    return ''
+  }
+  let records = []
+  try {
+    records = Array.from(document.querySelectorAll('script[type="application/ld+json"]')).flatMap(script => {
+      const value = JSON.parse(script.textContent || 'null')
+      if (!value) return []
+      if (Array.isArray(value)) return value
+      return Array.isArray(value['@graph']) ? value['@graph'] : [value]
+    })
+  } catch (error) { records = [] }
+  const article = records.find(item => /ScholarlyArticle|Article|Book|Report|Chapter/i.test(String(item && item['@type'] || ''))) || {}
+  const person = value => typeof value === 'string' ? value : text(value && (value.name || [value.givenName, value.familyName].filter(Boolean).join(' ')))
+  const authors = [...metas('citation_author'), ...metas('dc.creator'), ...metas('DC.creator')]
+  if (!authors.length && article.author) authors.push(...(Array.isArray(article.author) ? article.author : [article.author]).map(person))
+  if (!authors.length) {
+    const fallback = first('article:author', 'author')
+    if (fallback) authors.push(fallback)
+  }
+  const rawIdentifier = article.identifier
+  const identifierText = typeof rawIdentifier === 'string' ? rawIdentifier : Array.isArray(rawIdentifier)
+    ? rawIdentifier.map(item => typeof item === 'string' ? item : item && item.value).filter(Boolean).join(' ')
+    : text(rawIdentifier && rawIdentifier.value || '')
+  const doiSource = first('citation_doi', 'dc.identifier', 'DC.identifier', 'prism.doi', 'doi') || identifierText
+  const doiMatch = doiSource.match(/10\\.\\d{4,9}\\/[^\\s"'<>]+/i)
+  const dateSource = first('citation_publication_date', 'citation_date', 'citation_year', 'dc.date', 'DC.date', 'article:published_time', 'og:published_time') || text(article.datePublished)
+  const year = (dateSource.match(/\\d{4}/) || [])[0] || ''
+  return {
+    title: first('citation_title', 'dc.title', 'DC.title', 'og:title', 'twitter:title') || text(article.headline || article.name) || document.title,
+    authors: [...new Set(authors.map(text).filter(Boolean))].join('; '),
+    year: year ? Number(year) : null,
+    journal: first('citation_journal_title', 'prism.publicationName', 'citation_conference_title', 'og:site_name') || text(article.isPartOf && article.isPartOf.name || article.publisher && article.publisher.name),
+    doi: doiMatch ? doiMatch[0].replace(/[.,;]+$/, '') : '',
+    url: location.href,
+    abstract: first('citation_abstract', 'dc.description', 'DC.description', 'og:description', 'twitter:description') || text(article.abstract || article.description),
+    tags: first('citation_keywords', 'keywords', 'dc.subject') || (Array.isArray(article.keywords) ? article.keywords.join(', ') : text(article.keywords)),
+    pdfUrl: first('citation_pdf_url', 'eprints.document_url') || '',
+    site: first('og:site_name')
+  }
+})()`
+
+function normalizeBrowserUrl(input, allowMailto = false) {
+  const value = String(input || '').trim()
+  if (!value || value.length > 4096) throw new Error('无效的网址')
+  const scheme = value.match(/^[a-z][a-z\d+.-]*:/i)
+  const hostPort = scheme && /^\d/.test(value.slice(scheme[0].length))
+  const url = new URL(scheme && !hostPort ? value : `https://${value}`)
+  const protocols = allowMailto ? ['http:', 'https:', 'mailto:'] : ['http:', 'https:']
+  if (!protocols.includes(url.protocol)) throw new Error('不支持此网页链接')
+  return url.href
+}
+
+function normalizeBounds(input = {}) {
+  const number = value => Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0
+  return {
+    x: Math.max(0, number(input.x)),
+    y: Math.max(0, number(input.y)),
+    width: Math.max(0, number(input.width)),
+    height: Math.max(0, number(input.height))
+  }
+}
+
+function chromeUserAgent(userAgent) {
+  return String(userAgent).replace(/\s+(?:BongProject|Electron)\/[^\s]+/g, '').trim()
+}
+
+function installedChromeVersion() {
+  for (const directory of ['/Applications/Google Chrome.app', path.join(os.homedir(), 'Applications/Google Chrome.app')]) {
+    try {
+      const plist = fs.readFileSync(path.join(directory, 'Contents/Info.plist'), 'utf8')
+      const match = plist.match(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/)
+      if (match && /^\d+(?:\.\d+)+$/.test(match[1])) return match[1]
+    } catch { /* 未安装或不可读 */ }
+  }
+  return String(process.versions.chrome || '120.0.0.0')
+}
+
+function installedChromeMajor() {
+  return installedChromeVersion().split('.')[0]
+}
+
+function chromeUserAgentForVersion(version) {
+  return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${version}.0.0.0 Safari/537.36`
+}
+
+function setRequestHeader(headers, name, value) {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === name.toLowerCase()) delete headers[key]
+  }
+  headers[name] = value
+}
+
+class BrowserService {
+  constructor({ window, onState = () => {}, onOpenTab = () => {}, onNotice = () => {}, onAction = () => {}, onQuote = () => {}, onToggleNavbar = () => {}, getDownloadDirectory = () => app.getPath('downloads') }) {
+    if (!window || window.isDestroyed()) throw new Error('工作台窗口不可用')
+    this.window = window
+    this.onState = onState
+    this.onOpenTab = onOpenTab
+    this.onNotice = onNotice
+    this.onAction = onAction
+    this.onQuote = onQuote
+    this.onToggleNavbar = onToggleNavbar
+    this.getDownloadDirectory = getDownloadDirectory
+    this.views = new Map()
+    this.activeId = ''
+    this.chromeVersion = String(process.versions.chrome || '120.0.0.0')
+    this.chromeMajor = this.chromeVersion.split('.')[0]
+    this.chromeUa = chromeUserAgentForVersion(this.chromeMajor)
+    this.session = session.fromPartition(PARTITION)
+    this.session.setUserAgent(this.chromeUa, `zh-CN,zh;q=0.9,en;q=0.8`)
+    this.session.webRequest.onBeforeSendHeaders((details, callback) => {
+      const headers = details.requestHeaders || {}
+      setRequestHeader(headers, 'User-Agent', this.chromeUa)
+      setRequestHeader(headers, 'Sec-CH-UA', `"Chromium";v="${this.chromeMajor}", "Not?A_Brand";v="24"`)
+      setRequestHeader(headers, 'Sec-CH-UA-Mobile', '?0')
+      setRequestHeader(headers, 'Sec-CH-UA-Platform', '"macOS"')
+      setRequestHeader(headers, 'Sec-CH-UA-Full-Version-List', `"Chromium";v="${this.chromeVersion}", "Not?A_Brand";v="24.0.0.0"`)
+      callback({ requestHeaders: headers })
+    })
+    this.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+    this.session.setPermissionCheckHandler(() => false)
+    this.downloadListener = (event, item, contents) => {
+      if (![...this.views.values()].some(record => record.contents === contents)) {
+        event.preventDefault()
+        return
+      }
+      const filePath = dialog.showSaveDialogSync(this.window, {
+        title: '保存网页下载',
+        defaultPath: path.join(this.getDownloadDirectory(), item.getFilename())
+      })
+      if (!filePath) {
+        event.preventDefault()
+        return
+      }
+      item.setSavePath(filePath)
+      item.once('done', (_event, state) => {
+        this.onNotice(state === 'completed' ? `下载已保存到 ${filePath}` : '下载未完成')
+      })
+    }
+    this.session.on('will-download', this.downloadListener)
+  }
+
+  id(projectId, key) {
+    const id = Number(projectId)
+    const value = String(key || '')
+    if (!Number.isSafeInteger(id) || id <= 0 || !value.startsWith('web:') || value.length > 4500) throw new Error('无效的网页标签')
+    return `${id}:${value}`
+  }
+
+  emit(record) {
+    if (record.closed || record.contents.isDestroyed() || this.views.get(record.id) !== record) return
+    const { contents } = record
+    this.onState(record.projectId, record.key, {
+      url: contents.getURL() || record.url,
+      title: contents.getTitle() || new URL(record.url).hostname,
+      loading: contents.isLoading(),
+      canBack: contents.navigationHistory.canGoBack(),
+      canForward: contents.navigationHistory.canGoForward(),
+      error: record.error
+    })
+  }
+
+  create(projectId, key, url, scope = 'main') {
+    const id = this.id(projectId, key)
+    const view = new WebContentsView({
+      webPreferences: {
+        partition: PARTITION,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true,
+        allowRunningInsecureContent: false
+      }
+    })
+    view.setBackgroundColor('#ffffff')
+    const contents = view.webContents
+    const record = { id, projectId, key, url, scope: scope === 'clone' ? 'clone' : 'main', view, contents, zoom: 1, error: '', closed: false, listeners: [] }
+    const on = (event, listener) => {
+      contents.on(event, listener)
+      record.listeners.push([event, listener])
+    }
+    const applyZoom = value => {
+      const next = Math.max(0.25, Math.min(5, Math.round(value * 10) / 10))
+      record.zoom = next
+      contents.setZoomFactor(next)
+      this.onNotice(`缩放 ${Math.round(next * 100)}%`)
+    }
+    const zoomBy = delta => applyZoom((record.zoom || 1) + delta)
+    on('did-start-loading', () => { record.error = ''; this.emit(record) })
+    on('did-stop-loading', () => this.emit(record))
+    on('did-finish-load', () => { if (record.zoom && record.zoom !== 1) contents.setZoomFactor(record.zoom) })
+    on('did-navigate', (_event, target) => { record.url = target; this.emit(record) })
+    on('did-navigate-in-page', (_event, target) => { record.url = target; this.emit(record) })
+    on('page-title-updated', () => this.emit(record))
+    const sendAction = action => this.onAction(projectId, key, action)
+    contents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return
+      const key = String(input.key || '').toLowerCase()
+      if (key === 'f5' && !input.control && !input.meta && !input.alt) {
+        event.preventDefault()
+        contents.reload()
+        return
+      }
+      if ((input.meta || input.control) && !input.alt && ['=', '+', '-', '_', '0'].includes(key)) {
+        event.preventDefault()
+        if (key === '0') applyZoom(1)
+        else if (key === '=' || key === '+') zoomBy(0.1)
+        else zoomBy(-0.1)
+        return
+      }
+      const modifier = process.platform === 'darwin' ? input.meta : input.control
+      if (!modifier) return
+      if (input.shift && key === 's') { event.preventDefault(); sendAction('save-literature'); return }
+      if (input.shift && key === 'b') { event.preventDefault(); sendAction('bookmarks'); return }
+      if (input.shift && key === 'm') { event.preventDefault(); this.onToggleNavbar(); return }
+      const shortcuts = {
+        d: () => sendAction('bookmark'),
+        l: () => sendAction('address'),
+        t: () => sendAction('new-tab'),
+        w: () => sendAction('close-tab'),
+        r: () => contents.reload(),
+        '[': () => { if (contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack() },
+        ']': () => { if (contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward() }
+      }
+      const handler = shortcuts[key]
+      if (!handler) return
+      event.preventDefault()
+      handler()
+    })
+    contents.on('context-menu', (_event, params) => {
+      const template = []
+      const quoteText = String(params.selectionText || '').trim()
+      if (quoteText) {
+        template.push(
+          {
+            label: '引用到 AI 对话',
+            click: () => this.onQuote(projectId, key, {
+              text: quoteText,
+              url: contents.getURL() || record.url,
+              title: contents.getTitle() || '',
+              scope: record.scope
+            })
+          },
+          { type: 'separator' }
+        )
+      }
+      if (params.linkURL) {
+        template.push(
+          { label: '在新标签页中打开链接', click: () => this.onOpenTab(projectId, params.linkURL, record.scope) },
+          { label: '复制链接地址', click: () => clipboard.writeText(params.linkURL) },
+          { type: 'separator' }
+        )
+      }
+      if (params.isEditable) {
+        template.push(
+          { label: '撤销', enabled: params.editFlags?.canUndo !== false, click: () => contents.undo() },
+          { label: '重做', enabled: params.editFlags?.canRedo !== false, click: () => contents.redo() },
+          { type: 'separator' },
+          { label: '剪切', enabled: params.editFlags?.canCut !== false, click: () => contents.cut() },
+          { label: '复制', enabled: params.editFlags?.canCopy !== false, click: () => contents.copy() },
+          { label: '粘贴', enabled: params.editFlags?.canPaste !== false, click: () => contents.paste() },
+          { label: '全选', enabled: params.editFlags?.canSelectAll !== false, click: () => contents.selectAll() }
+        )
+      } else {
+        if (params.selectionText) template.push({ label: '复制', click: () => contents.copy() }, { type: 'separator' })
+        template.push(
+          { label: '后退', enabled: contents.navigationHistory.canGoBack(), click: () => contents.navigationHistory.goBack() },
+          { label: '前进', enabled: contents.navigationHistory.canGoForward(), click: () => contents.navigationHistory.goForward() },
+          { label: '重新加载', click: () => contents.reload() }
+        )
+      }
+      template.push(
+        { type: 'separator' },
+        { label: '收藏此页', accelerator: 'CmdOrCtrl+D', click: () => sendAction('bookmark') },
+        { label: '保存到文献库', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendAction('save-literature') },
+        { type: 'separator' },
+        { label: '放大', accelerator: 'CmdOrCtrl+=', click: () => zoomBy(0.1) },
+        { label: '缩小', accelerator: 'CmdOrCtrl+-', click: () => zoomBy(-0.1) },
+        { label: '重置缩放', accelerator: 'CmdOrCtrl+0', click: () => applyZoom(1) },
+        { type: 'separator' },
+        { label: '在 Chrome 中打开', click: () => this.openExternal(contents.getURL()).catch(() => {}) }
+      )
+      Menu.buildFromTemplate(template).popup({ window: this.window })
+    })
+    on('did-fail-load', (_event, errorCode, description, _validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) return
+      record.error = description || '网页加载失败'
+      this.emit(record)
+    })
+    const restrict = (event, target) => {
+      try { normalizeBrowserUrl(target) } catch {
+        event.preventDefault()
+        record.error = '不支持此网页链接'
+        this.emit(record)
+      }
+    }
+    on('will-navigate', restrict)
+    on('will-redirect', restrict)
+    contents.setWindowOpenHandler(({ url: target }) => {
+      try {
+        const normalized = normalizeBrowserUrl(target, true)
+        if (new URL(normalized).protocol === 'mailto:') setImmediate(() => this.openExternal(normalized).catch(() => {}))
+        else setImmediate(() => this.onOpenTab(projectId, normalized, record.scope))
+      } catch { /* 非网页协议不打开 */ }
+      return { action: 'deny' }
+    })
+    contents.once('destroyed', () => {
+      record.closed = true
+      if (this.views.get(id) === record) this.views.delete(id)
+      if (this.activeId === id) this.activeId = ''
+    })
+    this.views.set(id, record)
+    return record
+  }
+
+  record(projectId, key) {
+    const record = this.views.get(this.id(projectId, key))
+    return record && !record.closed && !record.contents.isDestroyed() ? record : null
+  }
+
+  async captureLiterature(projectId, key) {
+    const record = this.record(projectId, key)
+    if (!record) throw new Error('网页标签不存在')
+    const meta = await record.contents.executeJavaScript(LITERATURE_META_SCRIPT, true)
+    if (!meta || typeof meta !== 'object') throw new Error('未能读取网页信息')
+    return {
+      ...meta,
+      url: record.contents.getURL() || meta.url || record.url,
+      title: String(meta.title || record.contents.getTitle() || '').trim()
+    }
+  }
+
+  async fetchPdf(projectId, key, input) {
+    const record = this.record(projectId, key)
+    if (!record || !input) return null
+    const url = normalizeBrowserUrl(input)
+    const response = await record.contents.session.fetch(url, { redirect: 'follow' })
+    if (!response.ok) return null
+    const type = String(response.headers.get('content-type') || '')
+    if (!/pdf/i.test(type) && !/\.pdf(?:$|\?)/i.test(url)) return null
+    const length = Number(response.headers.get('content-length')) || 0
+    if (length > MAX_PDF_BYTES) return null
+    const buffer = Buffer.from(await response.arrayBuffer())
+    if (buffer.length < 1024 || buffer.length > MAX_PDF_BYTES || buffer.subarray(0, 5).toString() !== '%PDF-') return null
+    const rawName = decodeURIComponent(new URL(url).pathname.split('/').pop() || 'paper.pdf')
+    const name = rawName.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 200) || 'paper.pdf'
+    const filePath = path.join(app.getPath('temp'), `bong-browser-${crypto.randomUUID()}.pdf`)
+    await fs.promises.writeFile(filePath, buffer)
+    return { path: filePath, name: name.toLowerCase().endsWith('.pdf') ? name : `${name}.pdf` }
+  }
+
+  async show({ projectId, key, url, bounds, scope: inputScope }) {
+    if (this.window.isDestroyed()) throw new Error('工作台窗口不可用')
+    const normalized = normalizeBrowserUrl(url)
+    const id = this.id(projectId, key)
+    const scope = inputScope === 'clone' ? 'clone' : 'main'
+    const record = this.views.get(id) || this.create(projectId, key, normalized, scope)
+    if (!record.closed) record.scope = scope
+    for (const [existingId, existing] of this.views) {
+      if (existingId !== id && !existing.contents.isDestroyed()) this.window.contentView.removeChildView(existing.view)
+    }
+    this.window.contentView.addChildView(record.view)
+    const rectangle = normalizeBounds(bounds)
+    record.view.setBounds(rectangle)
+    record.view.setVisible(rectangle.width > 0 && rectangle.height > 0)
+    this.activeId = rectangle.width > 0 && rectangle.height > 0 ? id : ''
+    if (record.contents.getURL() === '') await record.contents.loadURL(normalized)
+    this.emit(record)
+  }
+
+  async navigate({ projectId, key, url }) {
+    const record = this.views.get(this.id(projectId, key))
+    if (!record || record.closed || record.contents.isDestroyed()) throw new Error('网页标签不存在')
+    const normalized = normalizeBrowserUrl(url)
+    record.error = ''
+    await record.contents.loadURL(normalized)
+    this.emit(record)
+  }
+
+  action({ projectId, key, action }) {
+    const record = this.views.get(this.id(projectId, key))
+    if (!record || record.closed || record.contents.isDestroyed()) return false
+    const { contents } = record
+    if (action === 'back' && contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack()
+    else if (action === 'forward' && contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward()
+    else if (action === 'reload') contents.reload()
+    else if (action === 'stop') contents.stop()
+    else if (action === 'zoom-in' || action === 'zoom-out' || action === 'zoom-reset') this.setZoom(record, action === 'zoom-reset' ? 1 : (record.zoom || 1) + (action === 'zoom-in' ? 0.1 : -0.1))
+    else if (!['back', 'forward'].includes(action)) throw new Error('不支持的网页操作')
+    this.emit(record)
+    return true
+  }
+
+  setZoom(record, value) {
+    if (!record || record.closed || record.contents.isDestroyed()) return
+    const next = Math.max(0.25, Math.min(5, Math.round(value * 10) / 10))
+    record.zoom = next
+    record.contents.setZoomFactor(next)
+    this.onNotice(`缩放 ${Math.round(next * 100)}%`)
+    this.emit(record)
+  }
+
+  hide(input = {}) {
+    if (this.window.isDestroyed()) return
+    const key = String(input?.key || '')
+    const id = key.startsWith('web:') ? this.id(input.projectId, key) : this.activeId
+    if (!id) return
+    const record = this.views.get(id)
+    if (record) this.window.contentView.removeChildView(record.view)
+    if (this.activeId === id) this.activeId = ''
+  }
+
+  close({ projectId, key }) {
+    const id = this.id(projectId, key)
+    const record = this.views.get(id)
+    if (!record) return
+    if (this.activeId === id) this.hide()
+    record.closed = true
+    for (const [event, listener] of record.listeners) record.contents.removeListener(event, listener)
+    this.views.delete(id)
+    if (!record.contents.isDestroyed()) record.contents.destroy()
+  }
+
+  closeProject(projectId) {
+    for (const record of [...this.views.values()]) {
+      if (record.projectId === Number(projectId)) this.close(record)
+    }
+  }
+
+  async openExternal(input) {
+    const url = normalizeBrowserUrl(input, true)
+    if (process.platform === 'darwin' && new URL(url).protocol !== 'mailto:') {
+      const chrome = ['/Applications/Google Chrome.app', path.join(os.homedir(), 'Applications/Google Chrome.app')].some(directory => fs.existsSync(directory))
+      if (chrome) {
+        await new Promise((resolve, reject) => {
+          const child = spawn('/usr/bin/open', ['-a', 'Google Chrome', url], { detached: true, stdio: 'ignore' })
+          child.once('error', reject)
+          child.once('spawn', () => { child.unref(); resolve() })
+        })
+        return { opened: true, target: 'chrome', url }
+      }
+    }
+    await shell.openExternal(url)
+    return { opened: true, target: 'external', url }
+  }
+
+  dispose() {
+    this.hide()
+    for (const record of [...this.views.values()]) this.close(record)
+    this.session.removeListener('will-download', this.downloadListener)
+  }
+}
+
+module.exports = { BrowserService, chromeUserAgent, chromeUserAgentForVersion, installedChromeVersion, installedChromeMajor, normalizeBounds, normalizeBrowserUrl }

@@ -1,0 +1,2216 @@
+const path = require('node:path')
+const { pathToFileURL, fileURLToPath } = require('node:url')
+const fs = require('node:fs')
+const { randomUUID } = require('node:crypto')
+const { app, BrowserWindow, Menu, Tray, Notification, ipcMain, dialog, shell, clipboard, nativeImage, systemPreferences, screen } = require('electron')
+const { DatabaseService } = require('./services/database-service')
+const { AssetService } = require('./services/asset-service')
+const { LiteratureService } = require('./services/literature-service')
+const { PdfMarkService } = require('./services/pdf-mark-service')
+const { BongMasterService } = require('./services/bongmaster-service')
+const { syncProjects: syncBongmasterProjects } = require('./services/project-sync-service')
+const { LocalNotesService } = require('./services/local-notes-service')
+const { NoteImageService } = require('./services/note-image-service')
+const { ChatService } = require('./services/chat-service')
+const { KimiLiveService } = require('./services/kimi-live-service')
+const { OpenCodeUpdater } = require('./services/opencode-updater')
+const { OpenCodeKernelService } = require('./services/opencode-kernel-service')
+const { LocalTaskService } = require('./services/local-task-service')
+const { ActivityService } = require('./services/activity-service')
+const { QuotaService } = require('./services/quota-service')
+const { QuotaSettingsStore } = require('./services/quota-settings')
+const { PdfEngineService } = require('./services/pdf-engine-service')
+const { BrowserService } = require('./services/browser-service')
+const { BrowserSettingsService } = require('./services/browser-settings-service')
+const { ChromeImportService, CHROME_ROOT } = require('./services/chrome-import-service')
+const { PaperWatchService } = require('./services/paper-watch-service')
+const { editableContextMenuTemplate } = require('./services/edit-context-menu')
+const { listenForBrowserOpens, normalizeExternalUrl } = require('./services/browser-bridge-service')
+const { ocrPdf, ocrText } = require('./services/pdf-ocr-service')
+const voice = require('./services/voice-service')
+const updateService = require('./services/update-service')
+
+app.setName('BongProject')
+const isMcpServerMode = process.argv.includes('--mcp-server')
+app.on('second-instance', () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+})
+const dataDir = app.commandLine.getSwitchValue('user-data-dir')
+if (dataDir) {
+  const directory = path.resolve(dataDir)
+  fs.mkdirSync(directory, { recursive: true })
+  app.setPath('userData', directory)
+}
+let mainWindow
+let database
+let assetService
+let literatureService
+let pdfMarkService
+let pdfEngine
+let bongmaster
+let localNotes
+let noteImages
+let chatService
+let kimiLive
+let opencodeUpdater
+let opencodeKernel
+let chatKernelMode = 'kimi'
+let localTasks
+let activityService
+let quotaService
+let quotaSettings
+let browserService
+let browserBridge
+let browserSettings
+let chromeImport
+let paperWatch
+let activeBrowserProjectId = null
+let tray = null
+let trayState = { running: [], errors: [], done: [], recent: [] }
+let openCodeSyncChain = Promise.resolve()
+let openCodeSyncTimer = null
+const openCodeSyncPending = new Set()
+const undoJournal = new Map()
+
+function trayImage(active) {
+  const image = nativeImage.createFromPath(path.join(__dirname, 'assets', active ? 'trayActiveTemplate.png' : 'trayTemplate.png'))
+  if (!image.isEmpty()) image.setTemplateImage(true)
+  return image
+}
+
+function normalizeTrayItem(item) {
+  const projectId = Number(item?.projectId)
+  if (!Number.isSafeInteger(projectId) || projectId <= 0) return null
+  const sessionId = String(item?.sessionId || '')
+  const section = String(item?.section || '')
+  return {
+    projectId,
+    sessionId,
+    projectName: String(item?.projectName || `项目 ${projectId}`).slice(0, 60),
+    title: String(item?.title || '对话').slice(0, 120),
+    section,
+    at: Number(item?.at) || 0
+  }
+}
+
+function focusMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    mainWindow?.once('ready-to-show', () => { mainWindow?.show(); mainWindow?.focus() })
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+  try { app.focus({ steal: true }) } catch { /* 旧系统不支持 steal 时忽略 */ }
+}
+
+function openChatInApp(item) {
+  const target = normalizeTrayItem(item)
+  if (!target) return
+  const send = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('app:open-chat', { projectId: target.projectId, sessionId: target.sessionId })
+    }
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    mainWindow?.webContents.once('did-finish-load', send)
+    return
+  }
+  focusMainWindow()
+  if (mainWindow.webContents.isLoadingMainFrame()) mainWindow.webContents.once('did-finish-load', send)
+  else send()
+}
+
+function openNewChatInApp() {
+  const send = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:new-chat')
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    mainWindow?.webContents.once('did-finish-load', send)
+    return
+  }
+  focusMainWindow()
+  if (mainWindow.webContents.isLoadingMainFrame()) mainWindow.webContents.once('did-finish-load', send)
+  else send()
+}
+
+function recentChatSessions(limit = 6) {
+  if (!chatService) return []
+  try {
+    return chatService.recentSessions(limit)
+      .map(row => ({
+        projectId: Number(row.project_id),
+        projectName: String(row.project_name || `项目 ${row.project_id}`),
+        title: String(row.title || '对话'),
+        sessionId: String(row.source_session_id || row.id || ''),
+        updatedAt: Number(row.updated_at) || 0
+      }))
+      .filter(item => Number.isSafeInteger(item.projectId) && item.projectId > 0 && item.title.trim())
+  } catch { return [] }
+}
+
+function recentSessionLabel(item) {
+  const title = item.title.length > 34 ? `${item.title.slice(0, 33)}…` : item.title
+  const project = item.projectName.length > 22 ? `${item.projectName.slice(0, 21)}…` : item.projectName
+  return `${title} · ${project}`
+}
+
+function recentSessionMenuItems(limit = 6) {
+  return recentChatSessions(limit).map(item => ({
+    label: recentSessionLabel(item),
+    click: () => openChatInApp({ projectId: item.projectId, sessionId: item.sessionId, projectName: item.projectName, title: item.title })
+  }))
+}
+
+let dockMenuSignature = ''
+function buildDockMenu() {
+  const recentItems = recentSessionMenuItems(6)
+  const items = []
+  if (recentItems.length) items.push({ label: '最近会话', enabled: false }, ...recentItems)
+  else items.push({ label: '最近会话', enabled: false }, { label: '暂无会话', enabled: false })
+  items.push(
+    { type: 'separator' },
+    { label: '新建会话', click: () => openNewChatInApp() },
+    { type: 'separator' },
+    { label: '打开 BongProject', click: () => focusMainWindow() }
+  )
+  return Menu.buildFromTemplate(items)
+}
+
+function updateDockMenu() {
+  if (process.platform !== 'darwin' || typeof app.dock?.setMenu !== 'function') return
+  const recent = recentChatSessions(6)
+  const signature = recent.map(item => `${item.projectId}:${item.sessionId}:${item.title}:${item.projectName}:${item.updatedAt}`).join('|')
+  if (signature === dockMenuSignature) return
+  dockMenuSignature = signature
+  try { app.dock.setMenu(buildDockMenu()) } catch { /* Dock 菜单不可用时忽略 */ }
+}
+
+function openProjectInApp(item) {
+  const target = item?.overview ? { overview: true } : normalizeTrayItem(item)
+  if (!target) return
+  const send = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('app:open-project', target.overview ? { overview: true } : { projectId: target.projectId, section: target.section || 'assets' })
+    }
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    mainWindow?.webContents.once('did-finish-load', send)
+    return
+  }
+  focusMainWindow()
+  if (mainWindow.webContents.isLoadingMainFrame()) mainWindow.webContents.once('did-finish-load', send)
+  else send()
+}
+
+function buildTrayMenu() {
+  const running = trayState.running
+  const errors = trayState.errors
+  const done = trayState.done
+  const recent = trayState.recent
+  const menu = [
+    { label: '打开 BongProject', click: () => focusMainWindow() },
+    { label: '项目概况', click: () => openProjectInApp({ overview: true }) }
+  ]
+  const recentSessions = recentSessionMenuItems(6)
+  if (recentSessions.length) {
+    menu.push({ type: 'separator' }, { label: '最近会话', enabled: false }, ...recentSessions)
+  }
+  menu.push({ type: 'separator' }, { label: '新建会话', click: () => openNewChatInApp() })
+  if (recent.length) {
+    menu.push({ type: 'separator' }, { label: '最近项目', enabled: false })
+    for (const item of recent.slice(0, 4)) {
+      menu.push({ label: item.projectName, click: () => openProjectInApp(item) })
+    }
+  }
+  if (running.length) {
+    menu.push({ type: 'separator' }, { label: `进行中（${running.length}）`, enabled: false })
+    for (const item of running.slice(0, 6)) {
+      menu.push({ label: `${item.projectName} · ${item.title}`, click: () => openChatInApp(item) })
+    }
+  }
+  if (errors.length) {
+    menu.push({ type: 'separator' }, { label: `报错（${errors.length}）`, enabled: false })
+    for (const item of errors.slice(0, 6)) {
+      menu.push({ label: `${item.projectName} · ${item.title}`, click: () => openChatInApp(item) })
+    }
+  }
+  if (done.length) {
+    menu.push({ type: 'separator' }, { label: `已完成（${done.length}）`, enabled: false })
+    for (const item of done.slice(0, 8)) {
+      menu.push({ label: `${item.projectName} · ${item.title}`, click: () => openChatInApp(item) })
+    }
+  }
+  if (!running.length && !errors.length && !done.length) menu.push({ type: 'separator' }, { label: '暂无 AI 对话', enabled: false })
+  menu.push({ type: 'separator' }, { label: '退出 BongProject', click: () => app.quit() })
+  return Menu.buildFromTemplate(menu)
+}
+
+function updateTray() {
+  if (!tray || tray.isDestroyed?.()) return
+  const done = trayState.done.length
+  const errors = trayState.errors.length
+  const running = trayState.running.length
+  tray.setImage(trayImage(done > 0))
+  if (process.platform === 'darwin' && typeof tray.setTitle === 'function') tray.setTitle(done > 0 ? ` ${done}` : '')
+  const parts = ['BongProject']
+  if (running) parts.push(`${running} 进行中`)
+  if (errors) parts.push(`${errors} 报错`)
+  if (done) parts.push(`${done} 已完成`)
+  tray.setToolTip(parts.join(' · '))
+  tray.setContextMenu(buildTrayMenu())
+  try { app.setBadgeCount(done) } catch { /* 部分环境不支持角标 */ }
+}
+
+function createTray() {
+  if (tray) return
+  tray = new Tray(trayImage(trayState.done.length > 0))
+  tray.setToolTip('BongProject')
+  tray.setContextMenu(buildTrayMenu())
+  tray.on('double-click', () => focusMainWindow())
+}
+
+function notifyChatDone(payload) {
+  const item = normalizeTrayItem(payload)
+  if (!item || !Notification.isSupported()) return
+  const note = new Notification({
+    title: `${item.projectName} · 对话完成`,
+    body: item.title,
+    silent: false
+  })
+  note.on('click', () => openChatInApp(item))
+  note.show()
+}
+
+function registerUndo(projectId, descriptor, label) {
+  const token = randomUUID()
+  undoJournal.set(token, { projectId, descriptor, label })
+  if (undoJournal.size > 100) undoJournal.delete(undoJournal.keys().next().value)
+  return { token, label }
+}
+
+async function undoOperation(projectId, token) {
+  const record = undoJournal.get(token)
+  if (!record || record.projectId !== projectId) throw new Error('撤销记录已失效')
+  const descriptor = record.descriptor
+  let result
+  let changes = null
+  const affectedProjectIds = []
+  if (descriptor.type === 'discard') {
+    const entries = Array.isArray(descriptor.entries) ? descriptor.entries : [{ sourceId: descriptor.sourceId, path: descriptor.path }]
+    const removed = []
+    for (const entry of entries) {
+      await assetService.trashEntry(projectId, { sourceId: entry.sourceId, path: entry.path })
+      removed.push({ sourceId: entry.sourceId, path: entry.path })
+    }
+    result = { trashed: removed.length }
+    changes = { remove: removed }
+  } else if (descriptor.type === 'move') {
+    result = await assetService.moveEntryExact(projectId, descriptor)
+    changes = {
+      remove: [{ sourceId: descriptor.sourceId, path: descriptor.path }],
+      fetch: [{ sourceId: result.sourceId, path: result.relativePath }]
+    }
+    if (descriptor.targetProjectId && descriptor.targetProjectId !== projectId) affectedProjectIds.push(descriptor.targetProjectId)
+  } else if (descriptor.type === 'rename') {
+    result = await assetService.renameEntry(projectId, { sourceId: descriptor.sourceId, path: descriptor.path, newName: descriptor.name })
+    changes = {
+      remove: [{ sourceId: descriptor.sourceId, path: descriptor.path }],
+      fetch: [{ sourceId: result.sourceId, path: result.relativePath }]
+    }
+  } else if (descriptor.type === 'restore') {
+    result = await assetService.restoreTrashedEntry(projectId, descriptor)
+    changes = { fetch: [{ sourceId: result.sourceId, path: result.relativePath }] }
+  } else {
+    throw new Error('未知的撤销操作')
+  }
+  undoJournal.delete(token)
+  return { ...result, changes, ...(affectedProjectIds.length ? { affectedProjectIds } : {}) }
+}
+
+function receive(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('请求来源无效')
+    }
+    return handler(...args)
+  })
+}
+
+function activeKernel() {
+  return chatKernelMode === 'opencode' ? opencodeKernel : kimiLive
+}
+
+// 会话 id 本身带内核前缀：即使快速切换项目时全局模式还没切回来，也把请求送到正确的内核。
+function kernelForSession(sessionId) {
+  const id = String(sessionId || '')
+  if (id.startsWith('ses_') && opencodeKernel) return opencodeKernel
+  if (id.startsWith('session_') && kimiLive) return kimiLive
+  return activeKernel()
+}
+
+function requireKimi() {
+  if (chatKernelMode !== 'kimi') throw new Error('OpenCode 模式下不支持该 Kimi 操作')
+  return kimiLive
+}
+
+function chatKernelStatePath() {
+  return path.join(app.getPath('userData'), 'chat-kernel.json')
+}
+
+const appPackage = require('../package.json')
+
+function opencodeOnlyMode() {
+  return process.env.BONGPROJECT_OPENCODE_ONLY === '1' || appPackage.releaseMode === 'opencode'
+}
+
+function readChatKernelMode() {
+  if (opencodeOnlyMode()) return 'opencode'
+  try {
+    const state = JSON.parse(fs.readFileSync(chatKernelStatePath(), 'utf8'))
+    return state?.mode === 'opencode' ? 'opencode' : 'kimi'
+  } catch { return 'kimi' }
+}
+
+function saveChatKernelMode(mode) {
+  try {
+    fs.mkdirSync(app.getPath('userData'), { recursive: true })
+    fs.writeFileSync(chatKernelStatePath(), JSON.stringify({ mode }, null, 2))
+  } catch { /* ignore */ }
+}
+
+async function syncArchiveToKernel(projectId, sessionIds, archived) {
+  if (archived === undefined) return
+  for (const sessionId of sessionIds) {
+    const row = chatService.getSourceSession(projectId, sessionId)
+    if (!row || row.agent_kind !== 'main') continue
+    const apiId = row.source_session_id
+    if (!apiId || apiId.includes(':')) continue
+    const action = archived ? 'archiveSession' : 'restoreSession'
+    if (row.source === 'kimi' && kimiLive) await kimiLive[action](apiId)
+    else if (row.source === 'opencode' && opencodeKernel) await opencodeKernel[action](apiId)
+  }
+}
+
+function scheduleOpenCodeSync(sessionId = '', delay = 450) {
+  if (sessionId) openCodeSyncPending.add(String(sessionId))
+  if (openCodeSyncTimer) return
+  openCodeSyncTimer = setTimeout(() => {
+    openCodeSyncTimer = null
+    const ids = [...openCodeSyncPending]
+    openCodeSyncPending.clear()
+    if (!ids.length) return
+    openCodeSyncChain = openCodeSyncChain.catch(() => {}).then(async () => {
+      for (const id of ids) {
+        try {
+          const data = await opencodeKernel.getSessionSync(id)
+          chatService.upsertOpenCodeSession(data.session, data.messages || [], data.usage || [])
+        } catch { /* session may have been deleted */ }
+      }
+      chatService.refreshProjectLinks()
+      chatService.emitIndex({ updated: true })
+    })
+  }, delay)
+}
+
+async function runSyncOpenCodeSessions() {
+  const sessions = await opencodeKernel.listSessions()
+  const valid = new Set()
+  for (const session of sessions) {
+    const id = String(session?.id || '')
+    if (!id) continue
+    valid.add(id)
+    const updatedAt = Date.parse(session.updated_at) || Date.now()
+    if (!chatService.needsOpenCodeSync(id, updatedAt)) continue
+    try {
+      const data = await opencodeKernel.getSessionSync(id)
+      chatService.upsertOpenCodeSession(data.session || session, data.messages || [], data.usage || [])
+    } catch { /* skip session on transient failure */ }
+  }
+  if (!opencodeKernel.lastSessionsTruncated) chatService.pruneOpenCodeSessions(valid)
+  chatService.refreshProjectLinks()
+  return sessions.length
+}
+
+function syncOpenCodeSessions() {
+  openCodeSyncChain = openCodeSyncChain.catch(() => {}).then(runSyncOpenCodeSessions)
+  return openCodeSyncChain
+}
+
+function syncProjectToBongmaster(project) {
+  if (!project.bongmaster_id) return
+  bongmaster.updateProject(project.bongmaster_id, {
+    name: project.name,
+    description: project.description,
+    status: project.status,
+    priority: project.priority,
+    start_date: project.start_date,
+    due_date: project.due_date,
+    is_ongoing: Boolean(project.focus),
+    overview: project.overview,
+    progress: project.progress
+  })
+}
+
+function saveProjectWithSync(input) {
+  if (opencodeOnlyMode()) return database.saveProject(input)
+  const before = input?.id != null ? database.getProject(input.id) : null
+  const project = database.saveProject(input)
+  if (project.bongmaster_id) {
+    try {
+      syncProjectToBongmaster(project)
+    } catch (failure) {
+      if (before) database.saveProject(before)
+      throw new Error(`BongMaster 同步失败，已撤销本次保存：${failure?.message || failure}`)
+    }
+  }
+  return project
+}
+
+function setProjectFocusWithSync(projectId, focused) {
+  if (opencodeOnlyMode()) return database.setProjectFocus(projectId, focused)
+  const before = database.getProject(projectId)
+  const project = database.setProjectFocus(projectId, focused)
+  if (project.bongmaster_id) {
+    try {
+      bongmaster.updateProject(project.bongmaster_id, { is_ongoing: Boolean(project.focus) })
+    } catch (failure) {
+      database.setProjectFocus(projectId, Boolean(before.focus))
+      throw new Error(`BongMaster 同步失败，已撤销本次操作：${failure?.message || failure}`)
+    }
+  }
+  return project
+}
+
+function stripHtml(value) {
+  return String(value || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 20000)
+}
+
+async function enrichLiteratureMeta(meta) {
+  if (!meta?.doi || (meta.title && meta.authors && meta.journal)) return meta
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 4000)
+    const response = await fetch(`https://api.crossref.org/works/${encodeURIComponent(meta.doi)}`, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'BongProject/0.1 (mailto:bongproject@localhost)' }
+    })
+    clearTimeout(timer)
+    if (!response.ok) return meta
+    const item = (await response.json())?.message || {}
+    const authors = Array.isArray(item.author)
+      ? item.author.map(author => [author.given, author.family].filter(Boolean).join(' ') || author.name || '').filter(Boolean).join('; ')
+      : ''
+    return {
+      ...meta,
+      title: meta.title || item.title?.[0] || '',
+      authors: meta.authors || authors,
+      year: meta.year || item.issued?.['date-parts']?.[0]?.[0] || null,
+      journal: meta.journal || item['container-title']?.[0] || '',
+      abstract: meta.abstract || stripHtml(item.abstract),
+      tags: meta.tags || (Array.isArray(item.subject) ? item.subject.join(', ') : '')
+    }
+  } catch { return meta }
+}
+
+async function saveWebToLiterature(projectId, key, options = {}) {
+  if (!browserService) throw new Error('工作台浏览器不可用')
+  const meta = await enrichLiteratureMeta(await browserService.captureLiterature(projectId, key))
+  const collectionIds = options.collectionId ? [Number(options.collectionId)].filter(Number.isSafeInteger) : []
+  const saved = literatureService.saveFromBrowser(projectId, { ...meta, collection_ids: collectionIds })
+  let item = saved.item
+  let attached = false
+  try {
+    if (options.attachPdf !== false && !item.attachment_path) {
+      const fallback = /\.pdf(?:$|\?)/i.test(meta.url || '') ? meta.url : ''
+      const pdf = await browserService.fetchPdf(projectId, key, meta.pdfUrl || fallback)
+      if (pdf) {
+        item = await literatureService.attachPath(projectId, item.id, pdf.path, pdf.name)
+        attached = true
+        fs.promises.rm(pdf.path, { force: true }).catch(() => {})
+      }
+    }
+  } catch { /* 文献已保存，附件失败不影响结果 */ }
+  return { item, duplicate: saved.duplicate, attached }
+}
+
+async function promoteProject(projectId) {
+  const project = database.getProject(projectId)
+  if (project.explore_state !== 'exploring') throw new Error('这个项目不在探索中')
+  if (opencodeOnlyMode()) return database.exploreProject(projectId, 'promote', '', null)
+  const notes = localNotes.listNotes(projectId)
+  let created = null
+  let bongmasterId = project.bongmaster_id
+  try {
+    if (bongmasterId) {
+      if (notes.length) bongmaster.importNotes(bongmasterId, notes)
+    } else {
+      created = bongmaster.createProjectWithNotes({
+        name: project.name,
+        description: project.description,
+        status: '进行中',
+        priority: project.priority,
+        start_date: project.start_date,
+        due_date: project.due_date,
+        overview: project.overview,
+        progress: project.progress,
+        is_ongoing: Boolean(project.focus)
+      }, notes)
+      bongmasterId = created.projectId
+    }
+    return database.exploreProject(projectId, 'promote', '', bongmasterId)
+  } catch (failure) {
+    if (created?.projectId) {
+      try { bongmaster.deleteProject(created.projectId, created.noteIds) } catch { /* 回滚失败时保留原始错误 */ }
+    }
+    throw failure
+  }
+}
+
+
+function projectDirectoryRoots(projectId) {
+  database.getProject(projectId)
+  const workspace = database.getWorkspace(projectId)
+  return (workspace.sources || [])
+    .filter(source => source.kind === 'directory' && fs.existsSync(source.path))
+    .map(source => source.path)
+    .sort((left, right) => right.length - left.length)
+}
+
+
+function setupHandlers() {
+  receive('project:getAll', () => database.listProjects())
+  receive('project:get', projectId => database.getProject(projectId))
+  receive('project:activity', (projectId, days) => activityService.projectActivity(projectId, days))
+  receive('quota:read', () => quotaService.read())
+  receive('quota:settings:get', () => quotaSettings.getForRenderer())
+  receive('quota:settings:save', payload => quotaSettings.save(payload))
+  receive('project:save', input => saveProjectWithSync(input))
+  receive('project:explore', (projectId, action, reason) => action === 'promote' ? promoteProject(projectId) : database.exploreProject(projectId, action, reason))
+  receive('project:focus', (projectId, focused) => setProjectFocusWithSync(projectId, focused))
+  receive('project:importBongMaster', async () => {
+    if (opencodeOnlyMode()) throw new Error('打包版已移除 BongMaster 导入功能')
+    const source = ['bongmaster-vue', 'BongMaster'].map(folder => path.join(app.getPath('appData'), folder, 'database.db')).find(file => fs.existsSync(file))
+    if (!source) throw new Error('未找到 BongMaster 的本机项目库，可直接在 BongProject 新建项目')
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question', message: '从 BongMaster 导入项目？',
+      detail: '仅读取项目名称、简介、状态、概况和进展，不读取便签、任务或文件，也不会修改 BongMaster。已导入的项目保持不变。',
+      buttons: ['取消', '导入项目'], defaultId: 1, cancelId: 0
+    })
+    return response === 1 ? database.importProjects(source) : null
+  })
+  receive('project:syncBongMaster', async () => {
+    if (opencodeOnlyMode()) throw new Error('打包版已移除与 BongMaster 的同步功能')
+    const status = bongmaster.status()
+    if (!status.available) throw new Error(status.error || 'BongMaster 数据库不可用')
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question', message: '与 BongMaster 同步？',
+      detail: '会拉取 BongMaster 中新增或更新的项目，并把 BongProject 中非探索中的项目推送过去。冲突按更新时间较新的一方为准；探索中项目不会同步。',
+      buttons: ['取消', '开始同步'], defaultId: 1, cancelId: 0
+    })
+    return response === 1 ? syncBongmasterProjects(database, bongmaster) : null
+  })
+  receive('asset:getWorkspace', projectId => database.getWorkspace(projectId))
+  receive('asset:getTree', projectId => database.getTree(projectId))
+  receive('asset:getDirectory', async (projectId, sourceId, path, options) => {
+    const opts = options || {}
+    if (opts.refresh) await assetService.refreshDirectory(projectId, sourceId, path || '').catch(() => {})
+    return database.getDirectory(projectId, sourceId, path, opts)
+  })
+  receive('asset:search', (projectId, query, options) => database.searchAssets(projectId, query, options || {}))
+  receive('asset:getAsset', (projectId, assetId) => database.getAsset(projectId, assetId))
+  receive('asset:folderSummary', (projectId, sourceId, path) => database.getFolderSummary(projectId, sourceId, path || ''))
+  receive('asset:hasOnlineFiles', (projectId, sourceId, path) => database.hasOnlineFiles(projectId, sourceId, path || ''))
+  receive('asset:getSubtree', (projectId, sourceId, path) => database.getSubtree(projectId, sourceId, path))
+  receive('asset:list', (projectId, filter) => database.listAssets(projectId, filter))
+  receive('asset:checkSources', async projectId => {
+    await assetService.check(projectId, { waitForScan: false })
+    return database.getWorkspace(projectId)
+  })
+  receive('asset:refresh', async (projectId, sourceId) => {
+    await assetService.refresh(projectId, sourceId)
+    return database.getWorkspace(projectId)
+  })
+  receive('asset:link', async (projectId, kind) => {
+    database.getProject(projectId)
+    if (!['file', 'directory'].includes(kind)) throw new Error('未知的位置类型')
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: kind === 'directory' ? '选择项目文件夹' : '选择项目文件',
+      properties: kind === 'directory' ? ['openDirectory'] : ['openFile']
+    })
+    if (canceled || !filePaths.length) return null
+    const selectedId = await assetService.link(projectId, filePaths[0], kind, { background: kind === 'directory' })
+    return { ...database.getWorkspace(projectId), selectedId }
+  })
+  receive('asset:reconnect', async (projectId, sourceId) => {
+    const source = assetService.source(projectId, sourceId)
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: source.kind === 'directory' ? '重新选择此来源的项目文件夹' : '重新选择此来源的文件',
+      defaultPath: fs.existsSync(source.path) ? source.path : undefined,
+      properties: source.kind === 'directory' ? ['openDirectory'] : ['openFile']
+    })
+    if (canceled || !filePaths.length) return null
+    await assetService.reconnect(projectId, sourceId, filePaths[0])
+    return database.getWorkspace(projectId)
+  })
+  receive('asset:unlink', (projectId, sourceId) => {
+    assetService.unlink(projectId, sourceId)
+    return database.getWorkspace(projectId)
+  })
+  receive('asset:open', async (projectId, assetId, mode) => {
+    if (!['preview', 'reveal', 'open'].includes(mode)) throw new Error('不支持此操作')
+    const asset = await assetService.resolveAsset(projectId, assetId)
+    if (mode === 'reveal') return shell.showItemInFolder(asset.path)
+    if (mode === 'preview') {
+      if (process.platform !== 'darwin') throw new Error('快速预览仅在 macOS 可用')
+      return mainWindow.previewFile(asset.path, asset.name)
+    }
+    const error = await shell.openPath(asset.path)
+    if (error) throw new Error(`无法打开原件：${error}`)
+  })
+  receive('asset:icons', async (projectId, assetIds) => {
+    const assetsById = new Map(database.getAssetsByIds(projectId, assetIds.slice(0, 120)).map(asset => [asset.id, asset]))
+    const icons = {}
+    for (const assetId of assetIds.slice(0, 120)) {
+      const asset = assetsById.get(assetId)
+      if (!asset) { icons[assetId] = null; continue }
+      const filePath = asset.source_kind === 'file' ? asset.source_path : path.join(asset.source_path, asset.path)
+      try {
+        const image = await app.getFileIcon(filePath, { size: 'normal' })
+        icons[assetId] = image.isEmpty() ? null : image.toDataURL()
+      } catch {
+        icons[assetId] = null
+      }
+    }
+    return icons
+  })
+  receive('asset:pull', async (projectId, input) => assetService.pullToLocal(projectId, input))
+  receive('asset:copyEntry', async (projectId, input) => {
+    const result = await assetService.copyEntry(projectId, input)
+    return {
+      ...result,
+      undo: registerUndo(projectId, { type: 'discard', sourceId: result.sourceId, path: result.relativePath }, `复制「${result.name}」`),
+      changes: { fetch: [{ sourceId: result.sourceId, path: result.relativePath }] }
+    }
+  })
+  receive('asset:importExternal', async (projectId, input) => {
+    const result = await assetService.importExternal(projectId, input || {})
+    const undo = result.copied.length
+      ? registerUndo(projectId, {
+          type: 'discard',
+          entries: result.copied.map(item => ({ sourceId: item.sourceId, path: item.relativePath }))
+        }, result.copied.length === 1 ? `导入「${result.copied[0].name}」` : `导入 ${result.copied.length} 项`)
+      : null
+    return {
+      ...result,
+      undo,
+      changes: result.copied.length ? { fetch: result.copied.map(item => ({ sourceId: item.sourceId, path: item.relativePath })) } : null
+    }
+  })
+  receive('asset:linkExternal', async (projectId, paths) => {
+    const result = await assetService.linkExternal(projectId, paths, { background: true })
+    return { ...result, workspace: database.getWorkspace(projectId) }
+  })
+  receive('local:inspectPaths', paths => assetService.localInspect(paths))
+  receive('local:readDirectory', path => assetService.localDirectory(path))
+  receive('local:openPath', async target => {
+    const [info] = await assetService.localInspect([target])
+    if (!info) throw new Error('找不到这个文件或文件夹')
+    const failure = await shell.openPath(info.path)
+    if (failure) throw new Error(failure)
+    return true
+  })
+  receive('local:revealPath', async target => {
+    const [info] = await assetService.localInspect([target])
+    if (!info) throw new Error('找不到这个文件或文件夹')
+    shell.showItemInFolder(info.path)
+    return true
+  })
+  receive('local:copyInto', (targetPath, paths) => assetService.localCopyInto(targetPath, paths))
+  receive('asset:createFolder', async (projectId, input) => {
+    const result = await assetService.createFolder(projectId, input)
+    return {
+      ...result,
+      undo: registerUndo(projectId, { type: 'discard', sourceId: result.sourceId, path: result.relativePath }, `新建「${result.name}」`),
+      changes: { fetch: [{ sourceId: result.sourceId, path: result.relativePath }] }
+    }
+  })
+  receive('asset:moveEntry', async (projectId, input) => {
+    const result = await assetService.moveEntry(projectId, input)
+    const unchanged = input.sourceId === result.sourceId && input.path === result.relativePath
+    const sourceProjectId = input.sourceProjectId ? Number(input.sourceProjectId) : projectId
+    return {
+      ...result,
+      undo: unchanged ? null : registerUndo(projectId, {
+        type: 'move',
+        sourceId: result.sourceId,
+        path: result.relativePath,
+        targetSourceId: input.sourceId,
+        targetPath: path.dirname(input.path) === '.' ? '' : path.dirname(input.path),
+        name: path.basename(input.path),
+        targetProjectId: sourceProjectId !== projectId ? sourceProjectId : undefined
+      }, `移动「${result.name}」`),
+      changes: unchanged ? null : {
+        remove: [{ sourceId: input.sourceId, path: input.path }],
+        fetch: [{ sourceId: result.sourceId, path: result.relativePath }]
+      }
+    }
+  })
+  receive('asset:renameEntry', async (projectId, input) => {
+    const result = await assetService.renameEntry(projectId, input)
+    const unchanged = input.path === result.relativePath
+    return {
+      ...result,
+      undo: unchanged ? null : registerUndo(projectId, { type: 'rename', sourceId: result.sourceId, path: result.relativePath, name: path.basename(input.path) }, `重命名「${result.name}」`),
+      changes: unchanged ? null : {
+        remove: [{ sourceId: result.sourceId, path: input.path }],
+        fetch: [{ sourceId: result.sourceId, path: result.relativePath }]
+      }
+    }
+  })
+  receive('asset:compressEntry', async (projectId, input) => {
+    const result = await assetService.compressEntry(projectId, input)
+    return {
+      ...result,
+      undo: registerUndo(projectId, { type: 'discard', sourceId: result.sourceId, path: result.relativePath }, `压缩「${result.name}」`),
+      changes: { fetch: [{ sourceId: result.sourceId, path: result.relativePath }] }
+    }
+  })
+  receive('asset:revealEntry', async (projectId, input) => {
+    const source = assetService.source(projectId, input?.sourceId)
+    const entry = input?.path && input.path !== '.' ? await assetService.resolveMutableEntry(projectId, input.sourceId, input.path) : null
+    shell.showItemInFolder(entry?.absolute || source.path)
+  })
+  receive('asset:resolvePath', (projectId, href, baseDir = '') => assetService.resolveFilePath(projectId, href, baseDir))
+  receive('asset:trashEntry', async (projectId, input) => {
+    const entry = await assetService.resolveMutableEntry(projectId, input.sourceId, input.path)
+    const result = await assetService.trashEntry(projectId, input)
+    return {
+      ...result,
+      undo: registerUndo(projectId, { type: 'restore', sourceId: result.sourceId, path: result.relativePath, trashedPath: result.trashedPath }, `移到废纸篓「${result.name}」`),
+      changes: { remove: [{ sourceId: entry.source.id, path: entry.relativePath }] }
+    }
+  })
+  receive('asset:undoOperation', async (projectId, token) => undoOperation(projectId, token))
+  receive('literature:listCollections', projectId => literatureService.listCollections(projectId))
+  receive('literature:createCollection', (projectId, name) => literatureService.createCollection(projectId, name))
+  receive('literature:deleteCollection', (projectId, collectionId) => literatureService.deleteCollection(projectId, collectionId))
+  receive('literature:list', projectId => literatureService.listItems(projectId))
+  receive('literature:save', (projectId, input) => literatureService.saveItem(projectId, input))
+  receive('literature:setCollections', (projectId, itemIds, collectionIds, mode) => literatureService.setCollections(projectId, itemIds, collectionIds, mode))
+  receive('literature:delete', (projectId, itemId) => literatureService.deleteItem(projectId, itemId))
+  receive('literature:attach', async (projectId, itemId) => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { title: '选择文献附件', properties: ['openFile'] })
+    if (canceled || !filePaths.length) return null
+    return literatureService.attach(projectId, itemId, filePaths[0])
+  })
+  receive('literature:importBib', async (projectId, collectionId) => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { title: '导入 BibTeX 文献', properties: ['openFile'], filters: [{ name: 'BibTeX', extensions: ['bib'] }] })
+    if (canceled || !filePaths.length) return null
+    return literatureService.importBib(projectId, filePaths[0], collectionId)
+  })
+  receive('literature:importBibPath', (projectId, filePath, collectionId) => literatureService.importBibPath(projectId, filePath, collectionId))
+  receive('literature:importPdf', (projectId, filePath, collectionId) => literatureService.importPdf(projectId, filePath, collectionId))
+  receive('literature:attachPath', (projectId, itemId, filePath, name) => literatureService.attachPath(projectId, itemId, filePath, name))
+  receive('literature:detach', (projectId, itemId, attachmentId) => literatureService.detach(projectId, itemId, attachmentId))
+  receive('pdfMarks:list', (projectId, filePath) => pdfMarkService.list(projectId, filePath))
+  receive('pdfMarks:save', (projectId, input) => pdfMarkService.save(projectId, input))
+  receive('pdfMarks:update', (projectId, markId, input) => pdfMarkService.update(projectId, markId, input))
+  receive('pdfMarks:delete', (projectId, markId) => pdfMarkService.remove(projectId, markId))
+  receive('literature:restore', (projectId, itemId) => literatureService.restoreItem(projectId, itemId))
+  receive('literature:restoreCollection', (projectId, collectionId) => literatureService.restoreCollection(projectId, collectionId))
+  receive('literature:exportBib', async (projectId, itemIds) => {
+    const ids = Array.isArray(itemIds) ? itemIds.map(Number).filter(Number.isSafeInteger) : []
+    if (!ids.length) throw new Error('请先选择要导出的文献')
+    const entries = ids.map(id => {
+      try { return literatureService.getItem(projectId, id) } catch { return null }
+    }).filter(Boolean)
+    if (!entries.length) throw new Error('没有可导出的文献')
+    const content = literatureService.exportBibText(entries)
+    const title = entries.length === 1 ? entries[0].title.replace(/[\\/:*?"<>|]/g, '').slice(0, 80) : `BongProject-${entries.length}篇文献`
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: '导出 BibTeX',
+      defaultPath: path.join(app.getPath('documents'), `${title || 'literature'}.bib`),
+      filters: [{ name: 'BibTeX', extensions: ['bib'] }]
+    })
+    if (canceled || !filePath) return null
+    const target = /\.bib$/i.test(filePath) ? filePath : `${filePath}.bib`
+    await fs.promises.writeFile(target, content, 'utf8')
+    return { path: target, count: entries.length }
+  })
+  receive('literature:openAttachment', async (projectId, itemId, mode, attachmentId) => {
+    if (!['preview', 'reveal', 'open'].includes(mode)) throw new Error('不支持此操作')
+    const file = await literatureService.resolveAttachment(projectId, itemId, attachmentId)
+    if (mode === 'reveal') return shell.showItemInFolder(file.path)
+    if (mode === 'preview') {
+      if (process.platform !== 'darwin') throw new Error('快速预览仅在 macOS 可用')
+      return mainWindow.previewFile(file.path, file.name)
+    }
+    const error = await shell.openPath(file.path)
+    if (error) throw new Error(`无法打开附件：${error}`)
+  })
+  const resolvePdfFile = async (projectId, ref) => {
+    if (!ref || !['asset', 'literature'].includes(ref.type)) throw new Error('无效的 PDF 引用')
+    return ref.type === 'asset'
+      ? assetService.resolveAsset(projectId, ref.assetId)
+      : literatureService.resolveAttachment(projectId, ref.itemId, ref.attachmentId)
+  }
+  const ocrConfigPath = path.join(app.getPath('userData'), 'pdf-ocr.json')
+  const readOcrConfig = () => {
+    try { return JSON.parse(fs.readFileSync(ocrConfigPath, 'utf8')) } catch { return {} }
+  }
+  const hasOcrModels = directory => {
+    try { return fs.statSync(directory).isDirectory() && fs.readdirSync(directory).some(name => name.endsWith('.kpocr')) } catch { return false }
+  }
+  const ocrModelDirectory = () => {
+    const configured = readOcrConfig().modelDir
+    const candidates = [
+      process.env.BONG_PDF_OCR_MODELS,
+      configured,
+      path.join(process.resourcesPath || '', 'pdf-engine', 'models'),
+      path.join(app.getPath('userData'), 'pdf-ocr-models')
+    ].filter(Boolean)
+    return candidates.find(hasOcrModels) || ''
+  }
+  const ocrModelsFor = (directory, languages) => {
+    if (!directory) return []
+    return languages.filter(language => fs.existsSync(path.join(directory, `${language}.kpocr`)))
+  }
+  const ocrToolAvailable = name => [
+    path.join(process.resourcesPath || '', 'ocr', 'bin', name),
+    path.join(__dirname, '..', '..', 'ocr-runtime', 'bin', name),
+    path.join('/opt/homebrew/bin', name),
+    path.join('/usr/local/bin', name)
+  ].some(candidate => fs.existsSync(candidate))
+  const ocrFontFor = languages => {
+    const candidates = [
+      languages.includes('chi_sim') ? '/System/Library/Fonts/Supplemental/Arial Unicode.ttf' : '',
+      path.join(process.resourcesPath || '', 'pdf-engine', 'fonts', 'LiberationSans-Regular.ttf'),
+      path.join(__dirname, '..', '..', 'pdf-engine', 'publish', 'fonts', 'LiberationSans-Regular.ttf')
+    ].filter(Boolean)
+    return candidates.find(candidate => fs.existsSync(candidate)) || ''
+  }
+  receive('voice:status', async modelId => voice.status(modelId))
+  receive('voice:models', async () => voice.models())
+  receive('voice:ensurePermission', async () => {
+    if (process.platform !== 'darwin') return true
+    if (systemPreferences.getMediaAccessStatus('microphone') === 'granted') return true
+    return systemPreferences.askForMediaAccess('microphone')
+  })
+  receive('voice:download', async modelId => {
+    const push = payload => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('voice:progress', payload)
+    }
+    await voice.ensureModel(modelId, push)
+    return voice.status(modelId)
+  })
+  receive('voice:cancelDownload', async modelId => voice.cancelDownload(modelId))
+  receive('voice:transcribe', async (audio, options = {}) => {
+    const buffer = Buffer.isBuffer(audio) ? audio : Buffer.from(audio)
+    return voice.transcribe(buffer, options)
+  })
+  receive('pdf:ocrStatus', async () => {
+    const directory = ocrModelDirectory()
+    const languages = directory ? fs.readdirSync(directory).filter(name => name.endsWith('.kpocr')).map(name => name.replace(/\.kpocr$/, '')) : []
+    return {
+      engine: { directory, languages, configured: Boolean(readOcrConfig().modelDir) },
+      tesseract: { available: ocrToolAvailable('tesseract') && ocrToolAvailable('pdftoppm') }
+    }
+  })
+  receive('pdf:ocrModelsPick', async () => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: '选择包含 .kpocr 文件的引擎 OCR 模型目录',
+      properties: ['openDirectory']
+    })
+    if (canceled || !filePaths.length) return null
+    if (!hasOcrModels(filePaths[0])) throw new Error('这个目录里没有 .kpocr 模型文件')
+    fs.writeFileSync(ocrConfigPath, JSON.stringify({ modelDir: filePaths[0] }, null, 2))
+    const languages = fs.readdirSync(filePaths[0]).filter(name => name.endsWith('.kpocr')).map(name => name.replace(/\.kpocr$/, ''))
+    return { directory: filePaths[0], languages }
+  })
+  const pdfSuffix = method => ({
+    annotate: '-annotated',
+    pages: '-edited',
+    reorder: '-edited',
+    pageplan: '-edited',
+    extract: '-extracted',
+    'text.edit': '-text-edited',
+    'forms.fill': '-filled',
+    'forms.flatten': '-flattened',
+    'redact.apply': '-redacted'
+  }[method] || '-edited')
+  receive('pdf:query', async (projectId, ref, method, params) => {
+    if (!['info', 'forms.read', 'redact.plan'].includes(method)) throw new Error('不支持的 PDF 查询')
+    const file = await resolvePdfFile(projectId, ref)
+    return pdfEngine.request(method, { ...(params || {}), input: file.path })
+  })
+  receive('pdf:edit', async (projectId, ref, method, params) => {
+    if (!['annotate', 'pages', 'pageplan', 'reorder', 'extract', 'text.edit', 'forms.fill', 'forms.flatten', 'redact.apply'].includes(method)) {
+      throw new Error('不支持的 PDF 编辑操作')
+    }
+    const file = await resolvePdfFile(projectId, ref)
+    const base = path.basename(file.path, path.extname(file.path))
+    const defaultPath = path.join(path.dirname(file.path), `${base}${pdfSuffix(method)}.pdf`)
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: '保存编辑后的 PDF',
+      defaultPath,
+      filters: [{ name: 'PDF', extensions: ['pdf'] }]
+    })
+    if (canceled || !filePath) return null
+    if (path.resolve(filePath) === path.resolve(file.path)) throw new Error('不能覆盖原文件，请保存为副本')
+    const result = await pdfEngine.request(method, { ...(params || {}), input: file.path, output: filePath })
+    return { ...result, output: filePath }
+  })
+  receive('pdf:convert', async (projectId, ref, format, pages) => {
+    const file = await resolvePdfFile(projectId, ref)
+    const formats = {
+      text: { extension: 'txt', label: '纯文本' },
+      markdown: { extension: 'md', label: 'Markdown' },
+      html: { extension: 'html', label: 'HTML' },
+      json: { extension: 'json', label: 'JSON' },
+      docx: { extension: 'docx', label: 'Word 文档' },
+      xlsx: { extension: 'xlsx', label: 'Excel 工作簿' },
+      pptx: { extension: 'pptx', label: 'PowerPoint 演示文稿' },
+      epub: { extension: 'epub', label: 'EPUB 电子书' }
+    }
+    const target = formats[format]
+    if (!target) throw new Error('不支持的导出格式')
+    const base = path.basename(file.path, path.extname(file.path))
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: `导出为 ${target.label}`,
+      defaultPath: path.join(path.dirname(file.path), `${base}.${target.extension}`),
+      filters: [{ name: target.label, extensions: [target.extension] }]
+    })
+    if (canceled || !filePath) return null
+    if (path.resolve(filePath) === path.resolve(file.path)) throw new Error('不能覆盖原文件，请选择其他输出路径')
+    const result = await pdfEngine.request('convert', { input: file.path, output: filePath, format, pages })
+    return { ...result, output: filePath }
+  })
+  receive('pdf:merge', async (projectId, ref) => {
+    const file = await resolvePdfFile(projectId, ref)
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: '选择要合并的 PDF（当前文件会排在最前）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'PDF', extensions: ['pdf'] }]
+    })
+    if (canceled || !filePaths.length) return null
+    const inputs = [file.path, ...filePaths.filter(item => path.resolve(item) !== path.resolve(file.path))]
+    const base = path.basename(file.path, path.extname(file.path))
+    const { canceled: saveCanceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: '保存合并后的 PDF',
+      defaultPath: path.join(path.dirname(file.path), `${base}-merged.pdf`),
+      filters: [{ name: 'PDF', extensions: ['pdf'] }]
+    })
+    if (saveCanceled || !filePath) return null
+    if (inputs.some(item => path.resolve(item) === path.resolve(filePath))) throw new Error('不能覆盖参与合并的原文件，请选择其他输出路径')
+    const result = await pdfEngine.request('merge', { inputs, output: filePath })
+    return { ...result, output: filePath }
+  })
+  receive('pdf:ocr', async (projectId, ref, languages = 'eng+chi_sim') => {
+    const file = await resolvePdfFile(projectId, ref)
+    const requested = String(languages).split('+').filter(Boolean)
+    const modelDirectory = ocrModelDirectory()
+    const models = ocrModelsFor(modelDirectory, requested)
+    const base = path.basename(file.path, path.extname(file.path))
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: '保存 OCR 后的可搜索 PDF',
+      defaultPath: path.join(path.dirname(file.path), `${base}-ocr.pdf`),
+      filters: [{ name: 'PDF', extensions: ['pdf'] }]
+    })
+    if (canceled || !filePath) return null
+    if (path.resolve(filePath) === path.resolve(file.path)) throw new Error('不能覆盖原文件，请选择其他输出路径')
+    if (modelDirectory && models.length === requested.length) {
+      const result = await pdfEngine.request('ocr.recognize', {
+        input: file.path,
+        output: filePath,
+        modelDir: modelDirectory,
+        languages: requested,
+        fontPath: ocrFontFor(requested)
+      })
+      return { ...result, output: filePath, provider: 'engine' }
+    }
+    const result = await ocrPdf({ input: file.path, output: filePath, languages, engine: pdfEngine })
+    return { ...result, output: filePath, provider: 'tesseract' }
+  })
+  receive('pdf:ocrText', async (projectId, ref, languages = 'eng+chi_sim') => {
+    const file = await resolvePdfFile(projectId, ref)
+    const requested = String(languages).split('+').filter(Boolean)
+    const modelDirectory = ocrModelDirectory()
+    const models = ocrModelsFor(modelDirectory, requested)
+    if (modelDirectory && models.length === requested.length) {
+      const result = await pdfEngine.request('ocr.recognize', {
+        input: file.path,
+        modelDir: modelDirectory,
+        languages: requested
+      })
+      return { text: result.text, provider: 'engine' }
+    }
+    return { text: await ocrText({ input: file.path, languages }), provider: 'tesseract' }
+  })
+  receive('pdf:reveal', filePath => {
+    if (typeof filePath !== 'string' || !fs.existsSync(filePath)) throw new Error('输出文件不存在')
+    shell.showItemInFolder(filePath)
+    return true
+  })
+  receive('workbench:get', projectId => database.getWorkbench(projectId))
+  receive('workbench:save', (projectId, input) => database.saveWorkbench(projectId, input))
+  receive('workbench:write', async (projectId, ref, data) => {
+    if (!ref || !['asset', 'literature'].includes(ref.type)) throw new Error('无效的文件引用')
+    const file = ref.type === 'asset'
+      ? await assetService.resolveAsset(projectId, ref.assetId)
+      : await literatureService.resolveAttachment(projectId, ref.itemId)
+    if (path.extname(file.path).toLowerCase() !== '.docx' && path.extname(file.path).toLowerCase() !== '.xlsx' && path.extname(file.path).toLowerCase() !== '.pptx') throw new Error('只支持保存 .docx、.xlsx 或 .pptx 文件')
+    const buffer = Buffer.from(String(data || ''), 'base64')
+    if (!buffer.length) throw new Error('文档内容为空')
+    await fs.promises.writeFile(file.path, buffer)
+    return { path: file.path, size: buffer.length }
+  })
+  receive('workbench:resolve', async (projectId, ref) => {
+    if (!ref || !['asset', 'literature'].includes(ref.type)) throw new Error('无效的文件引用')
+    const file = ref.type === 'asset'
+      ? await assetService.resolveAsset(projectId, ref.assetId)
+      : await literatureService.resolveAttachment(projectId, ref.itemId, ref.attachmentId)
+    let exists = true
+    try { await fs.promises.access(file.path) } catch { exists = false }
+    return { path: file.path, name: file.name || path.basename(file.path), exists }
+  })
+  receive('shell:openExternal', async url => {
+    const target = new URL(url)
+    if (!['http:', 'https:', 'mailto:'].includes(target.protocol)) throw new Error('不支持此外部链接')
+    await shell.openExternal(target.href)
+  })
+  receive('update:check', force => {
+    if (!opencodeOnlyMode()) {
+      return { available: false, disabled: true, reason: 'personal-build', currentVersion: app.getVersion(), latestVersion: '', releaseUrl: '', notes: '', asset: null, parts: [], packaged: app.isPackaged, platform: process.platform }
+    }
+    return updateService.checkForUpdates({ force: Boolean(force) })
+  })
+  receive('update:version', () => app.getVersion())
+  ipcMain.handle('update:download', event => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+      throw new Error('请求来源无效')
+    }
+    if (!opencodeOnlyMode()) throw new Error('个人完整版不参与自动更新')
+    return updateService.downloadAndInstall(event.sender)
+  })
+  receive('paper-watch:invoke', (command, args) => paperWatch.invoke(String(command || ''), args || {}))
+  receive('paper-watch:ai-sync', async payload => {
+    try {
+      const raw = typeof payload?.defaultModels === 'string' ? payload.defaultModels : ''
+      let defaults = {}
+      try { defaults = raw ? JSON.parse(raw) : {} } catch { defaults = {} }
+      const mode = chatKernelMode === 'opencode' ? 'opencode' : 'kimi'
+      let alias = String(defaults?.[mode] || '')
+      let displayName = ''
+      let providerId = ''
+      let baseUrl = ''
+      let apiKey = ''
+      let apiType = 'openai'
+      let model = ''
+      if (mode === 'kimi') {
+        const status = await kimiLive.status().catch(() => null)
+        if (!status?.connected) throw new Error(status?.error || 'AI 对话服务未连接，无法继承默认模型')
+        const models = await kimiLive.listModels()
+        if (!Array.isArray(models) || !models.length) throw new Error('AI 对话没有可用模型')
+        const chosen = models.find(item => String(item.model || '') === alias)
+          || models.find(item => String(item.provider || '') === 'DeepSeek')
+          || models[0]
+        alias = String(chosen.model || '')
+        displayName = String(chosen.display_name || alias)
+        providerId = String(chosen.provider || alias.split('/')[0] || '')
+        const detail = await kimiLive.providerDetail(providerId)
+        baseUrl = String(detail?.base_url || '')
+        apiKey = String(detail?.api_key || '')
+        apiType = String(detail?.type || '') === 'openai_responses' ? 'openai_responses' : 'openai'
+        if (!baseUrl) throw new Error(`模型 ${displayName} 缺少 Base URL`)
+        if (!apiKey) throw new Error(`模型 ${displayName} 没有可用的 API Key，请换用已配置的默认模型`)
+        const slash = alias.indexOf('/')
+        model = slash >= 0 ? alias.slice(slash + 1) : alias
+      } else {
+        const models = await opencodeKernel.listModels()
+        if (!Array.isArray(models) || !models.length) throw new Error('AI 对话没有可用模型')
+        const chosen = models.find(item => String(item.model || '') === alias) || models[0]
+        alias = String(chosen.model || '')
+        displayName = String(chosen.display_name || alias)
+        providerId = String(chosen.provider || alias.split('/')[0] || '')
+        let configFile = {}
+        try {
+          const configPath = path.join(app.getPath('userData'), 'opencode-kernel', 'config', 'opencode', 'opencode.json')
+          configFile = JSON.parse(fs.readFileSync(configPath, 'utf8'))
+        } catch { configFile = {} }
+        const entry = configFile?.providers?.[providerId] || {}
+        baseUrl = String(entry?.settings?.baseURL || entry?.options?.baseURL || entry?.baseURL || '')
+        apiKey = String(entry?.settings?.apiKey || entry?.options?.apiKey || entry?.apiKey || '')
+        apiType = /responses/i.test(String(entry?.package || entry?.npm || '')) ? 'openai_responses' : 'openai'
+        if (!baseUrl) throw new Error(`模型 ${displayName} 缺少 Base URL`)
+        if (!apiKey) throw new Error(`模型 ${displayName} 没有可用的 API Key，请换用已配置的默认模型`)
+        const slash = alias.indexOf('/')
+        model = slash >= 0 ? alias.slice(slash + 1) : alias
+      }
+      const result = await paperWatch.invoke('apply_ai_config', {
+        config: { base_url: baseUrl, api_key: apiKey, model, api_type: apiType }
+      })
+      return {
+        ok: true,
+        mode,
+        alias,
+        model,
+        provider: providerId,
+        displayName,
+        baseUrl,
+        apiType,
+        message: result?.message || ''
+      }
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) }
+    }
+  })
+  receive('paper-watch:dialog:open', options => paperWatch.openDialog(options || {}))
+  receive('paper-watch:dialog:save', options => paperWatch.saveDialog(options || {}))
+  receive('paper-watch:openExternal', url => paperWatch.openExternal(url))
+  receive('paper-watch:openPath', target => paperWatch.openPath(target))
+  receive('browser:show', input => browserService.show(input || {}))
+  receive('browser:navigate', input => browserService.navigate(input || {}))
+  receive('browser:action', input => browserService.action(input || {}))
+  receive('browser:hide', input => browserService.hide(input || {}))
+  receive('browser:close', input => browserService.close(input || {}))
+  receive('browser:closeProject', projectId => browserService.closeProject(projectId))
+  receive('browser:openExternal', url => browserService.openExternal(url))
+  receive('browser:settings:get', () => browserSettings.get())
+  receive('browser:settings:save', patch => browserSettings.save(patch || {}))
+  receive('browser:settings:pickDownloadDir', async () => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { title: '选择下载文件夹', properties: ['openDirectory', 'createDirectory'] })
+    return canceled || !filePaths?.length ? '' : filePaths[0]
+  })
+  receive('browser:chrome:profiles', () => chromeImport.profiles())
+  receive('browser:chrome:state', () => chromeImport.state())
+  receive('browser:chrome:import', (profileDir, options) => chromeImport.importProfile(profileDir, options || {}))
+  receive('browser:chrome:pick', async () => {
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      title: '选择 Chrome 的 Bookmarks 文件或导出的书签 HTML',
+      defaultPath: path.join(CHROME_ROOT, 'Default'),
+      properties: ['openFile']
+    })
+    if (canceled || !filePaths?.length) return null
+    return chromeImport.importFromFile(filePaths[0])
+  })
+  receive('browser:chrome:revealApp', () => {
+    try { shell.showItemInFolder(app.getPath('exe')); return true } catch { return false }
+  })
+  receive('browser:chrome:sync', () => chromeImport.sync())
+  receive('browser:chrome:clear', () => chromeImport.clear())
+  receive('browser:chrome:permission', () => {
+    shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles').catch(() => {})
+    return true
+  })
+  receive('browser:literature:preview', async (projectId, key) => {
+    const meta = await enrichLiteratureMeta(await browserService.captureLiterature(projectId, key))
+    return { meta, hasPdf: Boolean(meta.pdfUrl || /\.pdf(?:$|\?)/i.test(meta.url || '')) }
+  })
+  receive('browser:literature:save', (projectId, key, options) => saveWebToLiterature(projectId, key, options || {}))
+  receive('browser:project', projectId => {
+    if (projectId === null) { activeBrowserProjectId = null; return null }
+    const id = Number(projectId)
+    try {
+      database.getProject(id)
+      activeBrowserProjectId = id
+      return id
+    } catch (error) {
+      activeBrowserProjectId = null
+      throw error
+    }
+  })
+  receive('workbench:read', async (projectId, ref) => {
+    if (!ref || !['asset', 'literature'].includes(ref.type)) throw new Error('无效的文件引用')
+    const file = ref.type === 'asset'
+      ? await assetService.resolveAsset(projectId, ref.assetId)
+      : await literatureService.resolveAttachment(projectId, ref.itemId, ref.attachmentId)
+    const stat = await fs.promises.stat(file.path)
+    if (stat.size > 100 * 1024 * 1024) throw new Error('文件超过 100MB，请在系统应用中打开')
+    const ext = path.extname(file.path).toLowerCase()
+    const name = file.name || path.basename(file.path)
+    const mime = {
+      '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+      '.webp': 'image/webp', '.svg': 'image/svg+xml', '.bmp': 'image/bmp', '.tif': 'image/tiff', '.tiff': 'image/tiff'
+    }
+    if (ext === '.pdf') return { type: 'pdf', name, ext, path: file.path, data: (await fs.promises.readFile(file.path)).toString('base64') }
+    if (ext === '.docx' || ext === '.doc') {
+      if (stat.size > 60 * 1024 * 1024) throw new Error('文档超过 60MB，请在 Word 中打开')
+      return { type: 'docx', name, ext, legacy: ext === '.doc', data: (await fs.promises.readFile(file.path)).toString('base64') }
+    }
+    if (ext === '.xlsx') {
+      if (stat.size > 60 * 1024 * 1024) throw new Error('工作簿超过 60MB，请在 Excel 中打开')
+      return { type: 'xlsx', name, ext, data: (await fs.promises.readFile(file.path)).toString('base64') }
+    }
+    if (ext === '.pptx') {
+      if (stat.size > 120 * 1024 * 1024) throw new Error('演示文稿超过 120MB，请在 PowerPoint 中打开')
+      return { type: 'pptx', name, ext, data: (await fs.promises.readFile(file.path)).toString('base64') }
+    }
+    if (['.xlsx', '.xls', '.csv', '.tsv', '.ods'].includes(ext)) {
+      if (stat.size > 50 * 1024 * 1024) throw new Error('表格文件超过 50MB，请在 Excel 中打开')
+      return { type: 'sheet', name, ext, data: (await fs.promises.readFile(file.path)).toString('base64') }
+    }
+    if (mime[ext]) {
+      if (stat.size > 30 * 1024 * 1024) throw new Error('图片超过 30MB，请在系统应用中打开')
+      return { type: 'image', name, ext, mime: mime[ext], data: (await fs.promises.readFile(file.path)).toString('base64') }
+    }
+    if (ext === '.html' || ext === '.htm') {
+      if (stat.size > 5 * 1024 * 1024) throw new Error('网页文件超过 5MB，请在浏览器中打开')
+      return { type: 'html', name, ext, path: file.path, url: pathToFileURL(file.path).href, text: await fs.promises.readFile(file.path, 'utf8') }
+    }
+    const textExt = new Set(['.md', '.markdown', '.tex', '.bib', '.txt', '.py', '.r', '.do', '.m', '.jl', '.c', '.cpp', '.h', '.rs', '.js', '.mjs', '.ts', '.tsx', '.jsx', '.sql', '.sas', '.sh', '.zsh', '.toml', '.yaml', '.yml', '.json', '.log', '.html', '.css', '.scss', '.xml', '.ini', '.cfg', '.conf', '.rmd', '.qmd', '.ipynb'])
+    if (textExt.has(ext)) {
+      if (stat.size > 5 * 1024 * 1024) throw new Error('文本文件超过 5MB，请在系统应用中打开')
+      return { type: 'text', name, ext, text: await fs.promises.readFile(file.path, 'utf8') }
+    }
+    return { type: 'unsupported', name, ext }
+  })
+  receive('bongmaster:status', () => bongmaster.status())
+  receive('bongmaster:notes', projectId => {
+    const project = database.getProject(projectId)
+    if (!project.bongmaster_id) {
+      return { linked: false, local: true, available: true, notes: localNotes.listNotes(projectId), error: '', path: '' }
+    }
+    const status = bongmaster.status()
+    return { linked: true, local: false, notes: status.available ? bongmaster.listNotes(project.bongmaster_id) : [], ...status }
+  })
+  receive('bongmaster:note:create', (projectId, input) => {
+    const project = database.getProject(projectId)
+    if (project.bongmaster_id) return bongmaster.createNote(project.bongmaster_id, input)
+    return localNotes.createNote(projectId, input)
+  })
+  receive('bongmaster:note:update', (projectId, noteId, input, expectedHash) => {
+    const project = database.getProject(projectId)
+    if (project.bongmaster_id) return bongmaster.updateNote(noteId, input, expectedHash)
+    return localNotes.updateNote(projectId, noteId, input, expectedHash)
+  })
+  receive('bongmaster:note:delete', (projectId, noteId) => {
+    const project = database.getProject(projectId)
+    if (project.bongmaster_id) return bongmaster.deleteNote(noteId)
+    return localNotes.deleteNote(projectId, noteId)
+  })
+  receive('bongmaster:note:restore', (projectId, noteId) => {
+    const project = database.getProject(projectId)
+    if (project.bongmaster_id) return bongmaster.restoreNote(noteId)
+    return localNotes.restoreNote(projectId, noteId)
+  })
+  receive('bongmaster:categories', projectId => {
+    const project = database.getProject(projectId)
+    if (project.bongmaster_id) return bongmaster.listCategories()
+    return localNotes.listCategories(projectId)
+  })
+  receive('bongmaster:category:create', (projectId, name) => {
+    const project = database.getProject(projectId)
+    if (project.bongmaster_id) return bongmaster.createCategory(name)
+    return localNotes.createCategory(projectId, name)
+  })
+  receive('bongmaster:category:delete', (projectId, name) => {
+    const project = database.getProject(projectId)
+    if (project.bongmaster_id) return bongmaster.deleteCategory(name)
+    return localNotes.deleteCategory(projectId, name)
+  })
+  receive('notes:imageBaseDir', projectId => {
+    const project = database.getProject(projectId)
+    return noteImages.baseDirFor(Boolean(project?.bongmaster_id))
+  })
+  receive('notes:saveImage', (projectId, noteId, imageData, ext) => {
+    const project = database.getProject(projectId)
+    return noteImages.saveImage(Boolean(project?.bongmaster_id), noteId, imageData, ext)
+  })
+  receive('bongmaster:tasks', projectId => {
+    const project = database.getProject(projectId)
+    const status = bongmaster.status()
+    if (status.available) {
+      try { bongmaster.ensureProjectTags(database.listProjects().filter(item => Number(item.focus) === 1)) } catch { /* 标签同步失败不阻塞列表 */ }
+    }
+    return {
+      linked: Boolean(project.bongmaster_id),
+      projectName: project.name,
+      lists: status.available ? bongmaster.taskLists() : [],
+      tasks: status.available ? bongmaster.listProjectTasks(project) : [],
+      ...status
+    }
+  })
+  receive('bongmaster:task:create', (projectId, input) => {
+    const project = database.getProject(projectId)
+    return bongmaster.createTask(project, input)
+  })
+  receive('bongmaster:task:delete', (projectId, taskId) => {
+    const project = database.getProject(projectId)
+    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
+    if (!related) throw new Error('只能删除与本项目相关的任务或提醒')
+    return bongmaster.deleteTask(taskId)
+  })
+  receive('bongmaster:task:complete', (projectId, taskId, completed) => {
+    const project = database.getProject(projectId)
+    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
+    if (!related) throw new Error('只能更新与本项目相关的任务或提醒')
+    return bongmaster.setTaskCompleted(taskId, completed)
+  })
+  receive('bongmaster:task:get', (projectId, taskId) => {
+    const project = database.getProject(projectId)
+    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
+    if (!related) throw new Error('只能查看与本项目相关的任务或提醒')
+    return bongmaster.taskBundle(taskId)
+  })
+  receive('bongmaster:task:update', (projectId, taskId, patch) => {
+    const project = database.getProject(projectId)
+    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
+    if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
+    return bongmaster.updateTask(taskId, patch)
+  })
+  receive('bongmaster:task:subtask:create', (projectId, taskId, title) => {
+    const project = database.getProject(projectId)
+    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
+    if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
+    return bongmaster.createSubtask(taskId, title)
+  })
+  receive('bongmaster:task:subtask:update', (projectId, subtaskId, patch) => bongmaster.updateSubtask(subtaskId, patch))
+  receive('bongmaster:task:subtask:delete', (projectId, subtaskId) => bongmaster.deleteSubtask(subtaskId))
+  receive('bongmaster:task:attachment:add', async (projectId, taskId) => {
+    const project = database.getProject(projectId)
+    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
+    if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
+    const picked = await dialog.showOpenDialog(mainWindow, { properties: ['openFile'] })
+    if (picked.canceled || !picked.filePaths.length) return null
+    const file = picked.filePaths[0]
+    const stat = await fs.promises.stat(file)
+    if (stat.size > 50 * 1024 * 1024) throw new Error('附件不能超过 50MB')
+    const buffer = await fs.promises.readFile(file)
+    const ext = path.extname(file).toLowerCase()
+    const mime = ({ '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.csv': 'text/csv', '.txt': 'text/plain', '.md': 'text/markdown', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })[ext] || 'application/octet-stream'
+    return bongmaster.addAttachment(taskId, { name: path.basename(file), buffer, mime })
+  })
+  receive('bongmaster:task:attachment:open', (projectId, attachmentId) => {
+    const attachment = bongmaster.attachmentById(attachmentId)
+    if (!attachment) throw new Error('附件不存在')
+    return shell.openPath(attachment.path)
+  })
+  receive('bongmaster:task:attachment:delete', (projectId, attachmentId) => bongmaster.deleteAttachment(attachmentId))
+  receive('bongmaster:formal-tasks', projectId => {
+    const project = database.getProject(projectId)
+    const status = bongmaster.status()
+    return {
+      linked: Boolean(project.bongmaster_id),
+      projectName: project.name,
+      tasks: status.available ? bongmaster.listFormalTasks(project) : [],
+      ...status
+    }
+  })
+  receive('bongmaster:formal-task:get', (projectId, taskId) => {
+    const project = database.getProject(projectId)
+    return bongmaster.formalTaskRow(bongmaster.formalTask(project, taskId))
+  })
+  receive('bongmaster:formal-task:create', (projectId, input) => bongmaster.createFormalTask(database.getProject(projectId), input))
+  receive('bongmaster:formal-task:update', (projectId, taskId, patch) => bongmaster.updateFormalTask(database.getProject(projectId), taskId, patch))
+  receive('bongmaster:formal-task:delete', (projectId, taskId) => bongmaster.deleteFormalTask(database.getProject(projectId), taskId))
+  receive('bongmaster:calendars', () => bongmaster.calendarList())
+  receive('bongmaster:events', projectId => {
+    const project = database.getProject(projectId)
+    return bongmaster.status().available ? bongmaster.listProjectEvents(project) : []
+  })
+  receive('bongmaster:event:create', (projectId, input) => {
+    const project = database.getProject(projectId)
+    return bongmaster.createEvent(input, project)
+  })
+  receive('bongmaster:event:update', (projectId, eventId, patch) => { database.getProject(projectId); return bongmaster.updateEvent(eventId, patch) })
+  receive('bongmaster:event:delete', (projectId, eventId) => { database.getProject(projectId); return bongmaster.deleteEvent(eventId) })
+  receive('localtask:list', projectId => { database.getProject(projectId); return localTasks.list(projectId) })
+  receive('localtask:get', (projectId, taskId) => { database.getProject(projectId); return localTasks.get(projectId, taskId) })
+  receive('localtask:create', (projectId, input) => { database.getProject(projectId); return localTasks.create(projectId, input) })
+  receive('localtask:update', (projectId, taskId, patch) => { database.getProject(projectId); return localTasks.update(projectId, taskId, patch) })
+  receive('localtask:delete', (projectId, taskId) => { database.getProject(projectId); return localTasks.remove(projectId, taskId) })
+  receive('localtask:complete', (projectId, taskId, completed) => { database.getProject(projectId); return localTasks.setCompleted(projectId, taskId, completed) })
+  receive('localtask:subtask:create', (projectId, taskId, title) => localTasks.createSubtask(projectId, taskId, title))
+  receive('localtask:subtask:update', (projectId, subtaskId, patch) => localTasks.updateSubtask(projectId, subtaskId, patch))
+  receive('localtask:subtask:delete', (projectId, subtaskId) => localTasks.deleteSubtask(projectId, subtaskId))
+  receive('localtask:attachment:add', async (projectId, taskId) => {
+    localTasks.task(projectId, taskId)
+    const picked = await dialog.showOpenDialog(mainWindow, { properties: ['openFile'] })
+    if (picked.canceled || !picked.filePaths.length) return null
+    const file = picked.filePaths[0]
+    const stat = await fs.promises.stat(file)
+    if (stat.size > 50 * 1024 * 1024) throw new Error('附件不能超过 50MB')
+    const buffer = await fs.promises.readFile(file)
+    const ext = path.extname(file).toLowerCase()
+    const mime = ({ '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.csv': 'text/csv', '.txt': 'text/plain', '.md': 'text/markdown', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })[ext] || 'application/octet-stream'
+    return localTasks.addAttachment(projectId, taskId, { name: path.basename(file), buffer, mime })
+  })
+  receive('localtask:attachment:open', (projectId, attachmentId) => {
+    const file = localTasks.attachmentPath(projectId, attachmentId)
+    if (!file) throw new Error('附件不存在')
+    return shell.openPath(file)
+  })
+  receive('localtask:attachment:delete', (projectId, attachmentId) => localTasks.deleteAttachment(projectId, attachmentId))
+  receive('chat:scan', force => chatService.scan({ force: Boolean(force) }))
+  receive('chat:sessions', (projectId, query) => {
+    database.getProject(projectId)
+    return chatService.listSessions(projectId, query)
+  })
+  receive('chat:session', (projectId, sessionId) => {
+    database.getProject(projectId)
+    return chatService.getSession(projectId, sessionId)
+  })
+  receive('chat:tokenTodayTotal', () => chatService.todayTokenTotal())
+  receive('chat:tokenUsage', projectId => {
+    database.getProject(projectId)
+    return chatService.tokenUsage(projectId)
+  })
+  receive('chat:update', async (projectId, sessionId, changes) => {
+    database.getProject(projectId)
+    chatService.validateChanges(changes)
+    if (changes?.title) {
+      const row = chatService.getSourceSession(projectId, sessionId)
+      const apiId = row?.source_session_id
+      if (row?.source === 'kimi' && row.agent_kind === 'main' && apiId && !apiId.includes(':')) {
+        const status = await kimiLive.status()
+        if (status.authenticated) await kimiLive.updateSession(apiId, { title: changes.title })
+      } else if (row?.source === 'opencode' && row.agent_kind === 'main' && apiId) {
+        await opencodeKernel.updateSession(apiId, { title: changes.title }).catch(() => {})
+      }
+    }
+    if (changes?.is_archived !== undefined) await syncArchiveToKernel(projectId, [sessionId], Boolean(changes.is_archived))
+    const updated = chatService.updateSession(projectId, sessionId, changes)
+    updateDockMenu()
+    return updated
+  })
+  receive('chat:updateMany', async (projectId, sessionIds, changes) => {
+    database.getProject(projectId)
+    if (changes?.is_archived !== undefined) await syncArchiveToKernel(projectId, sessionIds, Boolean(changes.is_archived))
+    const result = chatService.updateSessions(projectId, sessionIds, changes)
+    updateDockMenu()
+    return result
+  })
+  receive('chat:applyRemote', (projectId, session) => {
+    database.getProject(projectId)
+    return chatService.applyRemoteSession(projectId, session)
+  })
+  receive('chat:forgetSource', (projectId, sourceId) => {
+    database.getProject(projectId)
+    return chatService.removeBySourceSessionId(projectId, sourceId)
+  })
+  receive('chat:delete', (projectId, sessionId) => {
+    database.getProject(projectId)
+    const result = chatService.removeSession(projectId, sessionId)
+    updateDockMenu()
+    return result
+  })
+  receive('chat:file', (projectId, sessionId, href) => {
+    const session = chatService.getSession(projectId, sessionId)
+    return assetService.resolveFilePath(projectId, href, session.cwd)
+  })
+  receive('file:openPath', filePath => {
+    const target = path.resolve(String(filePath || ''))
+    if (!fs.existsSync(target)) throw new Error('文件不存在')
+    return shell.openPath(target).then(error => {
+      if (error) throw new Error(error)
+      return { path: target }
+    })
+  })
+  receive('file:revealPath', filePath => {
+    const target = path.resolve(String(filePath || ''))
+    if (!fs.existsSync(target)) throw new Error('文件不存在')
+    shell.showItemInFolder(target)
+    return { path: target }
+  })
+  receive('chat:copyPath', (projectId, sessionId) => {
+    const session = chatService.getSession(projectId, sessionId)
+    if (!session.file_path) throw new Error('这条对话没有原始文件地址')
+    clipboard.writeText(session.file_path)
+    return { path: session.file_path }
+  })
+  receive('chat:reveal', (projectId, sessionId) => {
+    const session = chatService.getSession(projectId, sessionId)
+    if (!session.file_path || !fs.existsSync(session.file_path)) throw new Error('找不到原始对话文件')
+    shell.showItemInFolder(session.file_path)
+    return { path: session.file_path }
+  })
+  receive('chat:export', async (projectId, sessionId) => {
+    const session = chatService.getSession(projectId, sessionId)
+    const safeTitle = String(session.title || '对话').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || '对话'
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: '导出 AI 对话',
+      defaultPath: `${safeTitle}.md`,
+      filters: [{ name: 'Markdown', extensions: ['md'] }]
+    })
+    if (canceled || !filePath) return null
+    const meta = [
+      session.source ? `来源：${session.source}` : '',
+      session.model ? `模型：${session.model}` : '',
+      session.cwd ? `工作目录：${session.cwd}` : '',
+      session.updated_at ? `更新时间：${new Date(session.updated_at).toLocaleString('zh-CN')}` : ''
+    ].filter(Boolean)
+    const lines = [`# ${session.title || '未命名对话'}`, '', ...meta.map(line => `- ${line}`), '', '---', '']
+    for (const message of session.messages || []) {
+      if (message.role !== 'user' && message.role !== 'assistant') continue
+      lines.push(`## ${message.role === 'user' ? '用户' : '助手'}`, '', String(message.content || '').trim() || '（空）', '')
+    }
+    fs.writeFileSync(filePath, lines.join('\n'), 'utf8')
+    return { path: filePath }
+  })
+  receive('kimi:setMode', mode => {
+    if (opencodeOnlyMode()) {
+      chatKernelMode = 'opencode'
+      return chatKernelMode
+    }
+    chatKernelMode = mode === 'opencode' ? 'opencode' : 'kimi'
+    saveChatKernelMode(chatKernelMode)
+    return chatKernelMode
+  })
+  receive('kimi:status', force => activeKernel().status(Boolean(force)))
+  receive('kimi:restartServer', () => activeKernel().restartServer())
+  receive('kimi:authStatus', () => activeKernel().authStatus())
+  receive('kimi:oauthStart', region => requireKimi().startOauthLogin(region))
+  receive('kimi:oauthPoll', () => requireKimi().pollOauthLogin())
+  receive('kimi:oauthCancel', () => requireKimi().cancelOauthLogin())
+  receive('kimi:logout', () => requireKimi().logout())
+  receive('kimi:usage', () => requireKimi().oauthUsage())
+  receive('kimi:userinfo', () => requireKimi().oauthUserinfo())
+  receive('kimi:providerDetail', id => activeKernel().providerDetail(id))
+  receive('kimi:providerSave', input => {
+    const id = String(input?.id || '').trim()
+    const editing = Boolean(input?.editing)
+    const body = { ...input }
+    delete body.id
+    delete body.editing
+    return editing && id ? activeKernel().updateProvider(id, body) : activeKernel().createProvider({ ...body, id })
+  })
+  receive('kimi:providerDelete', id => activeKernel().deleteProvider(id))
+  const kimiKernelUrl = async () => {
+    if (chatKernelMode !== 'kimi') throw new Error('OpenCode 模式下无法打开 Kimi 设置')
+    const status = await kimiLive.discover(true)
+    if (!status.authenticated) throw new Error(status.error || 'Kimi 本地服务尚未就绪')
+    return `http://${status.host}:${status.port}/#token=${encodeURIComponent(kimiLive.readToken())}`
+  }
+  receive('kimi:kernelUrl', () => kimiKernelUrl())
+  receive('kimi:openSettings', async () => {
+    const url = await kimiKernelUrl()
+    await shell.openExternal(url)
+    return url
+  })
+  receive('kimi:projectForSource', async sourceSessionId => {
+    const id = String(sourceSessionId || '')
+    if (!id) return null
+    const indexed = chatService.projectForSource(id)
+    if (indexed) return indexed
+    if (id.startsWith('ses_')) {
+      const session = await opencodeKernel?.getSession(id).catch(() => null)
+      const cwd = String(session?.cwd || '')
+      if (cwd) return chatService.findProjectId(cwd)
+      return null
+    }
+    if (kimiLive) {
+      const session = await kimiLive.getSession(id).catch(() => null)
+      const cwd = String(session?.workspace_root || session?.workspaceRoot || session?.cwd || '')
+      if (cwd) return chatService.findProjectId(cwd)
+    }
+    return null
+  })
+  receive('kimi:projectRoots', projectId => projectDirectoryRoots(projectId))
+  receive('opencode:info', async () => ({ ...opencodeUpdater.info(), kernel: await opencodeKernel.status().catch(() => null) }))
+  receive('opencode:checkUpdate', async () => {
+    await opencodeUpdater.checkLatest({ force: true })
+    return opencodeUpdater.info()
+  })
+  receive('opencode:update', async version => {
+    await opencodeUpdater.update(version || undefined)
+    await opencodeKernel.restartServer().catch(() => {})
+    return opencodeUpdater.info()
+  })
+  receive('opencode:rollback', async () => {
+    opencodeUpdater.rollback()
+    await opencodeKernel.restartServer().catch(() => {})
+    return opencodeUpdater.info()
+  })
+  receive('opencode:integrations', () => opencodeKernel.listIntegrations())
+  receive('opencode:credentials', () => opencodeKernel.listCredentials())
+  receive('opencode:connectKey', (id, key, options) => opencodeKernel.connectIntegrationKey(String(id || ''), String(key || ''), options || {}))
+  receive('opencode:removeCredential', id => opencodeKernel.removeCredential(String(id || '')))
+  receive('opencode:activateCredential', id => opencodeKernel.activateCredential(String(id || '')))
+  receive('opencode:openSkillsFolder', async () => {
+    const dir = path.join(app.getPath('userData'), 'opencode-kernel', 'config', 'opencode', 'skill')
+    fs.mkdirSync(dir, { recursive: true })
+    const error = await shell.openPath(dir)
+    if (error) throw new Error(error)
+    return dir
+  })
+  receive('opencode:skillSources', () => opencodeKernel.skillSources())
+  receive('opencode:customProviders', () => opencodeKernel.listCustomProviders())
+  receive('opencode:saveCustomProvider', async input => {
+    const result = opencodeKernel.saveCustomProvider(input || {})
+    await opencodeKernel.restartServer().catch(() => {})
+    return result
+  })
+  receive('opencode:removeCustomProvider', async id => {
+    const result = opencodeKernel.removeCustomProvider(String(id || ''))
+    await opencodeKernel.restartServer().catch(() => {})
+    return result
+  })
+  receive('opencode:fetchModels', input => opencodeKernel.fetchRemoteModels(input || {}))
+  receive('kimi:connect', () => activeKernel().connect())
+  receive('kimi:sessions', () => activeKernel().listSessions())
+  receive('kimi:syncSessions', async () => {
+    if (chatKernelMode === 'opencode') return syncOpenCodeSessions()
+    const sessions = await kimiLive.listSessions()
+    const apply = database.db.transaction(() => {
+      for (const session of sessions) chatService.applyRemoteSessionBySource(session)
+    })
+    apply()
+    return sessions.length
+  })
+  receive('kimi:models', () => activeKernel().listModels())
+  receive('kimi:providers', () => activeKernel().listProviders())
+  receive('kimi:workspace:ensure', root => activeKernel().ensureWorkspace(root))
+  receive('kimi:workspace:skills', workspaceId => activeKernel().listWorkspaceSkills(workspaceId))
+  receive('kimi:session:get', sessionId => kernelForSession(sessionId).getSession(sessionId))
+  receive('kimi:session:create', input => activeKernel().createSession(input))
+  receive('kimi:session:profile', (sessionId, input) => kernelForSession(sessionId).updateSession(sessionId, input))
+  receive('kimi:session:fork', async (sessionId, input) => {
+    if (kernelForSession(sessionId) !== opencodeKernel) return kimiLive.forkSession(sessionId, input)
+    const created = await opencodeKernel.forkSession(sessionId, input)
+    if (!created?.id) return created
+    let rowId = ''
+    try {
+      const data = await opencodeKernel.getSessionSync(created.id)
+      chatService.upsertOpenCodeSession(data.session || created, data.messages || [], data.usage || [])
+      chatService.refreshProjectLinks()
+      rowId = `opencode:${created.id}`
+    } catch { /* 索引同步失败时前端仍会重试刷新 */ }
+    return { ...created, chat_row_id: rowId }
+  })
+  receive('kimi:session:skills', sessionId => kernelForSession(sessionId).listSkills(sessionId))
+  receive('kimi:skill:activate', (sessionId, input) => kernelForSession(sessionId).activateSkill(sessionId, input))
+  receive('kimi:session:turns', (sessionId, options) => kernelForSession(sessionId).getTurns(sessionId, options))
+  receive('kimi:session:compact', sessionId => kernelForSession(sessionId).compactSession(sessionId))
+  receive('kimi:session:contextSummary', (sessionId, agentId) => kernelForSession(sessionId).getContextSummary(sessionId, agentId))
+  receive('kimi:session:contextItems', (sessionId, options) => kernelForSession(sessionId).getContextItems(sessionId, options))
+  receive('kimi:session:undo', (sessionId, input) => kernelForSession(sessionId).undoSession(sessionId, input))
+  receive('kimi:session:title', sessionId => kernelForSession(sessionId).generateTitle(sessionId))
+  receive('kimi:session:cancel', (sessionId, agentId) => kernelForSession(sessionId).cancelSession(sessionId, agentId))
+  receive('kimi:session:continue', sessionId => kernelForSession(sessionId).continueSession(sessionId))
+  receive('kimi:side:start', sessionId => kernelForSession(sessionId).startSideChat(sessionId))
+  receive('kimi:side:close', (sessionId, agentId) => kernelForSession(sessionId).closeAgent(sessionId, agentId))
+  receive('kimi:session:delete', sessionId => kernelForSession(sessionId).deleteSession(sessionId))
+  receive('kimi:prompt:submit', (sessionId, input) => kernelForSession(sessionId).submitPrompt(sessionId, input))
+  receive('kimi:prompt:steer', (sessionId, input) => kernelForSession(sessionId).steerPrompt(sessionId, input))
+  receive('kimi:prompt:abort', (sessionId, promptId) => kernelForSession(sessionId).abortPrompt(sessionId, promptId))
+  receive('kimi:prompts:list', sessionId => kernelForSession(sessionId).listPrompts(sessionId))
+  receive('kimi:prompts:steer', (sessionId, promptIds) => kernelForSession(sessionId).steerPrompts(sessionId, promptIds))
+  receive('kimi:interactions', sessionId => kernelForSession(sessionId).listInteractions(sessionId))
+  receive('kimi:interaction:resolve', (sessionId, interactionId, body) => kernelForSession(sessionId).resolveInteraction(sessionId, interactionId, body))
+  receive('kimi:task:command', (type, input) => (input?.sessionId ? kernelForSession(input.sessionId) : activeKernel()).taskCommand(type, input))
+  receive('app:clipboard:readText', () => clipboard.readText())
+  receive('app:clipboard:writeText', text => {
+    clipboard.writeText(String(text ?? ''))
+    return true
+  })
+  receive('app:clipboard:readFilePaths', () => {
+    const paths = []
+    const add = value => {
+      const filePath = String(value || '')
+      if (!filePath || !path.isAbsolute(filePath)) return
+      try { if (fs.existsSync(filePath)) paths.push(filePath) } catch { /* skip unreadable */ }
+    }
+    const decode = value => String(value || '')
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&')
+      .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+      .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    try {
+      const buffer = clipboard.readBuffer('NSFilenamesPboardType')
+      if (buffer?.length) {
+        const xml = buffer.toString('utf8')
+        for (const match of xml.matchAll(/<string>([\s\S]*?)<\/string>/g)) add(decode(match[1]))
+      }
+    } catch { /* format unavailable */ }
+    try {
+      const uris = clipboard.read('text/uri-list') || ''
+      for (const line of uris.split(/\r?\n/)) {
+        const value = line.trim()
+        if (!value.startsWith('file://')) continue
+        try { add(fileURLToPath(value)) } catch { /* skip malformed URL */ }
+      }
+    } catch { /* format unavailable */ }
+    return [...new Set(paths)]
+  })
+  ipcMain.on('app:tray:sync', (event, payload) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return
+    const running = (Array.isArray(payload?.running) ? payload.running : []).map(normalizeTrayItem).filter(Boolean)
+    const errors = (Array.isArray(payload?.errors) ? payload.errors : []).map(normalizeTrayItem).filter(Boolean)
+    const done = (Array.isArray(payload?.done) ? payload.done : []).map(normalizeTrayItem).filter(Boolean)
+    const recent = (Array.isArray(payload?.recent) ? payload.recent : []).map(normalizeTrayItem).filter(Boolean)
+    done.sort((a, b) => b.at - a.at)
+    errors.sort((a, b) => b.at - a.at)
+    trayState = { running, errors, done, recent }
+    updateTray()
+    updateDockMenu()
+  })
+  ipcMain.on('app:tray:notify', (event, payload) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return
+    notifyChatDone(payload)
+  })
+  receive('kimi:files:upload', input => activeKernel().uploadFile(input))
+  receive('kimi:files:cache', input => activeKernel().cacheMedia(input))
+  receive('kimi:media:copy', filePath => {
+    const image = nativeImage.createFromPath(String(filePath || ''))
+    if (image.isEmpty()) throw new Error('无法读取这张图片')
+    clipboard.writeImage(image)
+    return { ok: true }
+  })
+  receive('kimi:media:save', async (filePath, name) => {
+    const source = String(filePath || '')
+    if (!fs.existsSync(source)) throw new Error('图片缓存已失效')
+    const { canceled, filePath: target } = await dialog.showSaveDialog(mainWindow, { title: '保存图片', defaultPath: String(name || path.basename(source)) })
+    if (canceled || !target) return { canceled: true }
+    await fs.promises.copyFile(source, target)
+    return { canceled: false, path: target }
+  })
+  receive('kimi:fs:suggest', input => activeKernel().suggestFiles(input))
+  receive('kimi:subscribe', (sessionId, agentIds) => kernelForSession(sessionId).subscribe(sessionId, agentIds))
+  receive('kimi:unsubscribe', sessionId => kernelForSession(sessionId).unsubscribe(sessionId))
+}
+
+function createWindow() {
+  const window = new BrowserWindow({
+    width: 1380, height: 900, minWidth: 760, minHeight: 560, show: false,
+    backgroundColor: '#f7f6f3', title: 'BongProject',
+    acceptFirstMouse: true,
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, scrollBounce: false, backgroundThrottling: false }
+  })
+  mainWindow = window
+  browserService = new BrowserService({
+    window,
+    onState: (projectId, key, state) => {
+      if (!window.isDestroyed()) window.webContents.send('browser:state', { projectId, key, ...state })
+    },
+    onOpenTab: (projectId, url, scope) => {
+      if (!window.isDestroyed()) window.webContents.send('browser:open', { projectId, url, scope: scope === 'clone' ? 'clone' : 'main' })
+    },
+    onNotice: message => {
+      if (!window.isDestroyed()) window.webContents.send('browser:notice', message)
+    },
+    onAction: (projectId, key, action) => {
+      if (!window.isDestroyed()) window.webContents.send('browser:action', { projectId, key, action })
+    },
+    onQuote: (projectId, key, payload) => {
+      if (!window.isDestroyed()) window.webContents.send('browser:quote', { projectId, key, ...payload })
+    },
+    onToggleNavbar: () => {
+      if (!window.isDestroyed()) window.webContents.send('app:toggle-navbar')
+    },
+    getDownloadDirectory: () => browserSettings?.downloadDirectory(app.getPath('downloads')) || app.getPath('downloads')
+  })
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', event => event.preventDefault())
+  window.webContents.on('context-menu', (_event, params) => {
+    if (!params.isEditable) return
+    Menu.buildFromTemplate(editableContextMenuTemplate(params.editFlags)).popup({ window })
+  })
+  window.once('ready-to-show', () => window.show())
+  let titlebarHoverSince = 0
+  let titlebarHoverArmed = true
+  const titlebarHoverTimer = setInterval(() => {
+    if (window.isDestroyed()) return
+    if (!window.isVisible() || !window.isFocused() || window.isFullScreen()) {
+      titlebarHoverSince = 0
+      titlebarHoverArmed = true
+      return
+    }
+    const bounds = window.getBounds()
+    const content = window.getContentBounds()
+    if (content.y <= bounds.y) {
+      titlebarHoverSince = 0
+      titlebarHoverArmed = true
+      return
+    }
+    const point = screen.getCursorScreenPoint()
+    const inTitlebar = point.x >= bounds.x && point.x < bounds.x + bounds.width && point.y >= bounds.y && point.y < content.y
+    if (!inTitlebar) {
+      titlebarHoverSince = 0
+      titlebarHoverArmed = true
+      return
+    }
+    const now = Date.now()
+    if (!titlebarHoverSince) titlebarHoverSince = now
+    if (titlebarHoverArmed && now - titlebarHoverSince >= 300) {
+      titlebarHoverArmed = false
+      window.webContents.send('app:titlebar-hover', { x: Math.round(point.x - content.x), y: Math.round(point.y - content.y) })
+    }
+  }, 60)
+  window.on('closed', () => { clearInterval(titlebarHoverTimer); activeBrowserProjectId = null; browserService?.dispose(); browserService = null; mainWindow = null })
+  window.loadFile(path.join(__dirname, '../dist/renderer/index.html')).then(() => {
+    if (!window.isDestroyed() && !window.isVisible()) window.show()
+  }).catch(error => {
+    dialog.showErrorBox('BongProject 无法加载', error.message)
+    app.quit()
+  })
+}
+
+
+async function startMcpServerMode() {
+  const { createServices } = require('../mcp/context')
+  const { createMcpServer } = require('../mcp/server')
+  const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js')
+  const resources = process.resourcesPath || path.join(__dirname, '..')
+  const context = createServices({
+    userData: app.getPath('userData'),
+    dbPath: path.join(app.getPath('userData'), 'database.db'),
+    bongmasterPath: process.env.BONGMASTER_DB_PATH || path.join(app.getPath('appData'), 'bongmaster-vue', 'database.db'),
+    repoRoot: resources,
+    pdfEngineBinary: '',
+    ocrModels: path.join(resources, 'pdf-engine', 'models')
+  })
+  const server = createMcpServer(context)
+  let shuttingDown = false
+  const shutdown = async () => {
+    if (shuttingDown) return
+    shuttingDown = true
+    try { await server.close() } catch { /* ignore */ }
+    context.close()
+    app.exit(0)
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
+  // 客户端退出后 stdin 会关闭；没有这一步，服务器进程会一直挂着占内存。
+  process.stdin.on('end', shutdown)
+  process.stdin.on('close', shutdown)
+  await server.connect(new StdioServerTransport())
+}
+
+async function exportDataFlow() {
+  const stamp = new Date().toISOString().slice(0, 10)
+  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+    title: '导出 BongProject 数据',
+    defaultPath: `BongProject_backup_${stamp}.db`,
+    filters: [{ name: 'BongProject 备份', extensions: ['db'] }]
+  })
+  if (canceled || !filePath) return
+  try {
+    const result = await database.exportData(filePath)
+    await dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: '导出成功',
+      message: '数据已导出',
+      detail: `项目数量：${result.projectCount}\n保存位置：${result.path}`
+    })
+  } catch (error) {
+    dialog.showErrorBox('导出失败', String(error?.message || error))
+  }
+}
+
+async function importDataFlow() {
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: '导入 BongProject 数据',
+    properties: ['openFile'],
+    filters: [{ name: 'BongProject 备份', extensions: ['db'] }, { name: '所有文件', extensions: ['*'] }]
+  })
+  if (canceled || !filePaths?.length) return
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning',
+    title: '导入数据',
+    message: '导入会完全替换当前数据',
+    detail: '当前项目、来源、资产索引、文献、便签和工作台状态都会被备份文件替换。导入前会自动保留一份当前数据库备份，导入完成后应用将重启。',
+    buttons: ['覆盖导入', '取消'],
+    defaultId: 1,
+    cancelId: 1
+  })
+  if (response !== 0) return
+  try {
+    const result = await database.importData(filePaths[0])
+    await dialog.showMessageBox(mainWindow, {
+      type: 'info',
+      title: '导入成功',
+      message: '数据已导入，应用将重启。',
+      detail: `项目数量：${result.projectCount}`
+    })
+    app.relaunch()
+    app.exit(0)
+  } catch (error) {
+    dialog.showErrorBox('导入失败', String(error?.message || error))
+    if (error?.afterClose) {
+      app.relaunch()
+      app.exit(0)
+    }
+  }
+}
+
+function showMcpConfig() {
+  const config = {
+    mcpServers: {
+      bongproject: {
+        command: app.getPath('exe'),
+        args: ['--mcp-server'],
+        toolTimeoutMs: 1800000
+      }
+    }
+  }
+  dialog.showMessageBox(mainWindow, {
+    type: 'info',
+    title: 'MCP 配置说明',
+    message: 'BongProject MCP 配置',
+    detail: `BongProject 提供标准 MCP Server，可接入支持 MCP 的 AI 应用、桌面客户端、命令行工具或其他 MCP 客户端。
+
+请在所使用客户端的 MCP 配置文件中加入以下配置。不同客户端的配置文件位置和重载方式可能不同，请以该客户端的说明为准。
+
+配置内容:
+${JSON.stringify(config, null, 2)}
+
+保存后按客户端说明重新加载 MCP 配置，即可使用 BongProject 工具（项目、来源、资产、工作台、文献、顶刊检索、便签、AI 对话和 PDF/OCR）。
+
+如果使用源码目录，也可以在项目根目录通过 scripts/bongproject-mcp 启动（stdio）。`,
+    buttons: ['复制配置', '关闭'],
+    defaultId: 1
+  }).then(({ response }) => {
+    if (response !== 0) return
+    clipboard.writeText(JSON.stringify(config, null, 2))
+    dialog.showMessageBox(mainWindow, { type: 'info', title: '已复制', message: 'MCP 配置已复制到剪贴板' })
+  })
+}
+
+function triggerUpdateCheck() {
+  const open = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update:open')
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    mainWindow?.webContents.once('did-finish-load', open)
+    return
+  }
+  focusMainWindow()
+  if (mainWindow.webContents.isLoadingMainFrame()) mainWindow.webContents.once('did-finish-load', open)
+  else open()
+}
+
+function showAbout() {
+  dialog.showMessageBox(mainWindow, {
+    type: 'info',
+    title: '关于 BongProject',
+    message: 'BongProject',
+    detail: `版本 ${app.getVersion()}
+
+本地项目管理工作台：项目、资产索引、工作台、文献库、便签、任务、AI 对话与 PDF/OCR。
+
+数据目录: ${app.getPath('userData')}`
+  })
+}
+
+function buildAppMenu() {
+  return Menu.buildFromTemplate([
+    { role: 'appMenu' },
+    { role: 'editMenu' },
+    { label: '视图', submenu: [{ role: 'togglefullscreen' }] },
+    {
+      label: '数据管理',
+      submenu: [
+        { label: '导出数据…', click: exportDataFlow },
+        { label: '导入数据…', click: importDataFlow },
+        { type: 'separator' },
+        { label: '打开数据目录', click: () => { shell.openPath(app.getPath('userData')) } }
+      ]
+    },
+    {
+      label: '帮助',
+      submenu: [
+        { label: '检查更新…', click: triggerUpdateCheck },
+        { type: 'separator' },
+        { label: 'MCP 配置说明', click: showMcpConfig },
+        { type: 'separator' },
+        { label: '关于 BongProject', click: showAbout }
+      ]
+    },
+    { role: 'windowMenu' }
+  ])
+}
+
+if (isMcpServerMode) {
+  const hideDock = () => {
+    try { app.setActivationPolicy?.('accessory'); app.dock?.hide?.() } catch { /* ignore */ }
+  }
+  hideDock()
+  let readyAt = 0
+  let relaunchAt = 0
+  app.whenReady().then(() => {
+    hideDock()
+    readyAt = Date.now()
+    return startMcpServerMode()
+  }).catch(error => {
+    console.error('[MCP] Failed to start:', error)
+    app.exit(1)
+  })
+  // 后台 MCP 实例会让 macOS 认为 App 已在运行，点图标只会激活这个无窗口进程；
+  // 收到“重新打开”时补拉起一个正常的 GUI 实例（它自己用单实例锁去重）。
+  app.on('activate', () => {
+    hideDock()
+    if (!readyAt || Date.now() - readyAt < 5000) return
+    if (Date.now() - relaunchAt < 3000) return
+    relaunchAt = Date.now()
+    require('node:child_process').spawn(process.execPath, [], { detached: true, stdio: 'ignore' }).unref()
+    setTimeout(hideDock, 200)
+  })
+  return
+}
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return createWindow()
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    mainWindow.focus()
+  })
+  app.whenReady().then(async () => {
+    database = new DatabaseService(path.join(app.getPath('userData'), 'database.db'))
+    database.watch(() => mainWindow?.webContents.send('project:db-changed'))
+    localTasks = new LocalTaskService(database.db, app.getPath('userData'))
+    assetService = new AssetService(database, {
+      onSourceScan: payload => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('asset:sourceScan', payload)
+      }
+    })
+    literatureService = new LiteratureService(database, app.getPath('userData'))
+    pdfMarkService = new PdfMarkService(database)
+    pdfEngine = new PdfEngineService()
+    bongmaster = new BongMasterService(process.env.BONGMASTER_DB_PATH || path.join(app.getPath('appData'), 'bongmaster-vue', 'database.db'))
+    localNotes = new LocalNotesService(database.db)
+    noteImages = new NoteImageService({
+      localBaseDir: path.join(app.getPath('userData'), 'note-images'),
+      linkedBaseDir: path.join(path.dirname(process.env.BONGMASTER_DB_PATH || path.join(app.getPath('appData'), 'bongmaster-vue', 'database.db')), 'images')
+    })
+    chatService = new ChatService(database, { dataDir: app.getPath('userData') })
+    browserSettings = new BrowserSettingsService(app.getPath('userData'), { downloadDir: app.getPath('downloads') })
+    chromeImport = new ChromeImportService({
+      userData: app.getPath('userData'),
+      settings: browserSettings,
+      appPath: app.getPath('exe'),
+      onState: state => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('browser:chrome:state', state)
+      }
+    })
+    kimiLive = new KimiLiveService({
+      mediaDir: path.join(app.getPath('userData'), 'kimi-media'),
+      onEvent: (sessionId, frame) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('kimi:event', { sessionId, frame, source: 'kimi' })
+      }
+    })
+    chatKernelMode = readChatKernelMode()
+    opencodeUpdater = new OpenCodeUpdater({ root: path.join(app.getPath('userData'), 'opencode-runtime') })
+    opencodeKernel = new OpenCodeKernelService({
+      profileDir: path.join(app.getPath('userData'), 'opencode-kernel'),
+      mediaDir: path.join(app.getPath('userData'), 'opencode-media'),
+      resolveBinary: () => opencodeUpdater.binaryPath(),
+      onEvent: (sessionId, frame) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('kimi:event', { sessionId, frame, source: 'opencode' })
+        if (!sessionId && frame?.type === 'session' && frame.turn_ended && frame.session?.id) scheduleOpenCodeSync(frame.session.id)
+      }
+    })
+    activityService = new ActivityService(database, bongmaster)
+    quotaSettings = new QuotaSettingsStore({ dataDir: app.getPath('userData') })
+    quotaService = new QuotaService({ dataDir: app.getPath('userData'), database: database.db })
+    paperWatch = new PaperWatchService({
+      databasePath: path.join(app.getPath('userData'), 'database.db'),
+      legacyDbPath: path.join(app.getPath('appData'), 'com.rrwatch.desktop', 'rrwatch.sqlite'),
+      windowGetter: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+      onEvent: payload => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('paper-watch:event', payload)
+      },
+      onNotify: ({ title, body }) => {
+        try {
+          if (Notification.isSupported()) new Notification({ title, body }).show()
+        } catch { /* 通知失败不影响后台任务 */ }
+      }
+    })
+    setupHandlers()
+    try {
+      browserBridge = await listenForBrowserOpens(app.getPath('userData'), async ({ url, projectId }) => {
+        if (!mainWindow || mainWindow.isDestroyed()) return false
+        const targetUrl = normalizeExternalUrl(url)
+        if (new URL(targetUrl).protocol === 'mailto:') return false
+        const id = Number(projectId ?? activeBrowserProjectId)
+        if (!Number.isSafeInteger(id) || id <= 0) return false
+        database.getProject(id)
+        mainWindow.webContents.send('browser:open', { projectId: id, url: targetUrl })
+        return true
+      })
+    } catch { browserBridge = null }
+    bongmaster.watch(() => { mainWindow?.webContents.send('bongmaster:db-changed') })
+    if (!opencodeOnlyMode()) {
+      try { bongmaster.ensureProjectTags(database.listProjects().filter(item => Number(item.focus) === 1)) } catch { /* BongMaster 暂不可用时下次再补 */ }
+    }
+    Menu.setApplicationMenu(buildAppMenu())
+    createWindow()
+    createTray()
+    literatureService.migrateLibrary().catch(error => console.error('[literature] 迁移文献副本失败:', error))
+    chatService.onIndexChange(result => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('chat:index', result)
+      updateDockMenu()
+    })
+    chatService.startWatching()
+    updateDockMenu()
+    app.on('activate', () => { if (!mainWindow) createWindow(); else if (!mainWindow.isVisible()) mainWindow.show() })
+  }).catch(error => {
+    dialog.showErrorBox('BongProject 无法启动', error.message)
+    app.quit()
+  })
+}
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
+let kimiQuitPending = false
+function askKeepKimiKernel() {
+  const options = {
+    type: 'question',
+    buttons: ['保留', '关闭 Kimi Code'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+    title: '退出 BongProject',
+    message: '退出时关闭 Kimi Code kernel？',
+    detail: '保留：会话在后台继续跑，下次打开 BongProject 会直接接管这个 kernel。\n关闭：结束当前所有正在运行的对话。'
+  }
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+  const choice = win ? dialog.showMessageBoxSync(win, options) : dialog.showMessageBoxSync(options)
+  return choice === 0
+}
+app.on('will-quit', event => {
+  if (!kimiQuitPending && kimiLive?.serverChild && kimiLive.serverChild.exitCode === null) {
+    kimiQuitPending = true
+    event.preventDefault()
+    const child = kimiLive.serverChild
+    if (askKeepKimiKernel()) {
+      // 保留：把 kernel 从 App 生命周期里摘出去，下次启动 discover() 会接管
+      try { child.removeAllListeners('exit') } catch { /* ignore */ }
+      try { child.unref() } catch { /* ignore */ }
+      kimiLive.serverChild = null
+      kimiLive.serverInstance = null
+      kimiLive.serverToken = ''
+      app.quit()
+      return
+    }
+    let finished = false
+    const finish = () => {
+      if (finished) return
+      finished = true
+      try { child.kill('SIGKILL') } catch { /* 已经退出 */ }
+      app.quit()
+    }
+    child.once('exit', finish)
+    setTimeout(finish, 1500)
+    kimiLive.stopLocalServer()
+    return
+  }
+  tray?.destroy()
+  tray = null
+  chromeImport?.dispose()
+  browserBridge?.close()
+  browserService?.dispose()
+  chatService?.stopWatching()
+  kimiLive?.dispose()
+  opencodeKernel?.dispose()
+  paperWatch?.dispose()
+  pdfEngine?.stop()
+  database?.db.close()
+})

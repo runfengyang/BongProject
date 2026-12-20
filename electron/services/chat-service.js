@@ -1,0 +1,1001 @@
+const fs = require('node:fs')
+const fsp = require('node:fs/promises')
+const os = require('node:os')
+const path = require('node:path')
+const readline = require('node:readline')
+const zlib = require('node:zlib')
+const { pathToFileURL } = require('node:url')
+const Database = require('better-sqlite3')
+const { importTokenMonitorArchive } = require('./token-monitor-archive')
+
+const MAX_MESSAGES = 3000
+const MAX_TOTAL_CHARS = 1600000
+const MAX_MESSAGE_CHARS = 40000
+const CHAT_PARSER_VERSION = 11
+const CHAT_TITLE = "COALESCE(NULLIF(custom_title, ''), title)"
+const MAX_TITLE_LENGTH = 200
+const MAX_SELECTED_SESSIONS = 500
+
+function normalizeText(value) {
+  return String(value || '').replace(/\r\n/g, '\n').trim()
+}
+
+function projectKey(value) {
+  return normalizeText(value).toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '')
+}
+
+function titleFrom(text) {
+  const value = normalizeText(text).replace(/\s+/g, ' ')
+  return value ? (value.length > 90 ? `${value.slice(0, 90)}…` : value) : ''
+}
+
+function usageDay(value) {
+  const date = new Date(Number(value) || Date.now())
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+function addUsage(rows, day, model, tokens = {}) {
+  const name = String(model || '')
+  const key = `${day}\n${name}`
+  const row = rows.get(key) || { day, model: name, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  row.input += Math.max(0, Number(tokens.input) || 0)
+  row.output += Math.max(0, Number(tokens.output) || 0)
+  row.cacheRead += Math.max(0, Number(tokens.cacheRead) || 0)
+  row.cacheWrite += Math.max(0, Number(tokens.cacheWrite) || 0)
+  rows.set(key, row)
+}
+
+function textOf(content, types = ['text']) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map(item => {
+    if (typeof item === 'string') return item
+    if (item?.type && !types.includes(item.type)) return ''
+    const value = item?.text ?? item?.content
+    return typeof value === 'string' ? value : ''
+  }).filter(Boolean).join('\n')
+}
+
+function eventMetadata(event, recordTime) {
+  return {
+    eventId: String(event.uuid || ''),
+    turnId: event.turnId == null ? '' : String(event.turnId),
+    step: Number(event.step) || 0,
+    block: Number(event.block) || 0,
+    startedAt: Number(event.startedAt) || null,
+    durationMs: Number(event.durationMs) || 0,
+    createdAt: Number(recordTime || event.startedAt) || null
+  }
+}
+
+function imageParts(content, mediaDir, mediaFiles) {
+  if (!Array.isArray(content)) return []
+  const images = []
+  for (const part of content) {
+    if (part?.type !== 'image_url') continue
+    const url = String(part.imageUrl?.url || part.image_url?.url || '')
+    const match = /^kimi-file:\/\/(f_[A-Za-z0-9_-]+)$/.exec(url)
+    if (!match) continue
+    const id = match[1]
+    const filename = mediaFiles.find(name => name.startsWith(`${id}.`) && !name.slice(id.length + 1).includes(path.sep))
+    if (!filename) {
+      images.push({ name: String(part.imageUrl?.name || part.image_url?.name || id), src: '' })
+      continue
+    }
+    images.push({
+      name: String(part.imageUrl?.name || part.image_url?.name || filename),
+      src: pathToFileURL(path.join(mediaDir, filename)).href
+    })
+  }
+  return images
+}
+
+function wireAttachments(sourceMessage, images = []) {
+  const origin = sourceMessage?.origin && typeof sourceMessage.origin === 'object' ? sourceMessage.origin : {}
+  const composer = Array.isArray(origin.clientMetadata)
+    ? origin.clientMetadata.map(item => item?.kimi_code_composer).find(Boolean)
+    : null
+  const rows = []
+  const find = item => item.fileId
+    ? rows.find(row => row.fileId === item.fileId || (!row.fileId && item.name && row.name === item.name))
+    : rows.find(row => !row.fileId && item.name && row.name === item.name)
+  const add = item => {
+    if (!item || typeof item !== 'object') return
+    const name = String(item.name || item.filename || '附件')
+    const mediaType = String(item.mediaType || item.media_type || item.mime || '')
+    const kind = String(item.kind || (mediaType.startsWith('image/') ? 'image' : 'file'))
+    const fileId = String(item.fileId || item.file_id || '')
+    const existing = find({ fileId, name })
+    if (existing) {
+      if (fileId && !existing.fileId) existing.fileId = fileId
+      if (mediaType && !existing.mediaType) existing.mediaType = mediaType
+      if (kind && existing.kind === 'file') existing.kind = kind
+      return
+    }
+    rows.push({
+      name,
+      fileId,
+      kind,
+      ordinal: Number(item.mediaOrdinal ?? item.ordinal) || rows.length + 1,
+      mediaType
+    })
+  }
+  for (const item of Array.isArray(origin.attachments) ? origin.attachments : []) add(item)
+  for (const item of Array.isArray(composer?.attachments) ? composer.attachments : []) add(item)
+  for (const image of Array.isArray(images) ? images : []) add({ name: image.name, kind: 'image' })
+  return rows
+}
+
+function wireUserText(sourceMessage, attachments = []) {
+  const parts = Array.isArray(sourceMessage?.content) ? sourceMessage.content : null
+  let content
+  if (parts) {
+    const texts = []
+    for (const part of parts) {
+      if (typeof part === 'string') { texts.push(part); continue }
+      if (!part || part.type !== 'text') continue
+      const value = String(part.text || '')
+      if (/^Attached file "[^"]+"/.test(value.trim())) continue
+      texts.push(value)
+    }
+    content = normalizeText(texts.join('\n'))
+  } else {
+    content = normalizeText(textOf(sourceMessage?.content))
+  }
+  const names = new Set(attachments.filter(item => item.kind !== 'image').map(item => String(item.name || '').trim()).filter(Boolean))
+  if (content && names.size) {
+    const tokens = content.split(/\s+/).filter(Boolean)
+    if (tokens.length && tokens.every(token => names.has(token))) content = ''
+  }
+  return content
+}
+
+function parseMetadata(value) {
+  try {
+    const parsed = JSON.parse(value || '{}')
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function normalizeSessionChanges(changes) {
+  if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new Error('无效的对话修改')
+  const keys = Object.keys(changes)
+  if (!keys.length || keys.some(key => !['title', 'is_pinned', 'is_archived'].includes(key))) throw new Error('无效的对话修改')
+  let title = null
+  if (keys.includes('title')) {
+    title = typeof changes.title === 'string' ? changes.title.trim() : ''
+    if (!title || title.length > MAX_TITLE_LENGTH || /[\x00-\x1F\x7F]/.test(title)) throw new Error(`请输入不超过 ${MAX_TITLE_LENGTH} 字的单行标题`)
+  }
+  if (keys.includes('is_pinned') && typeof changes.is_pinned !== 'boolean') throw new Error('无效的置顶状态')
+  if (keys.includes('is_archived') && typeof changes.is_archived !== 'boolean') throw new Error('无效的归档状态')
+  return {
+    title,
+    pinned: keys.includes('is_pinned') ? Number(changes.is_pinned) : null,
+    archived: keys.includes('is_archived') ? Number(changes.is_archived) : null
+  }
+}
+
+async function readLines(file, onRecord) {
+  const compressed = file.endsWith('.zst')
+  const stream = compressed
+    ? fs.createReadStream(file).pipe(zlib.createZstdDecompress())
+    : fs.createReadStream(file, { encoding: 'utf8' })
+  if (compressed) stream.setEncoding('utf8')
+  const reader = readline.createInterface({ input: stream, crlfDelay: Infinity })
+  for await (const line of reader) {
+    if (!line.trim()) continue
+    let record
+    try { record = JSON.parse(line) } catch { continue }
+    onRecord(record)
+  }
+}
+
+async function walk(root, accept, depth = 0) {
+  if (depth > 8) return []
+  let entries = []
+  try { entries = await fsp.readdir(root, { withFileTypes: true }) } catch { return [] }
+  const files = []
+  for (const entry of entries) {
+    const target = path.join(root, entry.name)
+    if (entry.isDirectory()) files.push(...await walk(target, accept, depth + 1))
+    else if (entry.isFile() && accept(target)) files.push(target)
+  }
+  return files
+}
+
+class ChatService {
+  constructor(database, options = {}) {
+    this.db = database.db
+    this.home = options.home || process.env.HOME
+    this.kimiRoot = path.join(this.home, '.kimi-code', 'sessions')
+    this.workspacesPath = path.join(this.home, '.kimi-code', 'workspaces.json')
+    this.workspaces = this.loadWorkspaces()
+    this.scanPromise = null
+    this.scannedOnce = false
+    this.lastScanned = 0
+    this.dirtyKimi = new Set()
+    this.dirtyTitles = new Set()
+    this.indexListeners = new Set()
+    this.watchHandle = null
+    this.watchTimer = null
+    this.scanTimer = null
+    this.tokenMonitorKey = ''
+    this.tokenMonitorArchiveKey = ''
+    this.userDataDir = options.dataDir || ''
+  }
+
+  onIndexChange(callback) {
+    this.indexListeners.add(callback)
+    return () => this.indexListeners.delete(callback)
+  }
+
+  emitIndex(result) {
+    for (const callback of this.indexListeners) {
+      try { callback(result) } catch { /* listener is optional */ }
+    }
+  }
+
+  startWatching() {
+    if (this.watchHandle) return
+    try {
+      this.watchHandle = fs.watch(this.kimiRoot, { recursive: true }, (_event, filename) => this.onWatchEvent(filename))
+      this.watchHandle.on?.('error', () => { /* fall back to periodic scans */ })
+    } catch { this.watchHandle = null }
+    this.watchTimer = setInterval(() => { this.scan({ force: true }).catch(() => {}) }, 5 * 60 * 1000)
+    this.watchTimer.unref?.()
+    setTimeout(() => { this.scan({ force: true }).catch(() => {}) }, 200)
+  }
+
+  stopWatching() {
+    clearInterval(this.watchTimer)
+    this.watchTimer = null
+    clearTimeout(this.scanTimer)
+    this.scanTimer = null
+    try { this.watchHandle?.close() } catch { /* already gone */ }
+    this.watchHandle = null
+  }
+
+  onWatchEvent(filename) {
+    const relative = String(filename || '').replace(/\\/g, '/')
+    if (!relative) return
+    if (relative.endsWith('wire.jsonl')) {
+      this.dirtyKimi.add(path.join(this.kimiRoot, relative))
+      this.scheduleScan()
+    } else if (relative.endsWith('state.json')) {
+      this.dirtyTitles.add(path.join(this.kimiRoot, relative))
+      this.scheduleScan()
+    }
+  }
+
+  scheduleScan() {
+    clearTimeout(this.scanTimer)
+    this.scanTimer = setTimeout(() => {
+      this.scan({ incremental: true }).then(result => {
+        if (result?.updated) this.emitIndex(result)
+      }).catch(() => {})
+    }, 2000)
+  }
+
+  removeByFilePath(file) {
+    const rows = this.db.prepare('SELECT id FROM chat_sessions WHERE file_path = ?').all(file)
+    const remove = this.db.prepare('DELETE FROM chat_sessions WHERE id = ?')
+    for (const row of rows) remove.run(row.id)
+    return rows.length
+  }
+
+  updateKimiTitle(stateFile) {
+    const sessionFolder = path.basename(path.dirname(stateFile))
+    const mainId = `kimi:${sessionFolder}`
+    let state = {}
+    try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')) } catch { return 0 }
+    const title = String(state.title || '')
+    if (!title) return 0
+    const row = this.db.prepare('SELECT title, custom_title FROM chat_sessions WHERE id = ?').get(mainId)
+    if (!row || row.title === title) return 0
+    if (row.custom_title && row.custom_title === row.title) {
+      this.db.prepare("UPDATE chat_sessions SET custom_title = NULL WHERE id = ? AND custom_title = ?").run(mainId, row.title)
+    }
+    this.db.prepare('UPDATE chat_sessions SET title = ? WHERE id = ?').run(title, mainId)
+    return 1
+  }
+
+  loadWorkspaces() {
+    try {
+      const data = JSON.parse(fs.readFileSync(this.workspacesPath, 'utf8'))
+      return data.workspaces || {}
+    } catch {
+      return {}
+    }
+  }
+
+  findProjectId(cwd) {
+    const target = normalizeText(cwd).replace(/\/+$/, '')
+    if (!target) return null
+    const sources = this.db.prepare("SELECT project_id, path FROM sources WHERE kind = 'directory'").all()
+    let match = null
+    for (const source of sources) {
+      const base = normalizeText(source.path).replace(/\/+$/, '')
+      if (!base) continue
+      if (target === base || target.startsWith(`${base}/`)) {
+        if (!match || base.length > match.length) match = { projectId: source.project_id, length: base.length }
+      }
+    }
+    return match?.projectId ?? null
+  }
+
+  findProjectByName(cwd) {
+    const base = projectKey(path.basename(normalizeText(cwd).replace(/\/+$/, '')))
+    if (!base) return null
+    const projects = this.db.prepare('SELECT id, name FROM projects').all()
+    const matches = projects.filter(project => projectKey(project.name) === base)
+    if (matches.length === 1) return matches[0].id
+    if (!matches.length) return null
+    for (const project of matches) {
+      const sources = this.db.prepare("SELECT path FROM sources WHERE project_id = ? AND kind = 'directory'").all(project.id)
+      if (sources.some(source => projectKey(path.basename(source.path)) === base)) return project.id
+    }
+    return null
+  }
+
+  refreshProjectLinks() {
+    const sessions = this.db.prepare("SELECT id, cwd, source FROM chat_sessions WHERE link_mode != 'manual'").all()
+    const update = this.db.prepare('UPDATE chat_sessions SET project_id = ?, link_mode = ? WHERE id = ?')
+    const run = this.db.transaction(() => {
+      for (const session of sessions) {
+        let projectId = this.findProjectId(session.cwd)
+        let mode = projectId ? 'cwd' : ''
+        if (!projectId) {
+          projectId = this.findProjectByName(session.cwd)
+          mode = projectId ? 'name' : ''
+        }
+        update.run(projectId, mode, session.id)
+      }
+    })
+    run()
+  }
+
+  saveSession(session, messages, usageRows = []) {
+    const now = Date.now()
+    const insertSession = this.db.prepare(`
+      INSERT INTO chat_sessions (id, source, source_session_id, title, cwd, model, project_id, link_mode,
+        parent_id, agent_kind, agent_name, started_at, updated_at, message_count, file_path, file_size, file_mtime, indexed_at, parser_version)
+      VALUES (@id, @source, @sourceSessionId, @title, @cwd, @model, NULL, '', @parentId, @agentKind, @agentName,
+        @startedAt, @updatedAt, @messageCount, @filePath, @fileSize, @fileMtime, @indexedAt, @parserVersion)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title, cwd = excluded.cwd, model = excluded.model,
+        parent_id = excluded.parent_id, agent_kind = excluded.agent_kind, agent_name = excluded.agent_name,
+        started_at = excluded.started_at, updated_at = excluded.updated_at,
+        message_count = excluded.message_count, file_path = excluded.file_path,
+        file_size = excluded.file_size, file_mtime = excluded.file_mtime, indexed_at = excluded.indexed_at,
+        parser_version = excluded.parser_version
+    `)
+    const insertMessage = this.db.prepare('INSERT INTO chat_messages (session_id, seq, role, content, created_at, tool_name, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    const insertUsage = this.db.prepare('INSERT INTO token_usage (session_id, day, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    const run = this.db.transaction(() => {
+      insertSession.run({
+        id: session.id,
+        source: session.source,
+        sourceSessionId: session.sourceSessionId,
+        title: session.title,
+        cwd: session.cwd,
+        model: session.model,
+        parentId: session.parentId || null,
+        agentKind: session.agentKind || 'main',
+        agentName: session.agentName || '',
+        startedAt: session.startedAt,
+        updatedAt: session.updatedAt,
+        messageCount: messages.length,
+        filePath: session.filePath,
+        fileSize: session.fileSize,
+        fileMtime: session.fileMtime,
+        indexedAt: now,
+        parserVersion: CHAT_PARSER_VERSION
+      })
+      this.db.prepare('DELETE FROM chat_messages WHERE session_id = ?').run(session.id)
+      this.db.prepare('DELETE FROM token_usage WHERE session_id = ?').run(session.id)
+      for (const row of usageRows) {
+        insertUsage.run(session.id, row.day, row.model || '', row.input || 0, row.output || 0, row.cacheRead || 0, row.cacheWrite || 0)
+      }
+      messages.forEach((message, index) => {
+        insertMessage.run(session.id, index, message.role, message.content.slice(0, MAX_MESSAGE_CHARS), message.createdAt || null, message.toolName || '', JSON.stringify(message.metadata || {}))
+      })
+    })
+    run()
+  }
+
+  async indexKimi(file) {
+    const stat = await fsp.stat(file)
+    const relative = path.relative(this.kimiRoot, file).split(path.sep)
+    const sessionFolder = relative[1] || path.basename(path.resolve(path.dirname(file), '../..'))
+    const agentId = relative[3] || 'main'
+    const sessionDir = path.resolve(path.dirname(file), '../..')
+    const mainId = `kimi:${sessionFolder}`
+    const guessedSub = agentId !== 'main'
+    const guessedId = guessedSub ? `${mainId}:${agentId}` : mainId
+    const existing = this.db.prepare('SELECT file_size, file_mtime, parser_version FROM chat_sessions WHERE id = ?').get(guessedId)
+    const unchanged = existing && existing.file_size === stat.size && existing.file_mtime === Math.round(stat.mtimeMs) && existing.parser_version === CHAT_PARSER_VERSION
+    if (unchanged) return false
+    let state = {}
+    try { state = JSON.parse(await fsp.readFile(path.join(sessionDir, 'state.json'), 'utf8')) } catch { state = {} }
+    const workspace = this.workspaces[relative[0]]
+    const cwd = state.cwd || workspace?.root || ''
+    const isSub = agentId !== 'main' || state.agents?.[agentId]?.type === 'sub'
+    const id = isSub ? `${mainId}:${agentId}` : mainId
+    if (id !== guessedId) {
+      const actual = this.db.prepare('SELECT file_size, file_mtime, parser_version FROM chat_sessions WHERE id = ?').get(id)
+      if (actual && actual.file_size === stat.size && actual.file_mtime === Math.round(stat.mtimeMs) && actual.parser_version === CHAT_PARSER_VERSION) return false
+    }
+    const parentId = isSub ? mainId : null
+    const agentInfo = state.agents?.[agentId] || {}
+    const agentName = isSub ? String(agentInfo.labels?.profileName || agentId) : ''
+    const mediaDir = path.join(sessionDir, 'media')
+    const mediaEntries = await fsp.readdir(mediaDir, { withFileTypes: true }).catch(() => [])
+    const mediaFiles = mediaEntries.filter(entry => entry.isFile()).map(entry => entry.name)
+
+    const messages = []
+    const usage = new Map()
+    const toolCalls = new Map()
+    let total = 0
+    let startedAt = null
+    let model = ''
+    let currentTurnId = ''
+    let maxTurnId = 0
+    const removedTurns = new Set()
+    const push = message => {
+      if (message.metadata?.turnId && removedTurns.has(String(message.metadata.turnId))) return null
+      if (!message.content && !message.metadata?.images?.length && !message.metadata?.attachments?.length && !message.metadata?.skills?.length) return null
+      messages.push(message)
+      total += message.content.length
+      while (messages.length > MAX_MESSAGES || total > MAX_TOTAL_CHARS) {
+        const removed = messages.shift()
+        total -= removed.content.length
+        if (removed.metadata?.toolCallId) toolCalls.delete(removed.metadata.toolCallId)
+      }
+      return message
+    }
+    await readLines(file, record => {
+      if (record.type === 'metadata') startedAt = Number(record.created_at) || startedAt
+      if (record.type === 'profile.bind' && !model) model = String(record.modelAlias || '')
+      if (record.type === 'usage.record') {
+        const at = Number(record.time) || 0
+        if (at) {
+          const tokens = record.usage || {}
+          addUsage(usage, usageDay(at), String(record.model || model || ''), {
+            input: tokens.inputOther,
+            output: tokens.output,
+            cacheRead: tokens.inputCacheRead,
+            cacheWrite: tokens.inputCacheCreation
+          })
+        }
+        return
+      }
+      if (record.type === 'turn.prompt') {
+        currentTurnId = String(record.turnId || '')
+        const numeric = Number(record.turnId) || 0
+        if (numeric > maxTurnId) maxTurnId = numeric
+      }
+      if (record.type === 'context.undone') {
+        const from = Number(record.fromTurnId) || 0
+        if (from > 0 && maxTurnId >= from) {
+          for (let turn = from; turn <= maxTurnId; turn += 1) removedTurns.add(String(turn))
+          const kept = messages.filter(message => !removedTurns.has(String(message.metadata?.turnId || '')))
+          messages.splice(0, messages.length, ...kept)
+        }
+        return
+      }
+      if (record.type === 'context.undo') return
+      if (record.type === 'context.append_message') {
+        const sourceMessage = record.message || {}
+        const originKind = String(sourceMessage.origin?.kind || '')
+        const skillTrigger = String(sourceMessage.origin?.trigger || '')
+        const userSkill = (originKind === 'skill' || originKind === 'skill_activation') && (skillTrigger ? skillTrigger === 'user-slash' : originKind === 'skill')
+        const skillName = userSkill
+          ? String(sourceMessage.origin?.name || sourceMessage.origin?.skillName || '').trim()
+          : ''
+        const visibleUser = sourceMessage.role === 'user' && (originKind === 'user' || Boolean(skillName) || isSub && originKind === 'task')
+        if (!visibleUser) return
+        const images = imageParts(sourceMessage.content, mediaDir, mediaFiles)
+        const attachments = wireAttachments(sourceMessage, images)
+        const skills = skillName ? [{ id: skillName, name: skillName }] : []
+        const content = skillName ? normalizeText(sourceMessage.origin?.args ?? sourceMessage.origin?.skillArgs ?? '') : wireUserText(sourceMessage, attachments)
+        if (!content && !images.length && !attachments.length && !skills.length) return
+        push({
+          role: 'user',
+          content,
+          createdAt: Number(record.time || sourceMessage.time) || null,
+          metadata: {
+            turnId: currentTurnId,
+            images,
+            ...(attachments.length ? { attachments } : {}),
+            ...(skills.length ? { skills } : {})
+          }
+        })
+        return
+      }
+      if (record.type === 'context.apply_compaction') {
+        const summary = normalizeText(record.summary || record.contextSummary || '')
+        if (summary) {
+          push({
+            role: 'compaction',
+            content: summary.slice(0, 12000),
+            createdAt: Number(record.time) || null,
+            metadata: {
+              tokensBefore: Number(record.tokensBefore) || 0,
+              tokensAfter: Number(record.tokensAfter) || 0,
+              compactedCount: Number(record.compactedCount) || 0
+            }
+          })
+        }
+        return
+      }
+      if (record.type === 'turn.ended') {
+        const error = record.error
+        if (error || record.reason === 'failed') {
+          const content = String(error?.message || '本轮对话失败')
+          if (content) {
+            push({
+              role: 'error',
+              content,
+              createdAt: Number(record.time) || null,
+              metadata: {
+                turnId: String(record.turnId == null ? '' : record.turnId),
+                code: String(error?.code || ''),
+                providerCode: String(error?.provider_error_code || ''),
+                retryable: Boolean(error?.retryable)
+              }
+            })
+          }
+        }
+        return
+      }
+      if (record.type !== 'context.append_loop_event') return
+      const event = record.event || {}
+      if (event.type === 'content.part') {
+        const part = event.part || {}
+        const metadata = eventMetadata(event, record.time)
+        if (part.type === 'text' && normalizeText(part.text)) {
+          push({ role: 'assistant', content: normalizeText(part.text), createdAt: metadata.createdAt, metadata })
+        } else if (part.type === 'think' && normalizeText(part.think)) {
+          push({ role: 'reasoning', content: normalizeText(part.think), createdAt: metadata.createdAt, metadata })
+        }
+      } else if (event.type === 'tool.call') {
+        const metadata = {
+          ...eventMetadata(event, record.time),
+          toolCallId: String(event.toolCallId || ''),
+          display: event.display || null,
+          status: 'running',
+          result: ''
+        }
+        const message = push({
+          role: 'tool',
+          content: JSON.stringify(event.args ?? {}, null, 2).slice(0, 4000),
+          toolName: String(event.name || 'tool'),
+          createdAt: metadata.createdAt,
+          metadata
+        })
+        if (message && metadata.toolCallId) toolCalls.set(metadata.toolCallId, message)
+      } else if (event.type === 'tool.result') {
+        const output = normalizeText(event.result?.output).slice(0, 8000)
+        const toolCallId = String(event.toolCallId || '')
+        const tool = toolCalls.get(toolCallId)
+        if (tool) {
+          tool.metadata = {
+            ...tool.metadata,
+            status: event.result?.isError ? 'error' : 'done',
+            result: output,
+            durationMs: Number(event.result?.durationMs) || tool.metadata.durationMs || 0
+          }
+        } else if (output) {
+          push({ role: 'tool_result', content: output, createdAt: Number(record.time) || null, metadata: { toolCallId, status: event.result?.isError ? 'error' : 'done' } })
+        }
+      }
+    })
+    const title = isSub
+      ? `${agentName} · ${agentId}`
+      : String(state.title || '')
+    this.saveSession({
+      id,
+      source: 'kimi',
+      sourceSessionId: isSub ? `${sessionFolder}:${agentId}` : sessionFolder,
+      title,
+      cwd,
+      model,
+      parentId,
+      agentKind: isSub ? 'sub' : 'main',
+      agentName,
+      startedAt: Number(state.createdAt) || startedAt || Math.round(stat.birthtimeMs) || null,
+      updatedAt: Number(state.updatedAt) || Math.round(stat.mtimeMs),
+      filePath: file,
+      fileSize: stat.size,
+      fileMtime: Math.round(stat.mtimeMs)
+    }, messages, [...usage.values()])
+    return true
+  }
+
+  async scan(options = {}) {
+    while (this.scanPromise) {
+      try { await this.scanPromise } catch { /* the next scan retries */ }
+    }
+    const promise = this.runScan(options)
+    this.scanPromise = promise
+    try {
+      return await promise
+    } finally {
+      this.scanPromise = null
+    }
+  }
+
+  async runScan(options = {}) {
+    const force = Boolean(options.force)
+    const full = force || !this.scannedOnce
+    this.scannedOnce = true
+    this.workspaces = this.loadWorkspaces()
+    const kimiFiles = full
+      ? await walk(this.kimiRoot, file => file.includes(`${path.sep}agents${path.sep}`) && file.endsWith('wire.jsonl'))
+      : [...this.dirtyKimi]
+    const titleFiles = full
+      ? await walk(this.kimiRoot, file => file.endsWith(`${path.sep}state.json`))
+      : [...this.dirtyTitles]
+    if (full) {
+      this.dirtyKimi.clear()
+      this.dirtyTitles.clear()
+    } else {
+      for (const file of kimiFiles) this.dirtyKimi.delete(file)
+      for (const file of titleFiles) this.dirtyTitles.delete(file)
+    }
+    let updated = 0
+    for (const file of kimiFiles) {
+      if (!fs.existsSync(file)) { updated += this.removeByFilePath(file); continue }
+      try { if (await this.indexKimi(file)) updated += 1 } catch { /* skip unreadable session */ }
+    }
+    for (const file of titleFiles) {
+      try { updated += this.updateKimiTitle(file) } catch { /* title is optional */ }
+    }
+    if (full) {
+      const stale = this.db.prepare("SELECT id, file_path FROM chat_sessions WHERE parser_version = ? AND file_path != ''").all(CHAT_PARSER_VERSION)
+      const remove = this.db.prepare('DELETE FROM chat_sessions WHERE id = ?')
+      for (const row of stale) {
+        if (!fs.existsSync(row.file_path)) { remove.run(row.id); updated += 1 }
+      }
+    }
+    if (updated || full) this.refreshProjectLinks()
+    try { this.importTokenMonitor() } catch { /* Token Monitor 数据可选 */ }
+    try { this.importTokenMonitorArchive() } catch { /* Token Monitor 历史归档可选 */ }
+    const sessions = this.db.prepare('SELECT count(*) AS value FROM chat_sessions').get().value
+    const scanned = full ? kimiFiles.length : (this.lastScanned || sessions)
+    if (full) this.lastScanned = scanned
+    return { scanned, updated, sessions }
+  }
+
+  importTokenMonitor() {
+    const file = path.join(os.homedir(), 'Library', 'Application Support', 'Token Monitor', 'session-usage-archive.sqlite')
+    let monitorStat
+    try { monitorStat = fs.statSync(file) } catch { return 0 }
+    const monitorKey = `${monitorStat.mtimeMs}:${monitorStat.size}`
+    if (this.tokenMonitorKey === monitorKey) return 0
+    let source
+    try { source = new Database(file, { readonly: true, fileMustExist: true }) } catch { return 0 }
+    let entries = []
+    try {
+      entries = source.prepare('SELECT entry_json FROM sessions').all()
+    } catch {
+      return 0
+    } finally {
+      try { source.close() } catch { /* ignore */ }
+    }
+    const findSession = this.db.prepare("SELECT id, project_id FROM chat_sessions WHERE source = ? AND source_session_id = ? AND agent_kind = 'main' LIMIT 1")
+    const upsert = this.db.prepare(`
+      INSERT INTO token_usage_import (source, source_session_id, project_id, day, model, tokens)
+      VALUES (@source, @sourceSessionId, @projectId, @day, @model, @tokens)
+      ON CONFLICT(source, source_session_id, model) DO UPDATE SET
+        project_id = excluded.project_id, day = excluded.day, tokens = excluded.tokens
+    `)
+    let count = 0
+    const run = this.db.transaction(() => {
+      this.db.prepare('DELETE FROM token_usage_import').run()
+      for (const row of entries) {
+        let entry
+        try { entry = JSON.parse(row.entry_json) } catch { continue }
+        const client = String(entry.client || '')
+        if (client !== 'kimi' && client !== 'codex') continue
+        const period = entry.periods?.allTime || {}
+        const total = Number(period.totalTokens) || 0
+        if (!total) continue
+        let sourceSessionId = String(entry.nativeSessionId || period.sessionId || entry.sessionId || '')
+        if (sourceSessionId.startsWith('rollout-')) sourceSessionId = sourceSessionId.split('-').slice(-5).join('-')
+        if (!sourceSessionId) continue
+        const matched = findSession.get(client, sourceSessionId)
+        const projectId = matched?.project_id || this.findProjectByName(String(period.projectLabel || entry.projectLabel || ''))
+        if (!projectId) continue
+        const lastUsed = Date.parse(period.lastUsedAt || period.startedAt || entry.capturedAt || '') || 0
+        if (!lastUsed) continue
+        const day = usageDay(lastUsed)
+        const models = period.models && typeof period.models === 'object' ? period.models : null
+        const modelRows = models && Object.keys(models).length ? Object.entries(models) : [['', total]]
+        for (const [model, value] of modelRows) {
+          const tokens = Math.max(0, Math.round(Number(value) || 0))
+          if (!tokens) continue
+          upsert.run({ source: client, sourceSessionId, projectId, day, model: String(model || ''), tokens })
+        }
+        count += 1
+      }
+    })
+    run()
+    this.tokenMonitorKey = monitorKey
+    return count
+  }
+
+  importTokenMonitorArchive() {
+    const result = importTokenMonitorArchive(this.db, {
+      home: this.home,
+      dataDir: this.userDataDir,
+      previousSignature: this.tokenMonitorArchiveKey
+    })
+    if (result?.signature) this.tokenMonitorArchiveKey = result.signature
+    return result
+  }
+
+  todayTokenTotal() {
+    const day = usageDay(Date.now())
+    const native = this.db.prepare(`
+      SELECT COALESCE(SUM(u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens), 0) AS total
+      FROM token_usage u JOIN chat_sessions s ON s.id = u.session_id
+      WHERE s.parser_version = ? AND s.project_id IS NOT NULL AND u.day = ?`).get(CHAT_PARSER_VERSION, day).total
+    const imported = this.db.prepare(`
+      SELECT COALESCE(SUM(i.tokens), 0) AS total
+      FROM token_usage_import i
+      LEFT JOIN chat_sessions s ON s.source = i.source AND s.source_session_id = i.source_session_id AND s.agent_kind = 'main'
+      WHERE i.project_id IS NOT NULL AND i.day = ?
+        AND (s.id IS NULL OR NOT EXISTS (SELECT 1 FROM token_usage u WHERE u.session_id = s.id))`).get(day).total
+    return Math.max(0, Number(native) || 0) + Math.max(0, Number(imported) || 0)
+  }
+
+  tokenUsage(projectId) {
+    const native = this.db.prepare(`
+      SELECT u.day AS day, u.model AS model,
+        SUM(u.input_tokens) AS input, SUM(u.output_tokens) AS output,
+        SUM(u.cache_read_tokens) AS cacheRead, SUM(u.cache_write_tokens) AS cacheWrite
+      FROM token_usage u JOIN chat_sessions s ON s.id = u.session_id
+      WHERE s.project_id = ? AND s.parser_version = ?
+      GROUP BY u.day, u.model`).all(projectId, CHAT_PARSER_VERSION)
+    const imported = this.db.prepare(`
+      SELECT i.day AS day, i.model AS model, SUM(i.tokens) AS tokens
+      FROM token_usage_import i
+      LEFT JOIN chat_sessions s ON s.source = i.source AND s.source_session_id = i.source_session_id AND s.agent_kind = 'main'
+      WHERE i.project_id = ? AND (s.id IS NULL OR NOT EXISTS (SELECT 1 FROM token_usage u WHERE u.session_id = s.id))
+      GROUP BY i.day, i.model`).all(projectId)
+    const models = new Map()
+    const days = new Map()
+    const add = (model, day, tokens) => {
+      const value = Math.max(0, Number(tokens) || 0)
+      if (!value || !day) return
+      models.set(model, (models.get(model) || 0) + value)
+      days.set(day, (days.get(day) || 0) + value)
+    }
+    for (const row of native) add(row.model, row.day, (Number(row.input) || 0) + (Number(row.output) || 0) + (Number(row.cacheRead) || 0) + (Number(row.cacheWrite) || 0))
+    let importedTotal = 0
+    for (const row of imported) { importedTotal += Math.max(0, Number(row.tokens) || 0); add(row.model, row.day, row.tokens) }
+    const total = [...models.values()].reduce((sum, value) => sum + value, 0)
+    const dayRows = [...days.entries()].map(([day, tokens]) => ({ day, tokens })).sort((a, b) => a.day.localeCompare(b.day))
+    return {
+      total,
+      importedTotal,
+      today: days.get(usageDay(Date.now())) || 0,
+      activeDays: dayRows.length,
+      peak: dayRows.reduce((max, row) => Math.max(max, row.tokens), 0),
+      models: [...models.entries()].map(([model, tokens]) => ({ model, tokens, share: total ? tokens / total : 0 })).sort((a, b) => b.tokens - a.tokens),
+      days: dayRows
+    }
+  }
+
+  listSessions(projectId, query = '') {
+    const needle = normalizeText(query)
+    const search = needle ? `AND (instr(lower(${CHAT_TITLE}), lower(@needle)) > 0 OR EXISTS (
+      SELECT 1 FROM chat_messages m WHERE m.session_id = chat_sessions.id AND m.role IN ('user', 'assistant')
+        AND instr(lower(m.content), lower(@needle)) > 0
+    ))` : ''
+    return this.db.prepare(`SELECT id, source, source_session_id, ${CHAT_TITLE} AS title, cwd, model, parent_id, agent_kind, agent_name,
+        started_at, updated_at, message_count, is_pinned, is_archived
+      FROM chat_sessions WHERE project_id = @projectId AND parser_version = @parserVersion
+        AND (source != 'kimi' OR agent_kind != 'main' OR COALESCE(NULLIF(custom_title, ''), title) != '') ${search}
+      ORDER BY is_pinned DESC, COALESCE(updated_at, 0) DESC, id ASC`).all({ projectId, parserVersion: CHAT_PARSER_VERSION, needle })
+  }
+
+  recentSessions(limit = 6) {
+    const count = Math.max(1, Math.min(12, Number(limit) || 6))
+    return this.db.prepare(`SELECT s.id, s.project_id, s.source, s.source_session_id, COALESCE(NULLIF(s.custom_title, ''), s.title) AS title,
+        COALESCE(s.updated_at, s.started_at, 0) AS updated_at, p.name AS project_name
+      FROM chat_sessions s JOIN projects p ON p.id = s.project_id
+      WHERE s.parser_version = @parserVersion AND COALESCE(s.is_archived, 0) = 0
+        AND (s.source != 'kimi' OR s.agent_kind != 'main' OR COALESCE(NULLIF(s.custom_title, ''), s.title) != '')
+        AND (s.parent_id IS NULL OR s.parent_id = '')
+      ORDER BY updated_at DESC, s.id DESC LIMIT @count`).all({ parserVersion: CHAT_PARSER_VERSION, count })
+  }
+
+  projectForSource(sourceSessionId) {
+    const value = String(sourceSessionId || '')
+    const escaped = value.replace(/[\\%_]/g, '\\$&')
+    const row = this.db.prepare("SELECT project_id FROM chat_sessions WHERE source IN ('kimi', 'opencode') AND (source_session_id = ? OR source_session_id LIKE ? ESCAPE '\\') AND project_id IS NOT NULL LIMIT 1")
+      .get(value, `${escaped}:%`)
+    return row?.project_id || null
+  }
+
+  needsOpenCodeSync(sourceId, updatedAt) {
+    const row = this.db.prepare('SELECT updated_at, parser_version FROM chat_sessions WHERE id = ?').get(`opencode:${String(sourceId || '')}`)
+    if (!row) return true
+    if (Number(row.parser_version || 0) !== CHAT_PARSER_VERSION) return true
+    return Number(row.updated_at || 0) !== Number(updatedAt || 0)
+  }
+
+  upsertOpenCodeSession(session, messages = [], usageRows = []) {
+    const sourceId = String(session?.id || '')
+    if (!sourceId) return 0
+    const id = `opencode:${sourceId}`
+    const startedAt = Date.parse(String(session.created_at || '')) || Date.now()
+    const updatedAt = Date.parse(String(session.updated_at || '')) || startedAt
+    this.saveSession({
+      id,
+      source: 'opencode',
+      sourceSessionId: sourceId,
+      title: String(session.title || '未命名对话'),
+      cwd: String(session.cwd || ''),
+      model: String(session.model || ''),
+      parentId: null,
+      agentKind: 'main',
+      agentName: '',
+      startedAt,
+      updatedAt,
+      filePath: '',
+      fileSize: 0,
+      fileMtime: 0
+    }, messages, Array.isArray(usageRows) ? usageRows : [])
+    this.db.prepare('UPDATE chat_sessions SET is_archived = ? WHERE id = ?').run(session.archived ? 1 : 0, id)
+    return 1
+  }
+
+  pruneOpenCodeSessions(validSourceIds) {
+    const valid = validSourceIds instanceof Set ? validSourceIds : new Set(validSourceIds || [])
+    const rows = this.db.prepare("SELECT id, source_session_id FROM chat_sessions WHERE source = 'opencode'").all()
+    let removed = 0
+    for (const row of rows) {
+      if (valid.has(String(row.source_session_id || ''))) continue
+      this.db.prepare('DELETE FROM chat_sessions WHERE id = ?').run(row.id)
+      removed += 1
+    }
+    return removed
+  }
+
+  getSourceSession(projectId, sessionId) {
+    return this.db.prepare('SELECT id, source, source_session_id, agent_kind FROM chat_sessions WHERE id = ? AND project_id = ?')
+      .get(String(sessionId || ''), projectId) || null
+  }
+
+  getSession(projectId, sessionId) {
+    const session = this.db.prepare('SELECT * FROM chat_sessions WHERE id = ? AND project_id = ? AND parser_version = ?')
+      .get(String(sessionId), projectId, CHAT_PARSER_VERSION)
+    if (!session) throw new Error('没有找到这条对话，请刷新会话索引')
+    const messages = this.db.prepare('SELECT seq, role, content, created_at, tool_name, metadata_json FROM chat_messages WHERE session_id = ? ORDER BY seq').all(session.id)
+      .map(({ metadata_json, ...message }) => ({ ...message, metadata: parseMetadata(metadata_json) }))
+    return { ...session, title: session.custom_title || session.title, messages }
+  }
+
+  cascadeArchive(projectId, ids, archived) {
+    if (!ids.length) return
+    const placeholders = ids.map((_, index) => `@id${index}`).join(', ')
+    const params = { projectId, parserVersion: CHAT_PARSER_VERSION, archived }
+    ids.forEach((id, index) => { params[`id${index}`] = id })
+    this.db.prepare(`WITH RECURSIVE subtree(id) AS (
+        SELECT id FROM chat_sessions
+        WHERE project_id = @projectId AND parser_version = @parserVersion AND id IN (${placeholders})
+        UNION ALL
+        SELECT child.id FROM chat_sessions child
+        JOIN subtree parent ON child.parent_id = parent.id
+        WHERE child.project_id = @projectId AND child.parser_version = @parserVersion
+      )
+      UPDATE chat_sessions SET is_archived = @archived
+      WHERE id IN (SELECT id FROM subtree)`).run(params)
+  }
+
+  updateSession(projectId, sessionId, changes) {
+    const values = normalizeSessionChanges(changes)
+    return this.db.transaction(() => {
+      const updated = this.db.prepare(`UPDATE chat_sessions SET
+          custom_title = COALESCE(@title, custom_title),
+          is_pinned = COALESCE(@pinned, is_pinned),
+          is_archived = COALESCE(@archived, is_archived)
+        WHERE id = @id AND project_id = @projectId AND parser_version = @parserVersion
+        RETURNING id, ${CHAT_TITLE} AS title, is_pinned, is_archived`).get({
+        id: String(sessionId), projectId, parserVersion: CHAT_PARSER_VERSION, ...values
+      })
+      if (!updated) throw new Error('没有找到这条对话')
+      if (values.archived != null) this.cascadeArchive(projectId, [String(sessionId)], values.archived)
+      return updated
+    })()
+  }
+
+  applyRemoteSession(projectId, remote) {
+    const sourceId = String(remote?.id || '')
+    if (!sourceId) return null
+    const row = this.db.prepare("SELECT id, source FROM chat_sessions WHERE project_id = ? AND source IN ('kimi', 'opencode') AND source_session_id = ?")
+      .get(projectId, sourceId)
+    if (!row) return null
+    const title = String(remote.title || '').trim()
+    const updatedAt = Date.parse(String(remote.updated_at || '')) || Date.now()
+    const archived = remote.archived ? 1 : 0
+    // OpenCode 会话的 updated_at 用作文本同步标记，这里不能提前覆盖，否则后续 sync 会跳过新消息。
+    if (row.source === 'opencode') {
+      this.db.prepare(`UPDATE chat_sessions SET
+          title = COALESCE(NULLIF(@title, ''), title),
+          is_archived = @archived
+        WHERE id = @id`).run({ id: row.id, title, archived })
+    } else {
+      this.db.prepare('UPDATE chat_sessions SET custom_title = NULL WHERE id = ? AND custom_title IS NOT NULL AND custom_title = title').run(row.id)
+      this.db.prepare(`UPDATE chat_sessions SET
+          title = COALESCE(NULLIF(@title, ''), title),
+          updated_at = @updatedAt,
+          is_archived = @archived
+        WHERE id = @id`).run({ id: row.id, title, updatedAt, archived })
+    }
+    return row.id
+  }
+
+  applyRemoteSessionBySource(remote) {
+    const sourceId = String(remote?.id || '')
+    if (!sourceId) return 0
+    const title = String(remote.title || '').trim()
+    const updatedAt = Date.parse(String(remote.updated_at || '')) || Date.now()
+    const archived = remote.archived ? 1 : 0
+    this.db.prepare(`UPDATE chat_sessions SET custom_title = NULL
+      WHERE source = 'kimi' AND source_session_id = @sourceId AND custom_title IS NOT NULL AND custom_title = title`).run({ sourceId })
+    return this.db.prepare(`UPDATE chat_sessions SET
+        title = COALESCE(NULLIF(@title, ''), title),
+        updated_at = @updatedAt,
+        is_archived = @archived
+      WHERE source = 'kimi' AND source_session_id = @sourceId`).run({ sourceId, title, updatedAt, archived }).changes
+  }
+
+  validateChanges(changes) {
+    return normalizeSessionChanges(changes)
+  }
+
+  removeBySourceSessionId(projectId, sourceId) {
+    const value = String(sourceId || '')
+    if (!value) return 0
+    const escaped = value.replace(/[\\%_]/g, '\\$&')
+    return this.db.prepare(`DELETE FROM chat_sessions
+      WHERE project_id = ? AND source IN ('kimi', 'opencode') AND (source_session_id = ? OR source_session_id LIKE ? ESCAPE '\\')`)
+      .run(projectId, value, `${escaped}:%`).changes
+  }
+
+  removeSession(projectId, sessionId) {
+    return this.db.prepare("DELETE FROM chat_sessions WHERE project_id = ? AND id = ?").run(projectId, String(sessionId || '')).changes
+  }
+
+  updateSessions(projectId, sessionIds, changes) {
+    if (!Array.isArray(sessionIds)) throw new Error('请选择要更新的对话')
+    const ids = [...new Set(sessionIds.map(id => String(id).trim()).filter(Boolean))]
+    if (!ids.length) throw new Error('请选择要更新的对话')
+    if (ids.length > MAX_SELECTED_SESSIONS) throw new Error(`一次最多更新 ${MAX_SELECTED_SESSIONS} 条对话`)
+    const values = normalizeSessionChanges(changes)
+    const placeholders = ids.map((_, index) => `@id${index}`).join(', ')
+    const params = { projectId, parserVersion: CHAT_PARSER_VERSION, ...values }
+    ids.forEach((id, index) => { params[`id${index}`] = id })
+    return this.db.transaction(() => {
+      const found = this.db.prepare(`SELECT count(*) AS total FROM chat_sessions
+        WHERE project_id = @projectId AND parser_version = @parserVersion AND id IN (${placeholders})`).get(params).total
+      if (found !== ids.length) throw new Error('没有找到这些对话')
+      const rows = this.db.prepare(`UPDATE chat_sessions SET
+          custom_title = COALESCE(@title, custom_title),
+          is_pinned = COALESCE(@pinned, is_pinned),
+          is_archived = COALESCE(@archived, is_archived)
+        WHERE project_id = @projectId AND parser_version = @parserVersion AND id IN (${placeholders})
+        RETURNING id, ${CHAT_TITLE} AS title, is_pinned, is_archived`).all(params)
+      if (values.archived != null) this.cascadeArchive(projectId, ids, values.archived)
+      return rows
+    })()
+  }
+}
+
+module.exports = { ChatService }

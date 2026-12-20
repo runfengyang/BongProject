@@ -1,0 +1,285 @@
+<script setup>
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
+
+const emit = defineEmits(['saved', 'close', 'open'])
+const dialog = ref(null)
+const tab = ref('search')
+const settings = ref({ searchEngine: 'google', homepage: '', downloadDir: '', engines: [] })
+const chromeState = ref({ profile: '', bookmarks: [], settingsManaged: false, importedAt: 0, syncedAt: 0 })
+const profiles = ref([])
+const profileError = ref('')
+const loading = ref(false)
+const importing = ref(false)
+const picking = ref(false)
+const notice = ref('')
+const selectedProfile = ref('')
+const importBookmarks = ref(true)
+const importSettings = ref(true)
+let offChromeState = null
+
+const tabs = [
+  { id: 'search', label: '搜索引擎' },
+  { id: 'chrome', label: '收藏夹与导入' },
+  { id: 'download', label: '下载内容' }
+]
+const activeEngine = computed(() => (settings.value.engines || []).find(item => item.id === settings.value.searchEngine) || { id: 'google', name: 'Google', url: '' })
+const bookmarkCount = computed(() => chromeState.value.bookmarks?.length || 0)
+const selectedProfileInfo = computed(() => profiles.value.find(item => item.dir === selectedProfile.value) || null)
+const cleanError = failure => String(failure?.message || failure).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+
+async function load() {
+  const [nextSettings, nextChrome] = await Promise.all([
+    window.electronAPI.browser.settings.get(),
+    window.electronAPI.browser.chrome.state()
+  ])
+  settings.value = nextSettings
+  chromeState.value = nextChrome
+  if (nextChrome.profileDir) selectedProfile.value = nextChrome.profileDir
+  await loadProfiles()
+}
+async function loadProfiles() {
+  profileError.value = ''
+  try {
+    profiles.value = await window.electronAPI.browser.chrome.profiles()
+    if (!selectedProfile.value && profiles.value.length) selectedProfile.value = profiles.value[0].dir
+  } catch (failure) {
+    profiles.value = []
+    profileError.value = cleanError(failure)
+  }
+}
+async function saveSettings(patch) {
+  try {
+    const payload = {
+      searchEngine: patch.searchEngine ?? settings.value.searchEngine,
+      homepage: patch.homepage ?? settings.value.homepage,
+      downloadDir: patch.downloadDir ?? settings.value.downloadDir
+    }
+    settings.value = await window.electronAPI.browser.settings.save(payload)
+    notice.value = '设置已保存'
+    emit('saved', settings.value)
+  } catch (failure) { notice.value = cleanError(failure) }
+}
+function chooseEngine(id) {
+  if (id === settings.value.searchEngine) return
+  settings.value.searchEngine = id
+  saveSettings({ searchEngine: id })
+}
+async function chooseDownloadDir() {
+  const directory = await window.electronAPI.browser.settings.pickDownloadDir().catch(() => '')
+  if (!directory) return
+  await saveSettings({ downloadDir: directory })
+}
+function resetDownloadDir() {
+  saveSettings({ downloadDir: '' })
+}
+async function importChrome() {
+  if (!selectedProfile.value || importing.value) return
+  importing.value = true
+  notice.value = ''
+  try {
+    const result = await window.electronAPI.browser.chrome.import(selectedProfile.value, {
+      bookmarks: importBookmarks.value,
+      settings: importSettings.value
+    })
+    chromeState.value = result
+    await loadProfiles()
+    settings.value = await window.electronAPI.browser.settings.get()
+    notice.value = `已从 Chrome 导入 ${result.importedBookmarks} 个收藏${importSettings.value ? '，并同步了搜索引擎与下载设置' : ''}`
+    emit('saved', settings.value)
+  } catch (failure) { notice.value = cleanError(failure) }
+  finally { importing.value = false }
+}
+async function syncChrome() {
+  importing.value = true
+  notice.value = ''
+  try {
+    chromeState.value = await window.electronAPI.browser.chrome.sync()
+    settings.value = await window.electronAPI.browser.settings.get()
+    notice.value = '已与 Chrome 同步'
+    emit('saved', settings.value)
+  } catch (failure) { notice.value = cleanError(failure) }
+  finally { importing.value = false }
+}
+async function pickBookmarks() {
+  if (picking.value) return
+  picking.value = true
+  notice.value = ''
+  try {
+    const result = await window.electronAPI.browser.chrome.pick()
+    if (!result) return
+    chromeState.value = result
+    selectedProfile.value = result.profileDir
+    notice.value = `已手动导入 ${result.importedBookmarks ?? result.bookmarks?.length ?? 0} 个收藏`
+    emit('saved', settings.value)
+  } catch (failure) {
+    notice.value = cleanError(failure)
+  } finally {
+    picking.value = false
+  }
+}
+function revealApp() {
+  window.electronAPI.browser.chrome.revealApp()
+}
+async function clearChrome() {
+  if (!window.confirm('清除从 Chrome 导入的收藏镜像？不影响 Chrome 本身，也不影响项目内的收藏。')) return
+  chromeState.value = await window.electronAPI.browser.chrome.clear()
+  notice.value = '已清除 Chrome 导入数据'
+}
+function openPermission() {
+  window.electronAPI.browser.chrome.openPermission()
+}
+async function show(tabId = 'search') {
+  tab.value = tabs.some(item => item.id === tabId) ? tabId : 'search'
+  notice.value = ''
+  loading.value = true
+  try { await load() } catch (failure) { notice.value = cleanError(failure) }
+  finally { loading.value = false }
+  await nextTick()
+  if (!dialog.value?.open) dialog.value?.showModal()
+  emit('open')
+  if (!offChromeState) offChromeState = window.electronAPI.browser.onChromeState(state => { chromeState.value = state })
+}
+function hide() {
+  dialog.value?.close()
+}
+onBeforeUnmount(() => { offChromeState?.() })
+defineExpose({ show, hide })
+</script>
+
+<template>
+  <dialog ref="dialog" class="bm-modal bp-dialog bs-dialog" aria-labelledby="bs-title" @close="emit('close')">
+    <div class="bs-shell">
+      <aside class="bs-nav">
+        <h2>设置</h2>
+        <button v-for="item in tabs" :key="item.id" type="button" class="bs-nav-item" :class="{ active: tab === item.id }" @click="tab = item.id">{{ item.label }}</button>
+      </aside>
+      <section class="bs-main">
+        <header class="bs-head">
+          <h3 id="bs-title">{{ tabs.find(item => item.id === tab)?.label }}</h3>
+          <button type="button" class="bs-close" aria-label="关闭" @click="hide">×</button>
+        </header>
+
+        <p v-if="notice" class="bs-notice">{{ notice }}</p>
+
+        <div v-if="tab === 'search'" class="bs-panel">
+          <p class="bs-lead">地址栏中输入的内容不是网址时，会使用下面的搜索引擎。</p>
+          <label v-for="engine in settings.engines" :key="engine.id" class="bs-radio" :class="{ active: settings.searchEngine === engine.id }" @click="chooseEngine(engine.id)">
+            <input type="radio" name="bs-engine" :value="engine.id" :checked="settings.searchEngine === engine.id" @change="chooseEngine(engine.id)">
+            <span class="bs-radio-dot" aria-hidden="true"></span>
+            <span class="bs-engine-name">{{ engine.name }}</span>
+            <span class="bs-engine-host">{{ engine.id === 'google' ? 'www.google.com' : 'www.bing.com' }}</span>
+            <span v-if="settings.searchEngine === engine.id" class="bs-engine-current">默认</span>
+          </label>
+          <div class="bs-field">
+            <label for="bs-homepage">主页</label>
+            <div class="bs-field-row">
+              <input id="bs-homepage" :value="settings.homepage" class="bm-form-control" placeholder="留空则使用新标签页" @change="saveSettings({ homepage: $event.target.value })">
+              <span class="bs-field-hint">“更多 → 打开主页”会打开这个地址</span>
+            </div>
+          </div>
+        </div>
+
+        <div v-else-if="tab === 'chrome'" class="bs-panel">
+          <p class="bs-lead">从 Google Chrome 直接读取收藏夹和部分浏览器设置，单向同步到 BongProject（Chrome 的改动会自动更新，本应用不会写回 Chrome）。</p>
+          <div v-if="profileError" class="bs-error">
+            <p>{{ profileError }}</p>
+            <div class="bs-error-actions">
+              <button type="button" class="bm-btn bm-btn-ghost" @click="revealApp">在 Finder 中显示 App</button>
+              <button type="button" class="bm-btn bm-btn-ghost" @click="openPermission">打开系统设置</button>
+              <button type="button" class="bm-btn bm-btn-ghost" @click="loadProfiles">重试</button>
+            </div>
+          </div>
+          <template v-else>
+            <p v-if="!profiles.length" class="bs-empty">没有找到 Chrome 配置。请确认已安装 Google Chrome 并至少创建过一个配置文件。</p>
+            <label v-for="profile in profiles" :key="profile.dir" class="bs-radio" :class="{ active: selectedProfile === profile.dir }" @click="selectedProfile = profile.dir">
+              <input v-model="selectedProfile" type="radio" name="bs-profile" :value="profile.dir">
+              <span class="bs-radio-dot" aria-hidden="true"></span>
+              <span class="bs-profile-name">{{ profile.name }}</span>
+              <span class="bs-engine-host">{{ profile.bookmarks }} 个收藏</span>
+            </label>
+            <div class="bs-checks">
+              <label><input v-model="importBookmarks" type="checkbox"> 导入收藏夹</label>
+              <label><input v-model="importSettings" type="checkbox"> 导入搜索引擎、主页与下载位置</label>
+            </div>
+            <div class="bs-actions">
+              <button type="button" class="bm-btn bm-btn-primary" :disabled="!selectedProfile || importing" @click="importChrome">{{ importing ? '处理中…' : '导入 Chrome 数据' }}</button>
+              <button v-if="chromeState.profileDir" type="button" class="bm-btn bm-btn-ghost" :disabled="importing" @click="syncChrome">立即同步</button>
+              <button v-if="chromeState.profileDir" type="button" class="bm-btn bm-btn-ghost" :disabled="importing" @click="clearChrome">清除导入</button>
+            </div>
+            <p v-if="chromeState.profileDir" class="bs-status">
+              正在单向同步「{{ chromeState.profile }}」· {{ bookmarkCount }} 个收藏<span v-if="chromeState.syncedAt"> · 上次同步 {{ new Date(chromeState.syncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}</span>
+            </p>
+            <p class="bs-hint">密码、Cookie 和 Chrome 扩展不会被导入：Chrome 对它们做了系统级加密，Electron 内嵌浏览器也无法运行 Chrome 扩展。</p>
+          </template>
+          <div class="bs-actions bs-manual">
+            <button type="button" class="bm-btn bm-btn-ghost" :disabled="picking" @click="pickBookmarks">{{ picking ? '选择中…' : '手动选择 Bookmarks 或书签 HTML' }}</button>
+            <span class="bs-hint">不需要完全磁盘访问权限：可选择 Chrome 配置目录（例如 Default）里的 Bookmarks 文件，或 Chrome「书签管理器 → 导出书签」得到的 HTML 文件。</span>
+          </div>
+        </div>
+
+        <div v-else class="bs-panel">
+          <p class="bs-lead">网页下载会先询问保存位置，默认使用下面的文件夹。</p>
+          <div class="bs-field">
+            <label>下载位置</label>
+            <div class="bs-field-row">
+              <input :value="settings.downloadDir || '系统默认下载文件夹'" class="bm-form-control" readonly>
+              <button type="button" class="bm-btn bm-btn-ghost" @click="chooseDownloadDir">更改</button>
+              <button type="button" class="bm-btn bm-btn-ghost" @click="resetDownloadDir">恢复默认</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </dialog>
+</template>
+
+<style scoped>
+.bs-dialog { width: min(680px, 92vw); max-width: min(680px, 92vw); max-height: min(560px, 84vh); padding: 0; overflow: hidden; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 8%, transparent); border-radius: 16px; box-shadow: 0 24px 64px rgb(0 0 0 / .2), 0 4px 14px rgb(0 0 0 / .06); }
+.bs-dialog::before { display: none; }
+.bs-dialog::backdrop { background: rgb(15 15 15 / .34); backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); }
+.bs-shell { display: flex; min-height: 0; max-height: inherit; overflow: hidden; }
+.bs-nav { width: 172px; flex: none; padding: 14px 10px; border-right: 1px solid var(--bm-border-subtle); background: var(--bm-bg-sidebar, #f7f7f7); }
+.bs-nav h2 { margin: 2px 8px 12px; color: var(--bm-text-primary); font-family: var(--bm-font-ui); font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
+.bs-nav-item { display: block; width: 100%; padding: 6px 10px; border: 0; border-radius: 999px; background: transparent; color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 12.5px; text-align: left; cursor: pointer; }
+.bs-nav-item:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.bs-nav-item.active { background: color-mix(in srgb, var(--bm-text-primary) 7%, transparent); color: var(--bm-text-primary); font-weight: 600; }
+.bs-main { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: 14px 18px 16px; }
+.bs-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.bs-head h3 { margin: 0; color: var(--bm-text-primary); font-family: var(--bm-font-ui); font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
+.bs-close { display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--bm-text-muted); font-size: 17px; line-height: 1; cursor: pointer; }
+.bs-close:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.bs-panel { display: flex; flex-direction: column; gap: 7px; }
+.bs-lead { margin: 0 0 2px; color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 11.5px; line-height: 1.5; }
+.bs-radio { position: relative; display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 11%, transparent); border-radius: 10px; cursor: pointer; transition: border-color 130ms ease, background 130ms ease; }
+.bs-radio:hover { background: var(--bm-bg-hover); }
+.bs-radio.active { border-color: color-mix(in srgb, var(--bm-text-primary) 32%, transparent); background: color-mix(in srgb, var(--bm-text-primary) 3%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bm-text-primary) 20%, transparent) inset; }
+.bs-radio input { position: absolute; opacity: 0; pointer-events: none; }
+.bs-radio-dot { width: 14px; height: 14px; flex: none; border: 1.5px solid #9aa0a6; border-radius: 50%; }
+.bs-radio.active .bs-radio-dot { border-color: #111; border-width: 4px; }
+.bs-engine-name, .bs-profile-name { color: var(--bm-text-primary); font-family: var(--bm-font-ui); font-size: 12.5px; font-weight: 550; }
+.bs-engine-host { margin-left: auto; color: var(--bm-text-muted); font-family: var(--bm-font-ui); font-size: 11px; }
+.bs-engine-current { margin-left: 8px; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--bm-text-primary) 7%, transparent); color: var(--bm-text-secondary); font-size: 10px; font-weight: 500; }
+.bs-field { margin-top: 4px; }
+.bs-field > label { display: block; margin-bottom: 5px; color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 11.5px; font-weight: 500; }
+.bs-field-row { display: flex; align-items: center; gap: 8px; }
+.bs-field-row .bm-form-control { flex: 1; min-width: 0; height: 34px; padding: 6px 10px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 11%, transparent); border-radius: 9px; background: color-mix(in srgb, var(--bm-bg-card) 96%, var(--bm-text-primary)); font: 400 12.5px/1.3 var(--bm-font-ui); box-shadow: none; }
+.bs-field-row .bm-form-control:focus { outline: none; border-color: color-mix(in srgb, var(--bm-text-primary) 26%, transparent); box-shadow: 0 0 0 3px rgb(13 13 13 / .05); }
+.bs-field-hint { color: var(--bm-text-muted); font-family: var(--bm-font-ui); font-size: 10.5px; }
+.bs-checks { display: flex; flex-direction: column; gap: 5px; margin: 2px 0; color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 11.5px; }
+.bs-checks label { display: flex; align-items: center; gap: 7px; }
+.bs-actions { display: flex; gap: 6px; margin-top: 4px; }
+.bs-manual { align-items: center; margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--bm-border-subtle); }
+.bs-manual .bs-hint { margin: 0; }
+.bs-status { margin: 2px 0 0; color: #1a73e8; font-family: var(--bm-font-ui); font-size: 11px; }
+.bs-hint { margin: 6px 0 0; color: var(--bm-text-muted); font-family: var(--bm-font-ui); font-size: 10.5px; line-height: 1.5; }
+.bs-empty { color: var(--bm-text-muted); font-family: var(--bm-font-ui); font-size: 11.5px; }
+.bs-error { padding: 8px 10px; border-radius: 9px; background: color-mix(in srgb, #d93025 8%, var(--bm-bg-card)); color: #b42318; font-family: var(--bm-font-ui); font-size: 11.5px; }
+.bs-error p { margin: 0 0 6px; line-height: 1.5; }
+.bs-error-actions { display: flex; gap: 6px; }
+.bs-notice { margin: 0 0 8px; padding: 6px 9px; border-radius: 8px; background: color-mix(in srgb, var(--bm-text-primary) 6%, transparent); color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 11.5px; }
+.bs-dialog .bm-btn { min-height: 30px; padding: 0 12px; border-radius: 999px; font: 500 11.5px var(--bm-font-ui); }
+.bs-dialog .bm-btn-ghost { border: 0; background: transparent; color: var(--bm-text-secondary); }
+.bs-dialog .bm-btn-ghost:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.bs-dialog .bm-btn-primary { border: 0; background: #111; color: #fff; box-shadow: none; }
+.bs-dialog .bm-btn-primary:hover:not(:disabled) { background: #2c2c2c; }
+</style>

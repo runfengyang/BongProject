@@ -1,0 +1,31 @@
+node_modules/
+dist/
+dist-electron/
+.DS_Store
+*.log
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!/\.env.example
+
+# Local build output / bundled runtimes (downloaded or built locally)
+vendor/
+ocr-runtime/
+voice-runtime/
+pdf-engine/publish/
+paper-watch/server/target/
+build/*.iconset/
+
+# Local tooling, drafts and session metadata
+.kimi-code/
+.claude/
+.codex-screenshots/
+.cursor/
+.superpowers/
+archive/
+prototypes/
+sketches/
+docs/mockups/

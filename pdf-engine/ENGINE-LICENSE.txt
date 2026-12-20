@@ -1,0 +1,6 @@
+KillerPdf.Engine 1.9.8
+License: MPL-2.0
+Source: https://github.com/SteveTheKiller/KillerPDF
+
+This application bundles the unmodified KillerPdf.Engine NuGet package.
+The engine source is available at the URL above; the package license is MPL-2.0.

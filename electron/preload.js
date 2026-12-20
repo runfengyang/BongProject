@@ -1,0 +1,374 @@
+const { contextBridge, ipcRenderer, webUtils } = require('electron')
+
+contextBridge.exposeInMainWorld('electronAPI', {
+  getProjects: () => ipcRenderer.invoke('project:getAll'),
+  getProject: projectId => ipcRenderer.invoke('project:get', projectId),
+  saveProject: input => ipcRenderer.invoke('project:save', input),
+  getProjectActivity: (projectId, days) => ipcRenderer.invoke('project:activity', projectId, days),
+  exploreProject: (projectId, action, reason) => ipcRenderer.invoke('project:explore', projectId, action, reason),
+  setProjectFocus: (projectId, focused) => ipcRenderer.invoke('project:focus', projectId, focused),
+  importBongMaster: () => ipcRenderer.invoke('project:importBongMaster'),
+  syncBongMaster: () => ipcRenderer.invoke('project:syncBongMaster'),
+  getWorkspace: projectId => ipcRenderer.invoke('asset:getWorkspace', projectId),
+  getTree: projectId => ipcRenderer.invoke('asset:getTree', projectId),
+  getDirectory: (projectId, sourceId, path, options) => ipcRenderer.invoke('asset:getDirectory', projectId, sourceId, path, options),
+  searchAssets: (projectId, query, options) => ipcRenderer.invoke('asset:search', projectId, query, options),
+  getAsset: (projectId, assetId) => ipcRenderer.invoke('asset:getAsset', projectId, assetId),
+  getFolderSummary: (projectId, sourceId, path) => ipcRenderer.invoke('asset:folderSummary', projectId, sourceId, path),
+  hasOnlineFiles: (projectId, sourceId, path) => ipcRenderer.invoke('asset:hasOnlineFiles', projectId, sourceId, path),
+  getSubtree: (projectId, sourceId, path) => ipcRenderer.invoke('asset:getSubtree', projectId, sourceId, path),
+  listAssets: (projectId, filter) => ipcRenderer.invoke('asset:list', projectId, filter),
+  checkSources: projectId => ipcRenderer.invoke('asset:checkSources', projectId),
+  refreshSources: (projectId, sourceId) => ipcRenderer.invoke('asset:refresh', projectId, sourceId),
+  linkSource: (projectId, kind) => ipcRenderer.invoke('asset:link', projectId, kind),
+  reconnectSource: (projectId, sourceId) => ipcRenderer.invoke('asset:reconnect', projectId, sourceId),
+  unlinkSource: (projectId, sourceId) => ipcRenderer.invoke('asset:unlink', projectId, sourceId),
+  openAsset: (projectId, assetId, mode) => ipcRenderer.invoke('asset:open', projectId, assetId, mode),
+  getAssetIcons: (projectId, assetIds) => ipcRenderer.invoke('asset:icons', projectId, assetIds),
+  pullAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:pull', projectId, input),
+  copyAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:copyEntry', projectId, input),
+  importExternalAssets: (projectId, input) => ipcRenderer.invoke('asset:importExternal', projectId, input),
+  linkExternalAssets: (projectId, paths) => ipcRenderer.invoke('asset:linkExternal', projectId, paths),
+  onAssetSourceScan: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('asset:sourceScan', listener)
+    return () => ipcRenderer.removeListener('asset:sourceScan', listener)
+  },
+  inspectLocalPaths: paths => ipcRenderer.invoke('local:inspectPaths', paths),
+  readLocalDirectory: path => ipcRenderer.invoke('local:readDirectory', path),
+  openLocalPath: path => ipcRenderer.invoke('local:openPath', path),
+  revealLocalPath: path => ipcRenderer.invoke('local:revealPath', path),
+  copyLocalInto: (targetPath, paths) => ipcRenderer.invoke('local:copyInto', targetPath, paths),
+  createAssetFolder: (projectId, input) => ipcRenderer.invoke('asset:createFolder', projectId, input),
+  moveAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:moveEntry', projectId, input),
+  renameAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:renameEntry', projectId, input),
+  compressAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:compressEntry', projectId, input),
+  revealAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:revealEntry', projectId, input),
+  resolveAssetPath: (projectId, href, baseDir = '') => ipcRenderer.invoke('asset:resolvePath', projectId, href, baseDir),
+  trashAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:trashEntry', projectId, input),
+  undoAssetOperation: (projectId, token) => ipcRenderer.invoke('asset:undoOperation', projectId, token),
+  listLiteratureCollections: projectId => ipcRenderer.invoke('literature:listCollections', projectId),
+  createLiteratureCollection: (projectId, name) => ipcRenderer.invoke('literature:createCollection', projectId, name),
+  deleteLiteratureCollection: (projectId, collectionId) => ipcRenderer.invoke('literature:deleteCollection', projectId, collectionId),
+  listLiterature: projectId => ipcRenderer.invoke('literature:list', projectId),
+  saveLiteratureItem: (projectId, input) => ipcRenderer.invoke('literature:save', projectId, input),
+  setLiteratureCollections: (projectId, itemIds, collectionIds, mode) => ipcRenderer.invoke('literature:setCollections', projectId, itemIds, collectionIds, mode),
+  deleteLiteratureItem: (projectId, itemId) => ipcRenderer.invoke('literature:delete', projectId, itemId),
+  attachLiteratureFile: (projectId, itemId) => ipcRenderer.invoke('literature:attach', projectId, itemId),
+  attachLiteraturePath: (projectId, itemId, filePath, name) => ipcRenderer.invoke('literature:attachPath', projectId, itemId, filePath, name),
+  detachLiteratureAttachment: (projectId, itemId, attachmentId) => ipcRenderer.invoke('literature:detach', projectId, itemId, attachmentId),
+  exportLiteratureBib: (projectId, itemIds) => ipcRenderer.invoke('literature:exportBib', projectId, itemIds),
+  importLiteratureBib: (projectId, collectionId) => ipcRenderer.invoke('literature:importBib', projectId, collectionId),
+  importLiteratureBibPath: (projectId, filePath, collectionId) => ipcRenderer.invoke('literature:importBibPath', projectId, filePath, collectionId),
+  importLiteraturePdf: (projectId, filePath, collectionId) => ipcRenderer.invoke('literature:importPdf', projectId, filePath, collectionId),
+  restoreLiteratureItem: (projectId, itemId) => ipcRenderer.invoke('literature:restore', projectId, itemId),
+  restoreLiteratureCollection: (projectId, collectionId) => ipcRenderer.invoke('literature:restoreCollection', projectId, collectionId),
+  openLiteratureAttachment: (projectId, itemId, mode, attachmentId) => ipcRenderer.invoke('literature:openAttachment', projectId, itemId, mode, attachmentId),
+  listPdfMarks: (projectId, filePath) => ipcRenderer.invoke('pdfMarks:list', projectId, filePath),
+  savePdfMark: (projectId, input) => ipcRenderer.invoke('pdfMarks:save', projectId, input),
+  updatePdfMark: (projectId, markId, input) => ipcRenderer.invoke('pdfMarks:update', projectId, markId, input),
+  deletePdfMark: (projectId, markId) => ipcRenderer.invoke('pdfMarks:delete', projectId, markId),
+  pdfQuery: (projectId, ref, method, params) => ipcRenderer.invoke('pdf:query', projectId, ref, method, params),
+  pdfEdit: (projectId, ref, method, params) => ipcRenderer.invoke('pdf:edit', projectId, ref, method, params),
+  pdfConvert: (projectId, ref, format, pages) => ipcRenderer.invoke('pdf:convert', projectId, ref, format, pages),
+  pdfMerge: (projectId, ref) => ipcRenderer.invoke('pdf:merge', projectId, ref),
+  pdfOcr: (projectId, ref, languages) => ipcRenderer.invoke('pdf:ocr', projectId, ref, languages),
+  pdfOcrText: (projectId, ref, languages) => ipcRenderer.invoke('pdf:ocrText', projectId, ref, languages),
+  pdfOcrStatus: () => ipcRenderer.invoke('pdf:ocrStatus'),
+  pdfOcrModelsPick: () => ipcRenderer.invoke('pdf:ocrModelsPick'),
+  pdfReveal: filePath => ipcRenderer.invoke('pdf:reveal', filePath),
+  getWorkbench: projectId => ipcRenderer.invoke('workbench:get', projectId),
+  saveWorkbench: (projectId, input) => ipcRenderer.invoke('workbench:save', projectId, input),
+  readWorkbenchFile: (projectId, ref) => ipcRenderer.invoke('workbench:read', projectId, ref),
+  resolveWorkbenchFile: (projectId, ref) => ipcRenderer.invoke('workbench:resolve', projectId, ref),
+  writeWorkbenchFile: (projectId, ref, data) => ipcRenderer.invoke('workbench:write', projectId, ref, data),
+  openExternalUrl: url => ipcRenderer.invoke('shell:openExternal', url),
+  readClipboardText: () => ipcRenderer.invoke('app:clipboard:readText'),
+  writeClipboardText: text => ipcRenderer.invoke('app:clipboard:writeText', text),
+  readClipboardFilePaths: () => ipcRenderer.invoke('app:clipboard:readFilePaths'),
+  getAppVersion: () => ipcRenderer.invoke('update:version'),
+  checkForUpdates: force => ipcRenderer.invoke('update:check', Boolean(force)),
+  downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  onUpdateProgress: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('update:progress', listener)
+    return () => ipcRenderer.removeListener('update:progress', listener)
+  },
+  onUpdateOpen: callback => {
+    const listener = () => callback()
+    ipcRenderer.on('update:open', listener)
+    return () => ipcRenderer.removeListener('update:open', listener)
+  },
+  browser: {
+    show: input => ipcRenderer.invoke('browser:show', input),
+    navigate: input => ipcRenderer.invoke('browser:navigate', input),
+    action: input => ipcRenderer.invoke('browser:action', input),
+    hide: input => ipcRenderer.invoke('browser:hide', input || {}),
+    close: input => ipcRenderer.invoke('browser:close', input),
+    closeProject: projectId => ipcRenderer.invoke('browser:closeProject', projectId),
+    openExternal: url => ipcRenderer.invoke('browser:openExternal', url),
+    settings: {
+      get: () => ipcRenderer.invoke('browser:settings:get'),
+      save: patch => ipcRenderer.invoke('browser:settings:save', patch),
+      pickDownloadDir: () => ipcRenderer.invoke('browser:settings:pickDownloadDir')
+    },
+    chrome: {
+      profiles: () => ipcRenderer.invoke('browser:chrome:profiles'),
+      state: () => ipcRenderer.invoke('browser:chrome:state'),
+      import: (profileDir, options) => ipcRenderer.invoke('browser:chrome:import', profileDir, options),
+      pick: () => ipcRenderer.invoke('browser:chrome:pick'),
+      revealApp: () => ipcRenderer.invoke('browser:chrome:revealApp'),
+      sync: () => ipcRenderer.invoke('browser:chrome:sync'),
+      clear: () => ipcRenderer.invoke('browser:chrome:clear'),
+      openPermission: () => ipcRenderer.invoke('browser:chrome:permission')
+    },
+    previewLiterature: (projectId, key) => ipcRenderer.invoke('browser:literature:preview', projectId, key),
+    saveLiterature: (projectId, key, options) => ipcRenderer.invoke('browser:literature:save', projectId, key, options || {}),
+    onChromeState: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('browser:chrome:state', listener)
+      return () => ipcRenderer.removeListener('browser:chrome:state', listener)
+    },
+    onAction: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('browser:action', listener)
+      return () => ipcRenderer.removeListener('browser:action', listener)
+    },
+    onQuote: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('browser:quote', listener)
+      return () => ipcRenderer.removeListener('browser:quote', listener)
+    },
+    setActiveProject: projectId => ipcRenderer.invoke('browser:project', projectId),
+    onState: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('browser:state', listener)
+      return () => ipcRenderer.removeListener('browser:state', listener)
+    },
+    onOpen: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('browser:open', listener)
+      return () => ipcRenderer.removeListener('browser:open', listener)
+    },
+    onNotice: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('browser:notice', listener)
+      return () => ipcRenderer.removeListener('browser:notice', listener)
+    }
+  },
+  getBongmasterStatus: () => ipcRenderer.invoke('bongmaster:status'),
+  listBongmasterNotes: projectId => ipcRenderer.invoke('bongmaster:notes', projectId),
+  createBongmasterNote: (projectId, input) => ipcRenderer.invoke('bongmaster:note:create', projectId, input),
+  updateBongmasterNote: (projectId, noteId, input, expectedHash) => ipcRenderer.invoke('bongmaster:note:update', projectId, noteId, input, expectedHash),
+  deleteBongmasterNote: (projectId, noteId) => ipcRenderer.invoke('bongmaster:note:delete', projectId, noteId),
+  restoreBongmasterNote: (projectId, noteId) => ipcRenderer.invoke('bongmaster:note:restore', projectId, noteId),
+  listBongmasterCategories: projectId => ipcRenderer.invoke('bongmaster:categories', projectId),
+  createBongmasterCategory: (projectId, name) => ipcRenderer.invoke('bongmaster:category:create', projectId, name),
+  deleteBongmasterCategory: (projectId, name) => ipcRenderer.invoke('bongmaster:category:delete', projectId, name),
+  getNoteImageBaseDir: projectId => ipcRenderer.invoke('notes:imageBaseDir', projectId),
+  saveNoteImage: (projectId, noteId, imageData, ext) => ipcRenderer.invoke('notes:saveImage', projectId, noteId, imageData, ext),
+  listBongmasterTasks: projectId => ipcRenderer.invoke('bongmaster:tasks', projectId),
+  createBongmasterTask: (projectId, input) => ipcRenderer.invoke('bongmaster:task:create', projectId, input),
+  deleteBongmasterTask: (projectId, taskId) => ipcRenderer.invoke('bongmaster:task:delete', projectId, taskId),
+  setBongmasterTaskCompleted: (projectId, taskId, completed) => ipcRenderer.invoke('bongmaster:task:complete', projectId, taskId, completed),
+  getBongmasterTask: (projectId, taskId) => ipcRenderer.invoke('bongmaster:task:get', projectId, taskId),
+  updateBongmasterTask: (projectId, taskId, patch) => ipcRenderer.invoke('bongmaster:task:update', projectId, taskId, patch),
+  createBongmasterSubtask: (projectId, taskId, title) => ipcRenderer.invoke('bongmaster:task:subtask:create', projectId, taskId, title),
+  updateBongmasterSubtask: (projectId, subtaskId, patch) => ipcRenderer.invoke('bongmaster:task:subtask:update', projectId, subtaskId, patch),
+  deleteBongmasterSubtask: (projectId, subtaskId) => ipcRenderer.invoke('bongmaster:task:subtask:delete', projectId, subtaskId),
+  addBongmasterAttachment: (projectId, taskId) => ipcRenderer.invoke('bongmaster:task:attachment:add', projectId, taskId),
+  openBongmasterAttachment: (projectId, attachmentId) => ipcRenderer.invoke('bongmaster:task:attachment:open', projectId, attachmentId),
+  deleteBongmasterAttachment: (projectId, attachmentId) => ipcRenderer.invoke('bongmaster:task:attachment:delete', projectId, attachmentId),
+  listLocalTasks: projectId => ipcRenderer.invoke('localtask:list', projectId),
+  getLocalTask: (projectId, taskId) => ipcRenderer.invoke('localtask:get', projectId, taskId),
+  createLocalTask: (projectId, input) => ipcRenderer.invoke('localtask:create', projectId, input),
+  updateLocalTask: (projectId, taskId, patch) => ipcRenderer.invoke('localtask:update', projectId, taskId, patch),
+  deleteLocalTask: (projectId, taskId) => ipcRenderer.invoke('localtask:delete', projectId, taskId),
+  setLocalTaskCompleted: (projectId, taskId, completed) => ipcRenderer.invoke('localtask:complete', projectId, taskId, completed),
+  createLocalSubtask: (projectId, taskId, title) => ipcRenderer.invoke('localtask:subtask:create', projectId, taskId, title),
+  updateLocalSubtask: (projectId, subtaskId, patch) => ipcRenderer.invoke('localtask:subtask:update', projectId, subtaskId, patch),
+  deleteLocalSubtask: (projectId, subtaskId) => ipcRenderer.invoke('localtask:subtask:delete', projectId, subtaskId),
+  addLocalAttachment: (projectId, taskId) => ipcRenderer.invoke('localtask:attachment:add', projectId, taskId),
+  openLocalAttachment: (projectId, attachmentId) => ipcRenderer.invoke('localtask:attachment:open', projectId, attachmentId),
+  deleteLocalAttachment: (projectId, attachmentId) => ipcRenderer.invoke('localtask:attachment:delete', projectId, attachmentId),
+  listBongmasterFormalTasks: projectId => ipcRenderer.invoke('bongmaster:formal-tasks', projectId),
+  getBongmasterFormalTask: (projectId, taskId) => ipcRenderer.invoke('bongmaster:formal-task:get', projectId, taskId),
+  createBongmasterFormalTask: (projectId, input) => ipcRenderer.invoke('bongmaster:formal-task:create', projectId, input),
+  updateBongmasterFormalTask: (projectId, taskId, patch) => ipcRenderer.invoke('bongmaster:formal-task:update', projectId, taskId, patch),
+  deleteBongmasterFormalTask: (projectId, taskId) => ipcRenderer.invoke('bongmaster:formal-task:delete', projectId, taskId),
+  listBongmasterCalendars: () => ipcRenderer.invoke('bongmaster:calendars'),
+  listBongmasterEvents: projectId => ipcRenderer.invoke('bongmaster:events', projectId),
+  createBongmasterEvent: (projectId, input) => ipcRenderer.invoke('bongmaster:event:create', projectId, input),
+  updateBongmasterEvent: (projectId, eventId, patch) => ipcRenderer.invoke('bongmaster:event:update', projectId, eventId, patch),
+  deleteBongmasterEvent: (projectId, eventId) => ipcRenderer.invoke('bongmaster:event:delete', projectId, eventId),
+  scanChats: force => ipcRenderer.invoke('chat:scan', Boolean(force)),
+  onChatIndex: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('chat:index', listener)
+    return () => ipcRenderer.removeListener('chat:index', listener)
+  },
+  listChats: (projectId, query) => ipcRenderer.invoke('chat:sessions', projectId, query),
+  getChat: (projectId, sessionId) => ipcRenderer.invoke('chat:session', projectId, sessionId),
+  chatTokenUsage: projectId => ipcRenderer.invoke('chat:tokenUsage', projectId),
+  chatTokenTodayTotal: () => ipcRenderer.invoke('chat:tokenTodayTotal'),
+  readQuotas: () => ipcRenderer.invoke('quota:read'),
+  readQuotaSettings: () => ipcRenderer.invoke('quota:settings:get'),
+  saveQuotaSettings: payload => ipcRenderer.invoke('quota:settings:save', payload),
+  updateChat: (projectId, sessionId, changes) => ipcRenderer.invoke('chat:update', projectId, sessionId, changes),
+  updateChats: (projectId, sessionIds, changes) => ipcRenderer.invoke('chat:updateMany', projectId, sessionIds, changes),
+  copyChatPath: (projectId, sessionId) => ipcRenderer.invoke('chat:copyPath', projectId, sessionId),
+  revealChat: (projectId, sessionId) => ipcRenderer.invoke('chat:reveal', projectId, sessionId),
+  exportChat: (projectId, sessionId) => ipcRenderer.invoke('chat:export', projectId, sessionId),
+  resolveChatFile: (projectId, sessionId, href) => ipcRenderer.invoke('chat:file', projectId, sessionId, href),
+  openPath: filePath => ipcRenderer.invoke('file:openPath', filePath),
+  revealPath: filePath => ipcRenderer.invoke('file:revealPath', filePath),
+  applyRemoteChat: (projectId, session) => ipcRenderer.invoke('chat:applyRemote', projectId, session),
+  forgetChatSource: (projectId, sourceId) => ipcRenderer.invoke('chat:forgetSource', projectId, sourceId),
+  deleteChat: (projectId, sessionId) => ipcRenderer.invoke('chat:delete', projectId, sessionId),
+  kimi: {
+    setMode: mode => ipcRenderer.invoke('kimi:setMode', mode),
+    status: force => ipcRenderer.invoke('kimi:status', force),
+    restartServer: () => ipcRenderer.invoke('kimi:restartServer'),
+    authStatus: () => ipcRenderer.invoke('kimi:authStatus'),
+    oauthStart: region => ipcRenderer.invoke('kimi:oauthStart', region),
+    oauthPoll: () => ipcRenderer.invoke('kimi:oauthPoll'),
+    oauthCancel: () => ipcRenderer.invoke('kimi:oauthCancel'),
+    logout: () => ipcRenderer.invoke('kimi:logout'),
+    usage: () => ipcRenderer.invoke('kimi:usage'),
+    userinfo: () => ipcRenderer.invoke('kimi:userinfo'),
+    providerDetail: id => ipcRenderer.invoke('kimi:providerDetail', id),
+    providerSave: input => ipcRenderer.invoke('kimi:providerSave', input),
+    providerDelete: id => ipcRenderer.invoke('kimi:providerDelete', id),
+    openSettings: () => ipcRenderer.invoke('kimi:openSettings'),
+    kernelUrl: () => ipcRenderer.invoke('kimi:kernelUrl'),
+    projectForSource: sourceSessionId => ipcRenderer.invoke('kimi:projectForSource', sourceSessionId),
+    projectRoots: projectId => ipcRenderer.invoke('kimi:projectRoots', projectId),
+    connect: () => ipcRenderer.invoke('kimi:connect'),
+    sessions: () => ipcRenderer.invoke('kimi:sessions'),
+    syncSessions: () => ipcRenderer.invoke('kimi:syncSessions'),
+    models: () => ipcRenderer.invoke('kimi:models'),
+    providers: () => ipcRenderer.invoke('kimi:providers'),
+    ensureWorkspace: root => ipcRenderer.invoke('kimi:workspace:ensure', root),
+    workspaceSkills: workspaceId => ipcRenderer.invoke('kimi:workspace:skills', workspaceId),
+    getSession: sessionId => ipcRenderer.invoke('kimi:session:get', sessionId),
+    createSession: input => ipcRenderer.invoke('kimi:session:create', input),
+    updateProfile: (sessionId, input) => ipcRenderer.invoke('kimi:session:profile', sessionId, input),
+    forkSession: (sessionId, input) => ipcRenderer.invoke('kimi:session:fork', sessionId, input),
+    skills: sessionId => ipcRenderer.invoke('kimi:session:skills', sessionId),
+    activateSkill: (sessionId, input) => ipcRenderer.invoke('kimi:skill:activate', sessionId, input),
+    turns: (sessionId, options) => ipcRenderer.invoke('kimi:session:turns', sessionId, options),
+    compact: sessionId => ipcRenderer.invoke('kimi:session:compact', sessionId),
+    contextSummary: (sessionId, agentId) => ipcRenderer.invoke('kimi:session:contextSummary', sessionId, agentId),
+    contextItems: (sessionId, options) => ipcRenderer.invoke('kimi:session:contextItems', sessionId, options),
+    undo: (sessionId, input) => ipcRenderer.invoke('kimi:session:undo', sessionId, input),
+    generateTitle: sessionId => ipcRenderer.invoke('kimi:session:title', sessionId),
+    cancel: (sessionId, agentId) => ipcRenderer.invoke('kimi:session:cancel', sessionId, agentId),
+    continueTurn: sessionId => ipcRenderer.invoke('kimi:session:continue', sessionId),
+    startSideChat: sessionId => ipcRenderer.invoke('kimi:side:start', sessionId),
+    closeAgent: (sessionId, agentId) => ipcRenderer.invoke('kimi:side:close', sessionId, agentId),
+    deleteSession: sessionId => ipcRenderer.invoke('kimi:session:delete', sessionId),
+    submitPrompt: (sessionId, input) => ipcRenderer.invoke('kimi:prompt:submit', sessionId, input),
+    steerPrompt: (sessionId, input) => ipcRenderer.invoke('kimi:prompt:steer', sessionId, input),
+    abortPrompt: (sessionId, promptId) => ipcRenderer.invoke('kimi:prompt:abort', sessionId, promptId),
+    prompts: sessionId => ipcRenderer.invoke('kimi:prompts:list', sessionId),
+    steerPrompts: (sessionId, promptIds) => ipcRenderer.invoke('kimi:prompts:steer', sessionId, promptIds),
+    interactions: sessionId => ipcRenderer.invoke('kimi:interactions', sessionId),
+    resolveInteraction: (sessionId, interactionId, body) => ipcRenderer.invoke('kimi:interaction:resolve', sessionId, interactionId, body),
+    taskCommand: (type, input) => ipcRenderer.invoke('kimi:task:command', type, input),
+    uploadFile: input => ipcRenderer.invoke('kimi:files:upload', input),
+    cacheFile: input => ipcRenderer.invoke('kimi:files:cache', input),
+    copyImageFile: filePath => ipcRenderer.invoke('kimi:media:copy', filePath),
+    saveImageFile: (filePath, name) => ipcRenderer.invoke('kimi:media:save', filePath, name),
+    suggestFiles: input => ipcRenderer.invoke('kimi:fs:suggest', input),
+    subscribe: (sessionId, agentIds) => ipcRenderer.invoke('kimi:subscribe', sessionId, agentIds),
+    unsubscribe: sessionId => ipcRenderer.invoke('kimi:unsubscribe', sessionId),
+    onEvent: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('kimi:event', listener)
+      return () => ipcRenderer.removeListener('kimi:event', listener)
+    }
+  },
+  opencode: {
+    info: () => ipcRenderer.invoke('opencode:info'),
+    checkUpdate: () => ipcRenderer.invoke('opencode:checkUpdate'),
+    update: version => ipcRenderer.invoke('opencode:update', version),
+    rollback: () => ipcRenderer.invoke('opencode:rollback'),
+    integrations: () => ipcRenderer.invoke('opencode:integrations'),
+    credentials: () => ipcRenderer.invoke('opencode:credentials'),
+    connectKey: (id, key, options) => ipcRenderer.invoke('opencode:connectKey', id, key, options || {}),
+    removeCredential: id => ipcRenderer.invoke('opencode:removeCredential', id),
+    activateCredential: id => ipcRenderer.invoke('opencode:activateCredential', id),
+    openSkillsFolder: () => ipcRenderer.invoke('opencode:openSkillsFolder'),
+    skillSources: () => ipcRenderer.invoke('opencode:skillSources'),
+    customProviders: () => ipcRenderer.invoke('opencode:customProviders'),
+    saveCustomProvider: input => ipcRenderer.invoke('opencode:saveCustomProvider', input),
+    removeCustomProvider: id => ipcRenderer.invoke('opencode:removeCustomProvider', id),
+    fetchModels: input => ipcRenderer.invoke('opencode:fetchModels', input)
+  },
+  voice: {
+    status: modelId => ipcRenderer.invoke('voice:status', modelId),
+    models: () => ipcRenderer.invoke('voice:models'),
+    download: modelId => ipcRenderer.invoke('voice:download', modelId),
+    cancelDownload: modelId => ipcRenderer.invoke('voice:cancelDownload', modelId),
+    transcribe: (audio, options) => ipcRenderer.invoke('voice:transcribe', audio, options),
+    ensurePermission: () => ipcRenderer.invoke('voice:ensurePermission'),
+    onProgress: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('voice:progress', listener)
+      return () => ipcRenderer.removeListener('voice:progress', listener)
+    }
+  },
+  paperWatch: {
+    invoke: (command, args) => ipcRenderer.invoke('paper-watch:invoke', command, args || {}),
+    syncAi: payload => ipcRenderer.invoke('paper-watch:ai-sync', payload || {}),
+    openDialog: options => ipcRenderer.invoke('paper-watch:dialog:open', options || {}),
+    saveDialog: options => ipcRenderer.invoke('paper-watch:dialog:save', options || {}),
+    openExternal: url => ipcRenderer.invoke('paper-watch:openExternal', url),
+    openPath: target => ipcRenderer.invoke('paper-watch:openPath', target),
+    onEvent: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('paper-watch:event', listener)
+      return () => ipcRenderer.removeListener('paper-watch:event', listener)
+    }
+  },
+  getDroppedFilePath: file => webUtils.getPathForFile(file),
+  onBongmasterChange: callback => {
+    const listener = () => callback()
+    ipcRenderer.on('bongmaster:db-changed', listener)
+    return () => ipcRenderer.removeListener('bongmaster:db-changed', listener)
+  },
+  onProjectDbChange: callback => {
+    const listener = () => callback()
+    ipcRenderer.on('project:db-changed', listener)
+    return () => ipcRenderer.removeListener('project:db-changed', listener)
+  },
+  onTitlebarHover: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('app:titlebar-hover', listener)
+    return () => ipcRenderer.removeListener('app:titlebar-hover', listener)
+  },
+  onToggleNavbar: callback => {
+    const listener = () => callback()
+    ipcRenderer.on('app:toggle-navbar', listener)
+    return () => ipcRenderer.removeListener('app:toggle-navbar', listener)
+  },
+  tray: {
+    sync: payload => ipcRenderer.send('app:tray:sync', payload),
+    notify: payload => ipcRenderer.send('app:tray:notify', payload),
+    onOpenChat: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('app:open-chat', listener)
+      return () => ipcRenderer.removeListener('app:open-chat', listener)
+    },
+    onOpenProject: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('app:open-project', listener)
+      return () => ipcRenderer.removeListener('app:open-project', listener)
+    },
+    onNewChat: callback => {
+      const listener = () => callback()
+      ipcRenderer.on('app:new-chat', listener)
+      return () => ipcRenderer.removeListener('app:new-chat', listener)
+    }
+  }
+})

@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+export ELECTRON_RUN_AS_NODE=1
+exec "$ROOT/node_modules/.bin/electron" "$ROOT/mcp/server.js" "$@"

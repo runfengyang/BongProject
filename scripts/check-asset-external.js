@@ -1,0 +1,61 @@
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { DatabaseService } = require('../electron/services/database-service')
+const { AssetService } = require('../electron/services/asset-service')
+
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bong-asset-external-'))
+const root = path.join(tmp, 'project')
+const external = path.join(tmp, 'external')
+fs.mkdirSync(root, { recursive: true })
+fs.mkdirSync(path.join(external, 'bundle'), { recursive: true })
+fs.writeFileSync(path.join(external, 'drop.txt'), 'dropped file')
+fs.writeFileSync(path.join(external, 'bundle', 'nested.txt'), 'nested file')
+
+const db = new DatabaseService(':memory:')
+;(async () => {
+  const project = db.saveProject({ name: 'External', status: '进行中' })
+  const service = new AssetService(db)
+  const sourceId = await service.link(project.id, root, 'directory')
+
+  const imported = await service.importExternal(project.id, { sourceId, path: '', paths: [path.join(external, 'drop.txt'), path.join(external, 'bundle')] })
+  assert.equal(imported.copied.length, 2)
+  assert.ok(fs.existsSync(path.join(root, 'drop.txt')))
+  assert.ok(fs.existsSync(path.join(root, 'bundle', 'nested.txt')))
+  const tree = db.getTree(project.id)
+  assert.ok(tree.assets.some(file => file.path === 'drop.txt'))
+  assert.ok(tree.assets.some(file => file.path === 'bundle/nested.txt'))
+  assert.ok(tree.folders.some(folder => folder.path === 'bundle'))
+
+  const conflict = await service.importExternal(project.id, { sourceId, path: '', paths: [path.join(external, 'drop.txt')] })
+  assert.equal(conflict.copied[0].name, 'drop copy.txt')
+
+  const linked = await service.linkExternal(project.id, [path.join(external, 'bundle'), path.join(external, 'drop.txt')])
+  assert.equal(linked.added.length, 2)
+  assert.ok(linked.keys.some(key => /^folder:\d+:$/.test(key)))
+  assert.ok(linked.keys.some(key => /^file:\d+$/.test(key)))
+
+  await assert.rejects(() => service.importExternal(project.id, { sourceId, path: '', paths: [root] }), /自身内部/)
+
+  const inspected = await service.localInspect([path.join(external, 'bundle'), path.join(external, 'drop.txt')])
+  assert.equal(inspected.length, 2)
+  assert.equal(inspected.find(item => item.name === 'bundle').isDirectory, true)
+  const directory = await service.localDirectory(path.join(external, 'bundle'))
+  assert.equal(directory.path, fs.realpathSync(path.join(external, 'bundle')))
+  assert.ok(directory.entries.some(entry => entry.name === 'nested.txt' && entry.isDirectory === false))
+  const localTarget = path.join(tmp, 'local-target')
+  fs.mkdirSync(localTarget)
+  const localCopied = await service.localCopyInto(localTarget, [path.join(external, 'drop.txt'), path.join(external, 'bundle')])
+  assert.equal(localCopied.copied.length, 2)
+  assert.ok(fs.existsSync(path.join(localTarget, 'drop.txt')))
+  assert.ok(fs.existsSync(path.join(localTarget, 'bundle', 'nested.txt')))
+  await assert.rejects(() => service.localCopyInto(path.join(external, 'bundle'), [path.join(external, 'bundle')]), /自身内部/)
+  console.log('asset external check passed')
+})().catch(error => {
+  console.error(error)
+  process.exitCode = 1
+}).finally(() => {
+  db.db.close()
+  fs.rmSync(tmp, { recursive: true, force: true })
+})
