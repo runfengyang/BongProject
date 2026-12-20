@@ -39,20 +39,15 @@ function normalizeRelativePath(value) {
   if (segments.some(segment => !segment || segment === '.' || segment === '..')) throw new Error('无效的文件夹路径')
   return segments.join('/')
 }
-function directPathCondition(column, relative) {
-  if (!relative) return { sql: `instr(${column}, '/') = 0`, params: [] }
-  const prefix = `${relative}/`
-  return {
-    sql: `length(${column}) > ? AND substr(${column}, 1, ?) = ? AND instr(substr(${column}, ?), '/') = 0`,
-    params: [prefix.length, prefix.length, prefix, prefix.length + 1]
-  }
-}
-function subtreePathCondition(column, relative) {
+// '/' (0x2f) 的下一个字符是 '0' (0x30)，用 BINARY 范围比较即可走 (source_id, path) 索引，
+// 避免在百万级索引表上用 substr() 做全表扫描。
+function subtreeRangeCondition(column, relative) {
   if (!relative) return { sql: '1 = 1', params: [] }
   const prefix = `${relative}/`
+  const upper = `${relative}0`
   return {
-    sql: `(length(${column}) > ? AND substr(${column}, 1, ?) = ?)`,
-    params: [prefix.length, prefix.length, prefix]
+    sql: `(${column} >= ? AND ${column} < ?)`,
+    params: [prefix, upper]
   }
 }
 function sortDirectoryRows(rows, sortKey = 'name', sortDirection = 'asc') {
@@ -120,6 +115,46 @@ function normalizeWorkbenchHistory(input) {
     else seen.set(entry.url, { ...entry, title: entry.title || new URL(entry.url).hostname })
   }
   return [...seen.values()].sort((left, right) => right.lastVisitedAt - left.lastVisitedAt).slice(0, 200)
+}
+
+function directRangeCondition(column, relative) {
+  const prefix = `${relative}/`
+  return {
+    sql: `(${column} >= ? AND ${column} < ? AND instr(substr(${column}, ?), '/') = 0)`,
+    params: [prefix, `${relative}0`, prefix.length + 1]
+  }
+}
+
+// 当前文件夹的直接子项（不含子文件夹）。子目录用 (source_id, path) 索引的范围扫描，
+// 根目录只做覆盖索引扫描拿 id 再回表，避免百万级来源的 substr 全表扫描。
+function directChildrenQuery(db, source, relative) {
+  if (!relative) {
+    const ids = db.prepare("SELECT id FROM assets WHERE source_id = ? AND instr(path, '/') = 0").all(source.id).map(row => row.id)
+    const files = []
+    for (let index = 0; index < ids.length; index += 500) {
+      const chunk = ids.slice(index, index + 500)
+      files.push(...db.prepare(`SELECT a.*, s.name AS source_name, ${ASSET_STATE} AS state
+        FROM assets a JOIN sources s ON s.id = a.source_id
+        WHERE a.id IN (${chunk.map(() => '?').join(',')}) AND (a.present = 1 OR s.kind = 'file')`).all(...chunk))
+    }
+    files.sort((a, b) => {
+      const left = String(a.path || '').toLowerCase()
+      const right = String(b.path || '').toLowerCase()
+      return left < right ? -1 : left > right ? 1 : a.id - b.id
+    })
+    const folders = db.prepare("SELECT * FROM folders WHERE source_id = ? AND present = 1 AND instr(path, '/') = 0 ORDER BY path COLLATE NOCASE").all(source.id)
+    return { files, folders }
+  }
+  const fileCondition = directRangeCondition('a.path', relative)
+  const folderCondition = directRangeCondition('path', relative)
+  const files = db.prepare(`SELECT a.*, s.name AS source_name, ${ASSET_STATE} AS state
+    FROM assets a JOIN sources s ON s.id = a.source_id
+    WHERE a.source_id = ? AND (a.present = 1 OR s.kind = 'file') AND ${fileCondition.sql}
+    ORDER BY a.path COLLATE NOCASE, a.id`).all(source.id, ...fileCondition.params)
+  const folders = db.prepare(`SELECT * FROM folders
+    WHERE source_id = ? AND present = 1 AND ${folderCondition.sql}
+    ORDER BY path COLLATE NOCASE`).all(source.id, ...folderCondition.params)
+  return { files, folders }
 }
 
 class DatabaseService {
@@ -816,18 +851,10 @@ class DatabaseService {
       if (!exists) {
         rows = []
       } else {
-        const fileCondition = directPathCondition('a.path', relative)
-        const folderCondition = directPathCondition('path', relative)
-        const files = this.db.prepare(`SELECT a.*, s.name AS source_name, ${ASSET_STATE} AS state
-          FROM assets a JOIN sources s ON s.id = a.source_id
-          WHERE a.source_id = ? AND (a.present = 1 OR s.kind = 'file') AND ${fileCondition.sql}
-          ORDER BY a.path COLLATE NOCASE, a.id`).all(source.id, ...fileCondition.params)
-        const folders = this.db.prepare(`SELECT * FROM folders
-          WHERE source_id = ? AND present = 1 AND ${folderCondition.sql}
-          ORDER BY path COLLATE NOCASE`).all(source.id, ...folderCondition.params)
+        const direct = directChildrenQuery(this.db, source, relative)
         rows = [
-          ...folders.map(folder => ({ type: 'folder', key: `f:${source.id}:${folder.path}`, name: folder.name, path: folder.path, modified_at: folder.modified_at || 0 })),
-          ...files.map(file => ({ type: 'file', key: `a:${file.id}`, name: file.name, file }))
+          ...direct.folders.map(folder => ({ type: 'folder', key: `f:${source.id}:${folder.path}`, name: folder.name, path: folder.path, modified_at: folder.modified_at || 0 })),
+          ...direct.files.map(file => ({ type: 'file', key: `a:${file.id}`, name: file.name, file }))
         ]
       }
     }
@@ -870,20 +897,18 @@ class DatabaseService {
       const row = this.db.prepare('SELECT coalesce(sum(size), 0) AS bytes FROM assets WHERE source_id = ?').get(source.id)
       return { direct: 1, folders: 0, files: 1, bytes: Number(row?.bytes) || 0, modified_at: 0 }
     }
-    const fileDirect = directPathCondition('path', relative)
-    const folderDirect = directPathCondition('path', relative)
-    const directFiles = this.db.prepare(`SELECT count(*) AS total FROM assets WHERE source_id = ? AND present = 1 AND ${fileDirect.sql}`).get(source.id, ...fileDirect.params).total
-    const directFolders = this.db.prepare(`SELECT count(*) AS total FROM folders WHERE source_id = ? AND present = 1 AND ${folderDirect.sql}`).get(source.id, ...folderDirect.params).total
-    const fileScope = subtreePathCondition('path', relative)
-    const folderScope = subtreePathCondition('path', relative)
+    const direct = directChildrenQuery(this.db, source, relative)
+    const directFiles = direct.files.length
+    const directFolders = direct.folders.length
+    const fileScope = subtreeRangeCondition('path', relative)
+    const folderScope = subtreeRangeCondition('path', relative)
     const fileTotals = this.db.prepare(`SELECT count(*) AS files, coalesce(sum(size), 0) AS bytes FROM assets WHERE source_id = ? AND present = 1 AND ${fileScope.sql}`).get(source.id, ...fileScope.params)
     let folders
     if (!relative) {
       folders = this.db.prepare('SELECT count(*) AS total FROM folders WHERE source_id = ? AND present = 1').get(source.id).total
     } else {
-      const prefix = `${relative}/`
-      folders = this.db.prepare(`SELECT count(*) AS total FROM folders WHERE source_id = ? AND present = 1 AND path <> ? AND ${folderScope.sql}`)
-        .get(source.id, relative, ...folderScope.params).total
+      folders = this.db.prepare(`SELECT count(*) AS total FROM folders WHERE source_id = ? AND present = 1 AND ${folderScope.sql}`)
+        .get(source.id, ...folderScope.params).total
     }
     const folderRecord = relative
       ? this.db.prepare('SELECT modified_at FROM folders WHERE source_id = ? AND path = ? AND present = 1').get(source.id, relative)
@@ -904,7 +929,7 @@ class DatabaseService {
     if (source.kind === 'file') {
       return Boolean(this.db.prepare('SELECT 1 FROM assets WHERE source_id = ? AND cloud_only = 1 LIMIT 1').get(source.id))
     }
-    const scope = subtreePathCondition('path', relative)
+    const scope = subtreeRangeCondition('path', relative)
     return Boolean(this.db.prepare(`SELECT 1 FROM assets WHERE source_id = ? AND present = 1 AND cloud_only = 1 AND ${scope.sql} LIMIT 1`).get(source.id, ...scope.params))
   }
 
@@ -912,8 +937,8 @@ class DatabaseService {
     const source = this.db.prepare('SELECT * FROM sources WHERE id = ? AND project_id = ?').get(validId(sourceId), validId(projectId))
     if (!source) throw new Error('未找到该文件来源')
     const relative = String(path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
-    const args = relative ? { projectId, sourceId, relative, prefix: `${relative}/`, prefixLength: relative.length } : { projectId, sourceId }
-    const scope = column => relative ? `(${column} = @relative OR (length(${column}) > @prefixLength AND substr(${column}, 1, @prefixLength + 1) = @prefix))` : '1 = 1'
+    const args = relative ? { projectId, sourceId, relative, prefix: `${relative}/`, upper: `${relative}0` } : { projectId, sourceId }
+    const scope = column => relative ? `(${column} = @relative OR (${column} >= @prefix AND ${column} < @upper))` : '1 = 1'
     const files = this.db.prepare(`SELECT a.*, s.name AS source_name, ${ASSET_STATE} AS state
       FROM assets a JOIN sources s ON s.id = a.source_id
       WHERE a.source_id = @sourceId AND s.project_id = @projectId AND (a.present = 1 OR s.kind = 'file')

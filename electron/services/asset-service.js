@@ -464,18 +464,33 @@ class AssetService {
       ON CONFLICT (source_id, path) DO UPDATE SET name = excluded.name,
       modified_at = CASE WHEN excluded.modified_at > 0 THEN excluded.modified_at ELSE folders.modified_at END,
       seen_at = excluded.seen_at, present = 1`)
-    const scopeSql = relative
-      ? `length(path) > ? AND substr(path, 1, ?) = ? AND instr(substr(path, ?), '/') = 0`
-      : `instr(path, '/') = 0`
-    const scopeParams = relative ? [`${relative}/`.length, `${relative}/`.length, `${relative}/`, `${relative}/`.length + 1] : []
     this.db.transaction(() => {
       for (const row of rows) upsertFile.run({ ...row, sourceId: source.id, now })
       for (const item of folders) upsertFolder.run({ ...item, modified_at: item.modified_at || 0, sourceId: source.id, now })
       if (relative) {
         upsertFolder.run({ sourceId: source.id, path: relative, name: path.basename(folder), modified_at: 0, now })
       }
-      this.db.prepare(`UPDATE assets SET present = 0 WHERE source_id = ? AND present = 1 AND seen_at < ? AND ${scopeSql}`).run(source.id, now, ...scopeParams)
-      this.db.prepare(`UPDATE folders SET present = 0 WHERE source_id = ? AND present = 1 AND seen_at < ? AND ${scopeSql}`).run(source.id, now, ...scopeParams)
+      // 只标记当前文件夹这一层里已不存在的旧条目；根目录走覆盖索引拿 id，子目录走 path 范围索引。
+      const seenFiles = new Set(rows.map(row => row.path))
+      const existingFiles = relative
+        ? this.db.prepare(`SELECT id, path FROM assets WHERE source_id = ? AND path >= ? AND path < ? AND instr(substr(path, ?), '/') = 0`)
+          .all(source.id, `${relative}/`, `${relative}0`, `${relative}/`.length + 1)
+        : this.db.prepare("SELECT id, path FROM assets WHERE source_id = ? AND instr(path, '/') = 0").all(source.id)
+      const staleFiles = existingFiles.filter(item => !seenFiles.has(item.path)).map(item => item.id)
+      for (let index = 0; index < staleFiles.length; index += 500) {
+        const chunk = staleFiles.slice(index, index + 500)
+        this.db.prepare(`UPDATE assets SET present = 0 WHERE id IN (${chunk.map(() => '?').join(',')})`).run(...chunk)
+      }
+      const seenFolders = new Set(folders.map(item => item.path))
+      const existingFolders = relative
+        ? this.db.prepare(`SELECT id, path FROM folders WHERE source_id = ? AND path >= ? AND path < ? AND instr(substr(path, ?), '/') = 0`)
+          .all(source.id, `${relative}/`, `${relative}0`, `${relative}/`.length + 1)
+        : this.db.prepare("SELECT id, path FROM folders WHERE source_id = ? AND instr(path, '/') = 0").all(source.id)
+      const staleFolders = existingFolders.filter(item => !seenFolders.has(item.path)).map(item => item.id)
+      for (let index = 0; index < staleFolders.length; index += 500) {
+        const chunk = staleFolders.slice(index, index + 500)
+        this.db.prepare(`UPDATE folders SET present = 0 WHERE id IN (${chunk.map(() => '?').join(',')})`).run(...chunk)
+      }
       this.db.prepare("UPDATE sources SET state = 'available', issue = '', checked_at = ? WHERE id = ?").run(now, source.id)
     })()
   }
