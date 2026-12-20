@@ -1,0 +1,83 @@
+# BongProject Development & Release Notes
+
+BongProject is a local-first Electron + Vue 3 (Vite, Pinia, better-sqlite3) workbench for projects, files/assets, workbench tabs, literature, notes, tasks/calendar, OpenCode conversations, and Paper Watch.
+
+## Two build variants (do not mix them)
+
+| | Personal full build (local use) | Public release build (GitHub Release) |
+|---|---|---|
+| Purpose | Day-to-day build on this machine | What users download from GitHub |
+| AI UI | Kimi + OpenCode, with mode switch | **OpenCode only** (Kimi UI/settings/mode switch hidden) |
+| BongMaster | Full sync / import / notes / tasks / calendars | **Sync and import disabled** |
+| Auto-update | Disabled (`reason: 'personal-build'`) | Enabled (GitHub latest release) |
+| Flag | `OPENCODE_ONLY = false`; `package.json` has no `releaseMode` | `OPENCODE_ONLY = true`, `package.json.releaseMode = "opencode"` |
+| Build command | `npm run build:vite` then `CSC_IDENTITY_AUTO_DISCOVERY=false npx electron-builder --mac dir` | `npm run build:release:mac` |
+
+Keep the installed personal app and the release artifact separate. Never replace `/Applications/BongProject.app` with the release zip unless intentionally testing the public build; the personal app is built from the same source with the full feature set and included runtimes.
+
+### How the release gate works
+
+- Renderer: `src/utils/release-mode.js` exports `OPENCODE_ONLY = import.meta.env.VITE_BONGPROJECT_OPENCODE_ONLY === '1'`. Vite inlines this at build time. It is used in:
+  - `src/views/AiChatView.vue`: forces `chatMode = 'opencode'`, hides Kimi status badge, refresh scan button, mode toggle, jump marks, Kimi kernel menu, and Kimi settings dialog; `KimiSettingsDialog` is lazy-loaded only when not release.
+  - `src/views/ProjectOverviewView.vue`: hides the BongMaster sync button and no-ops `syncProjects()`.
+- Main process: `electron/main.js` `opencodeOnlyMode()` returns true when `BONGPROJECT_OPENCODE_ONLY=1` or `package.json.releaseMode === 'opencode'`. It:
+  - forces chat kernel mode to `opencode` (`readChatKernelMode`, `kimi:setMode`);
+  - skips BongMaster project sync in `saveProjectWithSync`, `setProjectFocusWithSync`, `promoteProject`, and skips `bongmaster.ensureProjectTags`;
+  - rejects `project:importBongMaster` and `project:syncBongMaster`;
+  - disables update check/download (`update:check` returns `reason: 'personal-build'`).
+- Do not use Vite `define` in `vite.config.js` for this: Vue SFC templates/scripts did not pick it up reliably in the current setup. Use `import.meta.env.VITE_BONGPROJECT_OPENCODE_ONLY`.
+
+## Release build & package.json warning
+
+`npm run build:release:mac` runs `scripts/build-release.mjs`, which:
+
+1. runs `VITE_BONGPROJECT_OPENCODE_ONLY=1 npm run build:vite`;
+2. runs `electron-builder --mac zip --arm64 -c.extraMetadata.releaseMode=opencode --publish never`;
+3. **restores `package.json` from an in-memory backup in `finally`**.
+
+`electron-builder` rewrites the project's `package.json` in place when `-c.extraMetadata` is passed on the CLI (this once wiped `scripts`, `devDependencies`, and `build`). If you run electron-builder manually with `-c.extraMetadata`, back up `package.json` first and restore it. Prefer `scripts/build-release.mjs` or `npm run release`.
+
+Bundled runtime resources are intentionally git-ignored and must exist locally for packaging: `vendor/opencode-runtime`, `vendor/paper-watch`, `vendor/deepseek-harness-runtime` (optional local), `ocr-runtime`, `voice-runtime`, `pdf-engine/publish`. They are listed in `package.json.build.extraResources`.
+
+## Release flow
+
+- Repo: `https://github.com/runfengyang/BongProject` (owner `runfengyang`, default branch `main`).
+- `scripts/release.sh` / `npm run release -- 1.0.0 "notes"`:
+  - requires a clean working tree;
+  - `npm version <ver> --no-git-tag-version`, builds the release zip via `npm run build:release:mac`, commits `package.json`/`package-lock.json`, pushes `main`;
+  - `gh release create v<ver> --target main --title "BongProject v<ver>" ... dist-electron/BongProject-<ver>-arm64-mac.zip`.
+- Release asset naming matters: the updater expects `BongProject-<version>-arm64-mac.zip` (or `*-mac.zip.partNN` parts). Do not rename the zip.
+- Published placeholders/unfinished drafts: check `gh release view vX.Y.Z` before trusting; uploads take time (~90s for ~400 MB).
+
+## Auto-update logic
+
+Files:
+
+- `electron/services/update-service.js`
+  - `checkForUpdates({ force })`: `GET https://api.github.com/repos/runfengyang/BongProject/releases/latest` (Accept `application/vnd.github+json`, 20s timeout). Caches results for 60s unless forced. Compares `tag_name` with `app.getVersion()` using semver-like comparison.
+  - Asset selection: first `/arm64.*\.zip$/i` excluding `.blockmap`, `.yml`, `.partNN`, else `/-mac\.zip$/i`, else `-mac.zip.partNN` parts. Returns `{ available, currentVersion, latestVersion, releaseUrl, notes, publishedAt, asset|parts, packaged, platform }` or `reason: 'no-release'` / `error`.
+  - `downloadAndInstall(sender)`: macOS + packaged only; streams asset to a temp dir, sends `update:progress` on the sender (`downloading` percent, `installing`, `error`); downloads parts with retries if split; runs a detached `install.sh` that waits for the old process to exit, unzips with `ditto`, replaces the app bundle at `../..` from the executable path, removes quarantine, reopens the app; then `app.quit()` after ~1.2s.
+- `electron/main.js`
+  - `update:check` (force boolean) → guarded by `opencodeOnlyMode()`: personal build returns `{ available: false, disabled: true, reason: 'personal-build', ... }`; release build calls updater.
+  - `update:version` → `app.getVersion()`.
+  - `update:download` → validated sender, calls updater (release build only).
+  - Help menu includes `检查更新…` → `triggerUpdateCheck()` focuses/creates the window and sends `update:open` to the renderer.
+- `electron/preload.js`: exposes `getAppVersion()`, `checkForUpdates(force)`, `downloadUpdate()`, `onUpdateProgress(cb)`, `onUpdateOpen(cb)`.
+- `src/components/UpdateButton.vue` (mounted globally in `App.vue` inside `.bp-update-anchor`, fixed top-right):
+  - Hidden unless a newer release is available, a download/install is in progress, or the panel was opened manually.
+  - On mount reads version, subscribes to `update:progress` + `update:open`, runs a check after 1.5s and every 30 minutes; menu event opens panel and force-checks.
+  - Pill text: `更新` / `下载中 N%` / `正在解压` / `正在安装`; panel shows version, notes, `下载更新` and `查看 Release`; no-release/personal-build/error states are displayed.
+- Initial v1.0.0 release: `https://github.com/runfengyang/BongProject/releases/tag/v1.0.0`, asset `BongProject-1.0.0-arm64-mac.zip`.
+
+If you bump the update endpoint/owner, update `REPO_OWNER` / `REPO_NAME` in `update-service.js` and the release docs together.
+
+## Other recent behaviors
+
+- Asset folder index auto-refresh: `asset:getDirectory` accepts `options.refresh`; when true it awaits `AssetService.refreshDirectory(projectId, sourceId, path)` before reading rows. This reindexes only the immediate children of that folder (files/folders via lstat, marks missing entries absent, removes stale entries, updates source state) — not the full source. `AssetWorkspaceView.vue` `loadDirectory({ refresh = true })` passes `refresh: true` on normal navigation/activation; mutation/refresh flows pass `refresh: false`. The toolbar refresh button and blank-area context menu `刷新索引` item were removed; `⌘R` / `F5` still invoke `refresh()` for a full source rescan, and local-folder context menu `刷新` remains for raw local paths.
+- Chrome bookmark import: `electron/services/chrome-import-service.js` reads Chrome's `Bookmarks`/`Preferences` when Full Disk Access is granted, and also parses Chrome-exported Netscape bookmark HTML (`parseBookmarkHtml`, `importFromFile` accepts a Bookmarks file or `.html` export via "手动选择 Bookmarks 或书签 HTML"). This avoids the Full Disk Access dead-end.
+- `THIRD_PARTY_NOTICES.md` covers Kimi UI adaptation, OpenCode runtime (2.6.4), whisper.cpp; keep it in sync with bundled runtimes.
+
+## Local QA conventions
+
+- Use an isolated profile: `npx electron . --user-data-dir=/tmp/bp-xxx --remote-debugging-port=9224` (or built app binary with the same flags), never CDP against the user's running app.
+- No test framework is configured; scripts under `scripts/check-*.js` are run via `ELECTRON_RUN_AS_NODE=1 electron <script>` or `npm run check:*`. Do not modify the user's real BongMaster DB; copy it for tests.

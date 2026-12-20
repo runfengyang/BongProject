@@ -36,6 +36,14 @@ npm run build:release:mac  # 发布版（仅 OpenCode AI 界面，macOS zip）
 
 发布版（GitHub Release）与个人完整版相互独立：发布版只包含 OpenCode 对话界面，不包含 Kimi 界面与 BongMaster 同步功能，并启用自动更新检查；个人完整版不会参与自动更新。
 
+## 更新逻辑
+
+- 仅公开的 Release 版启用自动更新：启动 1.5 秒后检查一次，之后每 30 分钟检查一次；检测到新版本时右上角出现「更新」胶囊，展开后可查看更新说明、下载并自动替换重启。
+- 菜单栏「帮助 → 检查更新…」可手动检查并打开更新面板。
+- 更新源为 GitHub Releases（`runfengyang/BongProject`）的最新 release，下载资产名需为 `BongProject-<版本>-arm64-mac.zip`（或分卷 `.partNN`）。
+- 个人完整版不参与自动更新。
+- 发布流程、`releaseMode=opencode` 打包开关、`package.json` 被 electron-builder 改写等注意事项见根目录 `AGENTS.md`。
+
 ## 第三方组件
 
 见 `THIRD_PARTY_NOTICES.md`。

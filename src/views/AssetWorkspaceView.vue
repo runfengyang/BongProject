@@ -2171,7 +2171,6 @@ const contextMenuItems = computed(() => {
       item('undo', undoStack.value.length ? `撤销 ${undoStack.value.at(-1).label}` : '撤销', 'reconnect', { disabled: !undoStack.value.length, shortcut: '⌘Z' }),
       item('new-folder', '新建文件夹', 'newfolder', { disabled: !canCreateFolder.value, shortcut: '⇧⌘N' }),
       item('paste', clipboard.value?.cut ? '粘贴（移动）' : '粘贴', 'paste', { disabled: !canPaste.value, shortcut: '⌘V' }),
-      item('refresh', '刷新索引', 'refresh'),
       separator,
       { ...item('show-all', '显示全部文件', 'all'), disabled: !limited.value },
       { ...item('add-source', '添加目录', 'open') }
@@ -3316,7 +3315,6 @@ onBeforeUnmount(() => {
               <button v-if="undoStack.length" type="button" class="bp-finder-tool" :title="`撤销 ${undoStack.at(-1).label}（⌘Z）`" :aria-label="`撤销 ${undoStack.at(-1).label}`" :disabled="!!busy" @click="undoLast"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a5 5 0 0 1 0 10h-2"/></svg></button>
               <button v-if="!searchOpen" type="button" class="bp-finder-tool" title="搜索 / 筛选" aria-label="搜索" @click="toggleSearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg></button>
               <label v-else class="bp-finder-search bp-finder-search-inline"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><input ref="searchInputEl" v-model="query" type="search" :placeholder="localPath ? '筛选当前文件夹' : (sourceId ? '筛选当前文件夹' : '筛选全部来源')" aria-label="在当前文件夹内筛选文件名或路径" @keydown.esc.prevent="closeSearch"><button type="button" aria-label="关闭搜索" @click="closeSearch">×</button></label>
-              <button type="button" class="bp-finder-tool" title="刷新 (⌘R)" aria-label="刷新" :disabled="!!busy || (!sources.length && !localPath)" @click="refresh"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg></button>
               <button type="button" class="bp-finder-tool" :class="{ active: sideCollapsed }" :title="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-label="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-pressed="sideCollapsed" @click="toggleSidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path :d="sideCollapsed ? 'm13 9 3 3-3 3' : 'm16 9-3 3 3 3'"/></svg></button>
               <button type="button" class="bp-finder-tool" :class="{ active: inspectorOpen && inspectorVisible }" title="显示或隐藏详情" aria-label="显示或隐藏详情" :aria-pressed="inspectorOpen && inspectorVisible" :disabled="!canInspect" @click="toggleInspector"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
             </div>
