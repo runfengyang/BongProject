@@ -5,7 +5,51 @@
   "description": "BongProject 本地项目与资产工作台",
   "author": "BongProject",
   "private": true,
+  "license": "MIT",
   "main": "electron/main.js",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "dev:desktop": "npm run build:vite && electron .",
+    "start": "electron .",
+    "mcp": "ELECTRON_RUN_AS_NODE=1 electron mcp/server.js",
+    "build": "npm run build:vite && npm run build:electron",
+    "build:vite": "vite build",
+    "build:electron": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir",
+    "check:asset-browser": "node --input-type=module -e \"import A from 'node:assert/strict'; import { buildAssetTree, findAssetNode, normalizeAssetBrowserState, parentAssetPath, pruneAssetHistory, sortAssetRows, moveArrayItem } from './src/utils/asset-browser.mjs'; const sources=[{id:1,name:'本机',kind:'directory'},{id:2,name:'单文件',kind:'file'}]; const assets=[{id:1,source_id:1,name:'z.py',path:'src/z.py'},{id:2,source_id:1,name:'root.pdf',path:'root.pdf'},{id:3,source_id:1,name:'b.csv',path:'src/nested/b.csv'},{id:4,source_id:2,name:'solo.md',path:'.'}]; const tree=buildAssetTree(sources,assets); A.deepEqual(tree[0].children.map(n=>n.name),['src','root.pdf']); A.deepEqual(findAssetNode(tree,1,'src').children.map(n=>n.name),['nested','z.py']); A.equal(findAssetNode(tree,1,'missing'),null); A.equal(findAssetNode(tree,2,'').children[0].file.id,4); const folderTree=buildAssetTree(sources,assets,[{source_id:1,path:'src/empty',name:'empty'}]); A.equal(findAssetNode(folderTree,1,'src/empty').children.length,0); A.equal(folderTree[0].children[0].children.map(n=>n.name).includes('empty'),true); A.equal(parentAssetPath('src/nested/b.csv'),'src/nested'); A.equal(parentAssetPath('.'), ''); const prefs=normalizeAssetBrowserState({favorites:['file:1','file:1','folder:1:src','bad','folder:x:no'],inspector:true}); A.deepEqual(prefs,{favorites:['file:1','folder:1:src'],inspector:true}); A.equal(normalizeAssetBrowserState({inspector:'true'}).inspector,false); const history=[{sourceId:null,path:''},{sourceId:1,path:'src'},{sourceId:1,path:'missing'},{sourceId:99,path:''}]; A.deepEqual(pruneAssetHistory(history,tree),history.slice(0,2)); const sortRows=[{type:'file',name:'big',file:{name:'big',size:10,modified_at:2}},{type:'folder',name:'z',path:'z'},{type:'file',name:'small',file:{name:'small',size:1,modified_at:3}}]; A.deepEqual(sortAssetRows(sortRows,'size','desc').map(r=>r.name),['big','small','z']); A.deepEqual(sortAssetRows(sortRows,'modified','asc').map(r=>r.name),['z','big','small']); A.deepEqual(moveArrayItem(['a','b','c'],0,2),['b','c','a']); console.log('asset browser check passed')\"",
+    "check:browser": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-browser.js --model && electron scripts/check-browser.js",
+    "check:edit-menu": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-edit-menu.js",
+    "check:pdf-selection": "electron scripts/check-pdf-selection.js",
+    "check:storage": "ELECTRON_RUN_AS_NODE=1 electron -e \"const A=require('node:assert/strict'); const path=require('node:path'); const {DatabaseService}=require('./electron/services/database-service'); const {AssetService}=require('./electron/services/asset-service'); const db=new DatabaseService(':memory:'); (async()=>{const project=db.saveProject({name:'Check',status:'进行中'}); const assets=new AssetService(db); const id=await assets.link(project.id,path.resolve('package.json'),'file'); A.equal(db.listAssets(project.id,{kind:'data'}).assets[0]?.source_id,id); assets.unlink(project.id,id); A.equal(db.listAssets(project.id).total,0); A.ok(require('node:fs').existsSync('package.json')); console.log('storage check passed')})().catch(err=>{console.error(err);process.exitCode=1}).finally(()=>db.db.close())\"",
+    "check:asset-ops": "ELECTRON_RUN_AS_NODE=1 electron -e \"const A=require('node:assert/strict'); const F=require('node:fs'); const path=require('node:path'); const os=require('node:os'); const {DatabaseService}=require('./electron/services/database-service'); const {AssetService}=require('./electron/services/asset-service'); const tmp=F.mkdtempSync(path.join(os.tmpdir(),'bong-asset-ops-')); const root=path.join(tmp,'root'); const other=path.join(tmp,'other'); F.mkdirSync(other); for(const dir of ['folder','dest','dest/moved']) F.mkdirSync(path.join(root,dir),{recursive:true}); F.writeFileSync(path.join(root,'source.txt'),'source'); F.writeFileSync(path.join(root,'trash.txt'),'trash'); F.writeFileSync(path.join(root,'case-a.txt'),'case-A'); F.writeFileSync(path.join(root,'case-b.txt'),'case-B'); F.writeFileSync(path.join(root,'collision.txt'),'collision'); F.writeFileSync(path.join(root,'folder','nested.txt'),'nested'); const db=new DatabaseService(':memory:'); (async()=>{const project=db.saveProject({name:'Ops',status:'进行中'}); const service=new AssetService(db); const sourceId=await service.link(project.id,root,'directory'); const otherId=await service.link(project.id,other,'directory'); const base={sourceId,path:'source.txt',targetSourceId:sourceId,targetPath:'dest'}; const cross=await service.copyEntry(project.id,{...base,targetSourceId:otherId,targetPath:''}); A.equal(cross.relativePath,'source.txt'); A.ok(F.existsSync(path.join(other,'source.txt'))); const caseRename=await service.renameEntry(project.id,{sourceId,path:'source.txt',newName:'SOURCE.txt'}); A.equal(caseRename.relativePath,'SOURCE.txt'); await service.renameEntry(project.id,{sourceId,path:'SOURCE.txt',newName:'source.txt'}); await A.rejects(()=>service.renameEntry(project.id,{sourceId,path:'case-a.txt',newName:'CASE-B.txt'}),/存在/); A.equal(F.readFileSync(path.join(root,'case-b.txt'),'utf8'),'case-B'); const selfCase=await service.renameEntry(project.id,{sourceId,path:'case-a.txt',newName:'CASE-A.txt'}); A.equal(F.readFileSync(path.join(root,selfCase.relativePath),'utf8'),'case-A'); const stale=db.db.prepare('INSERT INTO assets (source_id,path,name,kind,size,modified_at,seen_at,present) VALUES (?,?,?,?,0,0,0,0)').run(sourceId,'dest/collision.txt','collision.txt','other'); const collisionMove=await service.moveEntry(project.id,{sourceId,path:'collision.txt',targetSourceId:sourceId,targetPath:'dest'}); A.equal(collisionMove.relativePath,'dest/collision.txt'); A.equal(db.db.prepare('SELECT count(*) AS total FROM assets WHERE source_id=? AND path=?').get(sourceId,'dest/collision.txt').total,1); const trashed=await service.trashEntry(project.id,{sourceId,path:'trash.txt'}); A.ok(F.existsSync(trashed.trashedPath)); A.equal(F.existsSync(path.join(root,'trash.txt')),false); await service.refresh(project.id); A.ok(!db.getTree(project.id).assets.some(file=>file.path==='trash.txt')); await service.restoreTrashedEntry(project.id,{sourceId,path:'trash.txt',trashedPath:trashed.trashedPath}); A.ok(F.existsSync(path.join(root,'trash.txt'))); A.ok(db.getTree(project.id).assets.some(file=>file.path==='trash.txt')); const copied=await service.copyEntry(project.id,base); A.equal(copied.relativePath,'dest/source.txt'); A.ok(F.existsSync(path.join(root,copied.relativePath))); A.ok(db.getTree(project.id).assets.some(file=>file.path===copied.relativePath)); const dirCopy=await service.copyEntry(project.id,{sourceId,path:'folder',targetSourceId:sourceId,targetPath:'dest'}); A.ok(db.getTree(project.id).assets.some(file=>file.path===dirCopy.relativePath+'/nested.txt')); const again=await service.copyEntry(project.id,base); A.equal(again.relativePath,'dest/source copy.txt'); await service.refresh(project.id); const moved=await service.moveEntry(project.id,{sourceId,path:copied.relativePath,targetSourceId:sourceId,targetPath:'dest/moved'}); A.equal(moved.relativePath,'dest/moved/source.txt'); A.equal(F.existsSync(path.join(root,copied.relativePath)),false); await service.refresh(project.id); A.ok(!db.getTree(project.id).assets.some(file=>file.path===copied.relativePath)); A.ok(db.getTree(project.id).assets.some(file=>file.path===moved.relativePath)); const movedBack=await service.moveEntryExact(project.id,{sourceId,path:moved.relativePath,targetSourceId:sourceId,targetPath:'dest',name:'source.txt'}); A.equal(movedBack.relativePath,'dest/source.txt'); const renamed=await service.renameEntry(project.id,{sourceId,path:movedBack.relativePath,newName:'renamed.txt'}); A.equal(renamed.relativePath,'dest/renamed.txt'); await service.refresh(project.id); A.ok(!db.getTree(project.id).assets.some(file=>file.path===movedBack.relativePath)); A.ok(db.getTree(project.id).assets.some(file=>file.path===renamed.relativePath)); const zipped=await service.compressEntry(project.id,{sourceId,path:'folder'}); A.ok(F.existsSync(path.join(root,zipped.relativePath))); A.ok(db.getTree(project.id).assets.some(file=>file.path===zipped.relativePath)); await A.rejects(()=>service.copyEntry(project.id,{sourceId,path:'folder',targetSourceId:sourceId,targetPath:'folder'}),/自身/); await A.rejects(()=>service.copyEntry(project.id,{...base,path:'../outside.txt'}),/来源/); console.log('asset ops check passed')})().catch(err=>{console.error(err);process.exitCode=1}).finally(()=>{db.db.close();F.rmSync(tmp,{recursive:true,force:true})})\"",
+    "check:asset-folders": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-asset-folders.js",
+    "postinstall": "electron-builder install-app-deps",
+    "check:chat": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-chat.js",
+    "check:notes": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-notes.js",
+    "check:literature-library": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-literature-library.js",
+    "check:activity": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-activity.js",
+    "check:chrome-import": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-chrome-import.js",
+    "check:quota": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-quota.js",
+    "check:token-monitor-archive": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-token-monitor-archive.js",
+    "check:asset-recovery": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-asset-recovery.js",
+    "check:db-watch": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-db-watch.js",
+    "check:mcp": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-mcp.js",
+    "build:engine": "${DOTNET:-dotnet} publish pdf-engine/PdfEngine.csproj -c Release -r osx-arm64 --self-contained true -o pdf-engine/publish",
+    "bundle:ocr": "bash scripts/bundle-ocr-tools.sh",
+    "check:backup": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-backup.js",
+    "check:kimi-live": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-kimi-live.js",
+    "check:chat-sync": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-chat-sync.js",
+    "check:voice": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-voice.js",
+    "check:projects": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-project-list.js",
+    "check:opencode-kernel": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-opencode-kernel.js",
+    "check:opencode-updater": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-opencode-updater.js",
+    "build:paper-watch": "cd paper-watch/server && cargo build --release && mkdir -p ../../vendor/paper-watch && cp target/release/rrwatch-server ../../vendor/paper-watch/rrwatch-server",
+    "check:paper-watch": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-paper-watch.js",
+    "check:quote-chat": "node scripts/check-quote-chat.mjs",
+    "check:tab-drag": "node scripts/check-tab-drag.mjs",
+    "check:bongmaster-events": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-bongmaster-events.js",
+    "build:release:mac": "node scripts/build-release.mjs",
+    "release": "bash scripts/release.sh"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "better-sqlite3": "12.9.0",
@@ -33,6 +77,65 @@
     "zod": "^4.6.7",
     "ws": "^8.23.2"
   },
-  "license": "MIT",
-  "releaseMode": "opencode"
+  "devDependencies": {
+    "@rolldown/binding-darwin-arm64": "1.0.0-rc.17",
+    "@vitejs/plugin-vue": "6.0.6",
+    "electron": "41.3.0",
+    "electron-builder": "26.8.1",
+    "lightningcss-darwin-arm64": "1.33.0",
+    "vite": "8.0.10"
+  },
+  "build": {
+    "appId": "com.bongproject.app",
+    "productName": "BongProject",
+    "files": [
+      "dist/renderer/**/*",
+      "electron/**/*",
+      "mcp/**/*",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns",
+      "target": [
+        "dir"
+      ],
+      "identity": "-",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "BongProject 需要使用麦克风把语音转成对话文字"
+      },
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist"
+    },
+    "directories": {
+      "output": "dist-electron"
+    },
+    "electronDist": "node_modules/electron/dist",
+    "extraResources": [
+      {
+        "from": "pdf-engine/publish",
+        "to": "pdf-engine"
+      },
+      {
+        "from": "ocr-runtime",
+        "to": "ocr"
+      },
+      {
+        "from": "voice-runtime",
+        "to": "voice"
+      },
+      {
+        "from": "vendor/opencode-runtime",
+        "to": "opencode-runtime"
+      },
+      {
+        "from": "THIRD_PARTY_NOTICES.md",
+        "to": "THIRD_PARTY_NOTICES.md"
+      },
+      {
+        "from": "vendor/paper-watch",
+        "to": "paper-watch"
+      }
+    ]
+  }
 }
