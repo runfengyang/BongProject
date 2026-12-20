@@ -85,6 +85,15 @@ const OAUTH_METHOD_LABELS = {
 function oauthMethodLabel(method) {
   return OAUTH_METHOD_LABELS[method.id] || method.label || '账号授权登录'
 }
+// OpenCode 的「Sign in with ChatGPT」用的是 OpenAI token-sharing 预览：账号为 Free 套餐时
+// 换 token 会返回 400（OpenCode 只显示 Request failed: 400，不透出 OpenAI 的错误内容）。
+function oauthFailureText(message) {
+  const text = String(message || '')
+  if (/Request failed:\s*400/i.test(text)) {
+    return 'OpenAI 拒绝了授权（Request failed: 400）。常见原因是 ChatGPT 账号是 Free 套餐，该登录方式需要付费订阅；可以改用下方的「ChatGPT 浏览器登录（旧版）」'
+  }
+  return text || '授权失败，请重试'
+}
 function stopOAuthTimer() {
   if (oauthTimer) { clearTimeout(oauthTimer); oauthTimer = null }
 }
@@ -135,7 +144,9 @@ async function pollOAuth() {
       oauthAttempt.value = null
       oauthBusy.value = false
       oauthSubmitting.value = false
-      oauthError.value = state === 'failed' ? (result?.message || '授权失败，请重试') : '授权已过期，请重新发起登录'
+      oauthError.value = state === 'expired'
+        ? '授权已过期，请重新发起登录'
+        : oauthFailureText(result?.message || '授权失败，请重试')
       return
     }
   } catch (failure) {
@@ -729,7 +740,7 @@ async function restartKernel() {
               </div>
               <div v-if="selected" class="bp-oc-connect">
                 <template v-if="oauthMethods.length">
-                  <p class="bp-kimi-settings-note">使用 {{ selected.name }} 账号授权登录，无需 API Key</p>
+                  <p class="bp-kimi-settings-note">使用 {{ selected.name }} 账号授权登录，无需 API Key。ChatGPT 账号为 Free 套餐时请用旧版登录。</p>
                   <div class="bp-kimi-settings-actions">
                     <button
                       v-for="(method, index) in oauthMethods"
