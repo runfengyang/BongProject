@@ -2439,10 +2439,14 @@ function canFork(session) {
 async function undoTurn() {
   if (busyNow.value) { notice.value = '正在运行中，无法撤回'; return }
   try {
-    await kimi.undo()
+    const result = await kimi.undo()
     await refreshIndex()
     if (selectedId.value) await openSession(selectedId.value, true)
-    showToast('已撤回上一轮')
+    if (result?.restoredText) {
+      await nextTick()
+      composerRef.value?.restoreText?.(result.restoredText)
+    }
+    showToast('已撤回上一轮，消息已放回输入框')
   } catch (failure) {
     notice.value = errorMessage(failure)
   }

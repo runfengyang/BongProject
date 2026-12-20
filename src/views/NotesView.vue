@@ -1,9 +1,15 @@
 <template>
   <div class="fade-in notepad-view">
     <!-- Two-column layout like Apple Notes -->
-    <div class="notepad-container">
+    <div class="notepad-container" :class="{ 'is-sidebar-collapsed': sidebarCollapsed }">
       <!-- Left Sidebar - Note List -->
-      <div class="notepad-sidebar" :class="{ 'is-mode-switching': sidebarSwitchingMode }" :style="{ width: sidebarWidth + 'px' }">
+      <div
+        class="notepad-sidebar"
+        :class="{ 'is-mode-switching': sidebarSwitchingMode, 'is-collapsed': sidebarCollapsed }"
+        :inert="sidebarCollapsed"
+        :aria-hidden="sidebarCollapsed ? 'true' : undefined"
+        :style="{ width: sidebarCollapsed ? '0px' : sidebarWidth + 'px' }"
+      >
         <div class="sidebar-topbar">
           <div class="archive-switch" role="tablist" aria-label="便签归档视图">
             <span class="archive-switch-thumb" aria-hidden="true"></span>
@@ -175,10 +181,25 @@
 
       <!-- Sidebar Resizer -->
       <div
+        v-if="!sidebarCollapsed"
         class="sidebar-resizer"
         :class="{ resizing: isResizing }"
         @mousedown="startResize"
       ></div>
+
+      <button
+        type="button"
+        class="np-rail-toggle"
+        :style="{ left: sidebarCollapsed ? '14px' : `${sidebarWidth}px` }"
+        :title="sidebarCollapsed ? '展开便签列表' : '收起便签列表'"
+        :aria-label="sidebarCollapsed ? '展开便签列表' : '收起便签列表'"
+        :aria-expanded="!sidebarCollapsed"
+        @click="toggleSidebarCollapsed"
+      >
+        <svg class="np-rail-toggle-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg>
+        <span class="np-rail-toggle-label np-rail-toggle-open">收起</span>
+        <span class="np-rail-toggle-label np-rail-toggle-close">展开</span>
+      </button>
 
       <!-- Right Editor Area -->
       <div class="notepad-editor-area">
@@ -528,6 +549,7 @@ const undoStore = useUndoStore()
 const UI_STATE_KEY = 'bongproject:notes-ui-state'
 const EDITOR_MODES = ['edit', 'split', 'preview']
 const FILTERS_COLLAPSED_KEY = 'bongproject:notes-filters-collapsed'
+const SIDEBAR_COLLAPSED_KEY = 'bongproject:notes-sidebar-collapsed'
 const TOOLBAR_COLLAPSED_KEY = 'bongproject:notes-toolbar'
 const ZOOM_KEY = 'bongproject:notes-zoom'
 
@@ -543,7 +565,15 @@ const saving = ref(false)
 const saveState = ref('idle')
 
 const sidebarWidth = ref(260)
+const sidebarCollapsed = ref(localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1')
 const isResizing = ref(false)
+function toggleSidebarCollapsed() {
+  sidebarCollapsed.value = !sidebarCollapsed.value
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed.value ? '1' : '0')
+  } catch { /* storage can be disabled */ }
+  nextTick(() => updateNoteIndicator())
+}
 const listRef = ref(null)
 const indicatorRef = ref(null)
 const searchQuery = ref('')
@@ -754,7 +784,8 @@ function formatFullDate(value) {
 }
 function renderMarkdownPreview(content) {
   if (!content) return '无内容'
-  return extractPreview(content, 120)
+  // List rows only need the first sentence; long notes can be megabytes.
+  return extractPreview(String(content).slice(0, 2000), 120)
 }
 
 /* ------------------------------------------------------------------ */
@@ -1631,7 +1662,7 @@ function handleContextMenuDismiss(event) {
 }
 
 function startResize(event) {
-  if (event.button !== 0) return
+  if (event.button !== 0 || sidebarCollapsed.value) return
   event.preventDefault()
   isResizing.value = true
   const startX = event.clientX
@@ -1738,6 +1769,7 @@ function persistUiState() {
       searchQuery: searchQuery.value,
       editorMode: editorMode.value,
       sidebarWidth: sidebarWidth.value,
+      sidebarCollapsed: sidebarCollapsed.value,
       splitRatio: splitRatio.value
     }
     const listEl = listScrollEl()
@@ -1757,6 +1789,7 @@ function schedulePersistUiState() {
 function restoreUiState(state) {
   if (!state) return
   if (Number.isFinite(state.sidebarWidth)) sidebarWidth.value = Math.max(240, Math.min(480, state.sidebarWidth))
+  if (typeof state.sidebarCollapsed === 'boolean') sidebarCollapsed.value = state.sidebarCollapsed
   if (Number.isFinite(state.splitRatio)) splitRatio.value = Math.max(0.25, Math.min(0.75, state.splitRatio))
   if (EDITOR_MODES.includes(state.editorMode)) editorMode.value = state.editorMode
   if (state.noteArchiveMode === 'active' || state.noteArchiveMode === 'archived') noteArchiveMode.value = state.noteArchiveMode
@@ -2120,6 +2153,7 @@ onUnmounted(() => {
 }
 
 .notepad-container {
+  position: relative;
   display: flex;
   gap: 0;
   height: 100%;
@@ -2147,7 +2181,89 @@ textarea {
   border-radius: var(--np-r-card);
   box-shadow: 0 1px 2px rgba(23, 24, 26, 0.02);
   overflow: hidden;
+  transition: width 180ms cubic-bezier(0.2, 0.7, 0.3, 1), opacity 140ms ease, border-color 160ms ease;
   animation: npCardIn 520ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+.notepad-sidebar.is-collapsed {
+  border-color: transparent;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.notepad-container.is-sidebar-collapsed .notepad-editor-area {
+  margin-left: 24px;
+}
+
+.np-rail-toggle {
+  position: absolute;
+  z-index: 8;
+  top: 38%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  width: 20px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--np-edge-strong);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--np-bg) 94%, transparent);
+  color: var(--np-ink-3);
+  box-shadow: 0 2px 7px rgba(23, 24, 26, 0.1), inset 0 1px 0 #fff;
+  cursor: pointer;
+  overflow: hidden;
+  transition: left 180ms cubic-bezier(0.2, 0.7, 0.3, 1), width 180ms cubic-bezier(0.2, 0.7, 0.3, 1), background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.np-rail-toggle-chevron {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  transition: transform 180ms ease;
+}
+
+.np-rail-toggle:hover {
+  width: 54px;
+  flex-direction: row;
+  gap: 2px;
+  color: var(--np-ink);
+  border-color: var(--np-edge-strong);
+  background: var(--np-bg);
+  box-shadow: 0 4px 12px rgba(23, 24, 26, 0.14), inset 0 1px 0 #fff;
+}
+
+.np-rail-toggle-label {
+  max-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 10px;
+  line-height: 1;
+  transition: max-width 180ms ease, opacity 140ms ease;
+}
+
+.np-rail-toggle:hover .np-rail-toggle-label {
+  max-width: 28px;
+  opacity: 1;
+}
+
+.np-rail-toggle-close {
+  display: none;
+}
+
+.notepad-container.is-sidebar-collapsed .np-rail-toggle-chevron {
+  transform: rotate(180deg);
+}
+
+.notepad-container.is-sidebar-collapsed .np-rail-toggle-open {
+  display: none;
+}
+
+.notepad-container.is-sidebar-collapsed .np-rail-toggle-close {
+  display: inline;
 }
 
 .notepad-sidebar > * {
@@ -3164,6 +3280,7 @@ textarea {
   border-radius: var(--np-r-card);
   box-shadow: 0 1px 2px rgba(23, 24, 26, 0.02);
   overflow: hidden;
+  transition: margin-left 180ms cubic-bezier(0.2, 0.7, 0.3, 1);
   animation: npCardIn 560ms cubic-bezier(0.22, 1, 0.36, 1) 70ms backwards;
 }
 

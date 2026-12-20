@@ -180,8 +180,51 @@ function toggleNavbarFromRail() {
   navbarOpen.value = true
   clearNavbarTimer()
 }
-function openNavbarMenuFromRail() {
-  // 浮动按钮在独立子窗口里，右键菜单也在那个窗口内弹出；这里直接忽略旧入口。
+// 左侧栏空白处右键：在主窗口内弹出和浮动按钮一样的「项目快捷跳转」菜单。
+const railMenu = ref({ visible: false, x: 0, y: 0 })
+const railMenuRef = ref(null)
+const railMenuStyle = computed(() => ({ left: `${railMenu.value.x}px`, top: `${railMenu.value.y}px` }))
+function closeRailMenu() {
+  if (!railMenu.value.visible) return
+  railMenu.value = { visible: false, x: 0, y: 0 }
+}
+function onRailMenuAction(item) {
+  closeRailMenu()
+  if (!item) return
+  if (item.action === 'home') {
+    goHome()
+  } else if (item.action === 'recent') {
+    if (item.projectId) router.push({ name: 'Project', params: { id: item.projectId, section: item.section || 'assets' } }).catch(() => {})
+  } else if (item.action === 'status') {
+    if (item.projectId) router.push({ name: 'Project', params: { id: item.projectId, section: 'chat' }, query: item.sessionId ? { session: item.sessionId } : {} }).catch(() => {})
+  }
+}
+function onRailMenuPointerDown(event) {
+  if (!railMenu.value.visible) return
+  if (event.target instanceof Element && event.target.closest('.bp-rail-float-menu')) return
+  closeRailMenu()
+}
+function openNavbarMenuFromRail(event) {
+  const x = Number(event?.detail?.x)
+  const y = Number(event?.detail?.y)
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return
+  if (navbarOpen.value) closeNavbar()
+  const pad = 8
+  railMenu.value = {
+    visible: true,
+    x: Math.round(Math.max(pad, Math.min(x, window.innerWidth - 140 - pad))),
+    y: Math.round(Math.max(pad, Math.min(y, window.innerHeight - 160 - pad)))
+  }
+  nextTick(() => {
+    const el = railMenuRef.value
+    if (!el || !railMenu.value.visible) return
+    const rect = el.getBoundingClientRect()
+    const pos = avoidMenuOverWebview({
+      x: Math.round(Math.max(pad, Math.min(x, window.innerWidth - rect.width - pad))),
+      y: Math.round(Math.max(pad, Math.min(y, window.innerHeight - rect.height - pad)))
+    }, rect.width, rect.height)
+    railMenu.value = { visible: true, x: pos.x, y: pos.y }
+  })
 }
 watch(isOverview, overview => {
   if (overview) closeNavbar()
@@ -192,6 +235,7 @@ function onNavbarInteraction() {
 function onNavbarDocumentKeydown(event) {
   if (event.key === 'Escape') {
     closeNavFloatMenu()
+    closeRailMenu()
     if (navbarOpen.value) closeNavbar()
     return
   }
@@ -404,6 +448,7 @@ watch(() => kimi.projectAlerts, alerts => {
 
 watch(() => route.fullPath, () => {
   closeNavFloatMenu()
+  closeRailMenu()
   if (navbarKeyboard) closeNavbar()
 })
 onMounted(() => {
@@ -411,7 +456,10 @@ onMounted(() => {
   window.addEventListener('drop', preventFileDrop)
   window.addEventListener('resize', closeNavFloatMenu)
   window.addEventListener('blur', closeNavFloatMenu)
+  window.addEventListener('resize', closeRailMenu)
+  window.addEventListener('blur', closeRailMenu)
   document.addEventListener('pointerdown', closeNavFloatMenu, true)
+  document.addEventListener('pointerdown', onRailMenuPointerDown, true)
   document.addEventListener('keydown', onNavbarDocumentKeydown)
   window.addEventListener('bp:toggle-navbar-from-rail', toggleNavbarFromRail)
   window.addEventListener('bp:open-navbar-menu', openNavbarMenuFromRail)
@@ -461,7 +509,10 @@ onUnmounted(() => {
   window.removeEventListener('drop', preventFileDrop)
   window.removeEventListener('resize', closeNavFloatMenu)
   window.removeEventListener('blur', closeNavFloatMenu)
+  window.removeEventListener('resize', closeRailMenu)
+  window.removeEventListener('blur', closeRailMenu)
   document.removeEventListener('pointerdown', closeNavFloatMenu, true)
+  document.removeEventListener('pointerdown', onRailMenuPointerDown, true)
   document.removeEventListener('keydown', onNavbarDocumentKeydown)
   window.removeEventListener('bp:toggle-navbar-from-rail', toggleNavbarFromRail)
   window.removeEventListener('bp:open-navbar-menu', openNavbarMenuFromRail)
@@ -500,6 +551,19 @@ onUnmounted(() => {
       </div>
       <div v-if="desktop" class="bp-navbar-nav"><ProjectTabs /></div>
     </header>
+  </div>
+  <div v-if="railMenu.visible" ref="railMenuRef" class="bp-overview-menu bp-cmenu bp-nav-float-menu bp-rail-float-menu" :style="railMenuStyle" role="menu" aria-label="项目快捷跳转" @click.stop @contextmenu.prevent>
+    <template v-for="(item, index) in navFloatMenuModel" :key="`rail-menu-${index}`">
+      <div v-if="item.separator" class="bp-overview-menu-divider" role="separator"></div>
+      <button v-else-if="item.action === 'home'" type="button" class="bp-overview-menu-item" role="menuitem" @click="onRailMenuAction(item)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="7" height="7" rx="1.6"/><rect x="13.5" y="4" width="7" height="7" rx="1.6"/><rect x="3.5" y="13" width="7" height="7" rx="1.6"/><rect x="13.5" y="13" width="7" height="7" rx="1.6"/></svg>
+        <span>{{ item.label }}</span>
+      </button>
+      <button v-else type="button" class="bp-overview-menu-item bp-nav-float-menu-item" role="menuitem" @click="onRailMenuAction(item)">
+        <span class="bp-nav-float-menu-name" :title="item.label">{{ item.label }}</span>
+        <span v-if="item.meta" class="bp-nav-float-menu-meta" :class="item.meta === '运行中' ? 'is-running' : item.meta === '报错' ? 'is-error' : 'is-done'">{{ item.meta }}</span>
+      </button>
+    </template>
   </div>
   <main v-if="desktop" id="main" class="bp-main">
     <RouterView v-slot="{ Component, route }">

@@ -1813,7 +1813,7 @@ class OpenCodeKernelService {
   async listIntegrations() {
     const data = await this.apiData('GET', '/api/integration', { timeout: 15000 })
     const rows = Array.isArray(data) ? data : []
-    const preferred = new Set(['deepseek', 'moonshotai', 'openai', 'anthropic', 'google', 'openrouter', 'zai', 'minimax', 'alibaba', 'stepfun', 'xai', 'opencode'])
+    const preferred = new Set(['deepseek', 'kimi-code-plan-global', 'kimi-code-plan-cn', 'moonshotai', 'openai', 'anthropic', 'google', 'openrouter', 'zai', 'minimax', 'alibaba', 'stepfun', 'xai', 'opencode'])
     return rows
       .filter(item => item && item.id)
       .map(item => ({

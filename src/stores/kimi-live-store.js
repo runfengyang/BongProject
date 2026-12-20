@@ -1,7 +1,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { errorMessage } from './project-store'
-import { applyKimiFrame, collectUserMessageKeys, findDeliveredPrompt, turnsToMessages, mergeLiveTurns } from '../utils/kimi-live-transcript.mjs'
+import { applyKimiFrame, collectUserMessageKeys, findDeliveredPrompt, turnsToMessages, mergeLiveTurns, withdrawnUserText } from '../utils/kimi-live-transcript.mjs'
 import { createCollapsedDeltaBuffer } from '../utils/kimi-delta-buffer.mjs'
 
 const STATUS_INTERVAL = 5000
@@ -1656,18 +1656,23 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     if (!api || !sessionId.value) throw new Error('没有可撤销的会话')
     const target = sessionId.value
     let targetTurn = String(turnId || '')
+    let candidate = null
     if (!targetTurn) {
       const data = await api.turns(target, { agentId: 'main', pageSize: 5 }).catch(() => null)
       const turns = Array.isArray(data?.turns) ? data.turns : []
-      const candidate = [...turns].reverse().find(turn => turn && turn.status !== 'running' && (turn.items || []).some(item => item.type === 'user_message'))
+      candidate = [...turns].reverse().find(turn => turn && turn.status !== 'running' && (turn.items || []).some(item => item.type === 'user_message')) || null
       targetTurn = String(candidate?.turn_id || '')
+    } else {
+      candidate = (state.turns || []).find(turn => String(turn?.turn_id || '') === targetTurn) || null
     }
     if (!targetTurn) throw new Error('没有可撤回的回合')
+    // Like Kimi Code's undo: the withdrawn user text goes back to the composer.
+    const restoredText = withdrawnUserText(candidate)
     const result = await api.undo(target, { turnId: targetTurn, agentId: 'main' })
     const removed = new Set(((result && result.removed_turn_ids) || [targetTurn]).map(String))
     state.turns = state.turns.filter(turn => !removed.has(String(turn.turn_id)))
     await refreshPrompts()
-    return result
+    return { ...(result && typeof result === 'object' ? result : {}), restoredText }
   }
 
   async function generateTitle() {

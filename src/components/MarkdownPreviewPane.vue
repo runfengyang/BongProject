@@ -3,23 +3,27 @@
     <div ref="previewRef" class="markdown-preview-scroll">
       <slot name="preview-header"><h1 v-if="title" class="markdown-preview-title">{{ title }}</h1></slot>
       <div v-if="!editable && !content.trim()" class="markdown-preview-empty">{{ emptyText }}</div>
-      <div
-        v-else
-        ref="previewContentRef"
-        class="markdown-preview-content"
-        :class="{ 'is-editable': editable }"
-        :style="{ fontSize: `${fontSize}px` }"
-        :contenteditable="editable ? 'true' : undefined"
-        :data-placeholder="editable ? emptyText : undefined"
-        :spellcheck="editable ? 'true' : undefined"
-        @click="handlePreviewClick"
-        @pointerdown="handlePreviewPointerDown"
-        @dragstart="handlePreviewDragStart"
-        @beforeinput="handleContentBeforeInput"
-        @input="handleContentInput"
-        @keydown="handleContentKeydown"
-        @paste="handleContentPaste"
-      ></div>
+      <template v-else>
+        <div v-if="chunked && editable" class="markdown-preview-chunk-hint" role="status">
+          长文档已启用分段渲染，预览为只读；编辑请切换到「编辑」或「分屏」
+        </div>
+        <div
+          ref="previewContentRef"
+          class="markdown-preview-content"
+          :class="{ 'is-editable': isEditable, 'is-chunked': chunked }"
+          :style="{ fontSize: `${fontSize}px` }"
+          :contenteditable="isEditable ? 'true' : undefined"
+          :data-placeholder="isEditable ? emptyText : undefined"
+          :spellcheck="isEditable ? 'true' : undefined"
+          @click="handlePreviewClick"
+          @pointerdown="handlePreviewPointerDown"
+          @dragstart="handlePreviewDragStart"
+          @beforeinput="handleContentBeforeInput"
+          @input="handleContentInput"
+          @keydown="handleContentKeydown"
+          @paste="handleContentPaste"
+        ></div>
+      </template>
     </div>
     <div
       v-if="showOutline"
@@ -74,7 +78,7 @@
 
 <script setup>
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { renderMarkdown } from '../utils/markdown.js'
+import { renderMarkdown, prepareMarkdownChunks, renderMarkdownChunk, isLongMarkdown } from '../utils/markdown.js'
 import {
   serializeMarkdown,
   serializeMarkdownWithMap,
@@ -135,6 +139,15 @@ let pendingCaretOffset = null
 // Caret to restore in markdown-offset space (undo/redo re-renders the DOM, so a
 // DOM offset captured before the change no longer points at the same text).
 let pendingMarkdownCaret = null
+
+// Long markdown is rendered as a viewport window over chunk placeholders instead
+// of one giant DOM tree; editable preview is disabled for that mode.
+const chunked = ref(false)
+const isEditable = computed(() => props.editable && !chunked.value)
+let chunkState = null
+let chunkSyncRaf = null
+let chunkedRenderTimer = null
+let chunkResizeObserver = null
 
 // Undo/redo for the editable preview. Contenteditable's native history is
 // unusable here because every change serializes the DOM straight back into
@@ -291,7 +304,34 @@ readOutlineState()
 
 function updateActiveHeading() {
   const pane = previewRef.value
-  if (!pane || headingElements.length === 0) {
+  if (!pane) {
+    activeHeadingIndex.value = -1
+    return
+  }
+  if (chunked.value && chunkState) {
+    const outline = chunkState.outline
+    if (!outline.length) {
+      activeHeadingIndex.value = -1
+      return
+    }
+    const top = pane.getBoundingClientRect().top + 8
+    let active = 0
+    for (let i = 0; i < outline.length; i++) {
+      const item = outline[i]
+      const wrapper = chunkState.elements[item.chunkIndex]
+      if (!wrapper) {
+        active = i
+        continue
+      }
+      const headingEl = chunkHeadingElement(item)
+      const rect = headingEl ? headingEl.getBoundingClientRect() : wrapper.getBoundingClientRect()
+      if (rect.top > top) break
+      active = i
+    }
+    activeHeadingIndex.value = active
+    return
+  }
+  if (headingElements.length === 0) {
     activeHeadingIndex.value = -1
     return
   }
@@ -325,6 +365,7 @@ function scheduleOutlineRefresh() {
 }
 
 function handlePaneScroll() {
+  if (chunked.value) scheduleChunkSync()
   if (activeHeadingRaf !== null) return
   activeHeadingRaf = requestAnimationFrame(() => {
     activeHeadingRaf = null
@@ -333,10 +374,203 @@ function handlePaneScroll() {
 }
 
 function scrollToHeading(index) {
+  if (chunked.value && chunkState) {
+    const item = chunkState.outline.find(entry => entry.index === index)
+    if (!item) return
+    activeHeadingIndex.value = index
+    renderChunk(item.chunkIndex)
+    const target = chunkHeadingElement(item) || chunkState.elements[item.chunkIndex]
+    if (!target) return
+    target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    scheduleChunkSync()
+    return
+  }
   const target = headingElements[index]
   if (!target) return
   activeHeadingIndex.value = index
   target.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function chunkTop(index) {
+  const pane = previewRef.value
+  const el = chunkState?.elements[index]
+  if (!pane || !el) return 0
+  return el.getBoundingClientRect().top - pane.getBoundingClientRect().top + pane.scrollTop
+}
+
+function chunkHeadingElement(item) {
+  const state = chunkState
+  if (!state || !item || !state.rendered.has(item.chunkIndex)) return null
+  const wrapper = state.elements[item.chunkIndex]
+  if (!wrapper) return null
+  const headings = wrapper.querySelectorAll('h1, h2, h3, h4, h5, h6')
+  return headings[item.withinIndex] || null
+}
+
+function chunkVisibleRange() {
+  const pane = previewRef.value
+  const state = chunkState
+  if (!pane || !state) return null
+  const total = state.elements.length
+  if (!total) return null
+  const viewport = Math.max(1, pane.clientHeight)
+  const topBase = pane.getBoundingClientRect().top
+  const scrollTop = pane.scrollTop
+  let first = -1
+  let last = -1
+  for (let i = 0; i < total; i++) {
+    const el = state.elements[i]
+    if (!el) continue
+    const top = el.getBoundingClientRect().top - topBase + scrollTop
+    const height = state.rendered.has(i) ? el.offsetHeight : state.heights[i]
+    if (top + Math.max(height || 0, 1) < scrollTop) continue
+    if (top > scrollTop + viewport) break
+    if (first === -1) first = i
+    last = i
+  }
+  if (first === -1) {
+    first = total - 1
+    last = total - 1
+  }
+  return { first, last }
+}
+
+function renderChunk(index) {
+  const state = chunkState
+  if (!state || state.rendered.has(index)) return
+  const chunk = state.chunks[index]
+  const el = state.elements[index]
+  if (!chunk || !el) return
+  el.innerHTML = renderMarkdownChunk(chunk, state.tokens, resolvedBaseDir.value)
+  el.classList.remove('is-placeholder')
+  el.style.height = ''
+  state.rendered.add(index)
+  state.heights[index] = el.offsetHeight || chunk.estimate
+}
+
+function unrenderChunk(index) {
+  const state = chunkState
+  if (!state || !state.rendered.has(index)) return
+  const el = state.elements[index]
+  if (!el) return
+  const height = el.offsetHeight
+  if (height > 0) state.heights[index] = height
+  el.replaceChildren()
+  el.classList.add('is-placeholder')
+  el.style.height = `${state.heights[index] || state.chunks[index].estimate}px`
+  state.rendered.delete(index)
+}
+
+function clearChunkState() {
+  chunkState = null
+  if (chunkSyncRaf !== null) {
+    cancelAnimationFrame(chunkSyncRaf)
+    chunkSyncRaf = null
+  }
+  if (chunkedRenderTimer) {
+    window.clearTimeout(chunkedRenderTimer)
+    chunkedRenderTimer = null
+  }
+  if (chunkResizeObserver) {
+    chunkResizeObserver.disconnect()
+    chunkResizeObserver = null
+  }
+}
+
+function scheduleChunkSync() {
+  if (chunkSyncRaf !== null) return
+  chunkSyncRaf = requestAnimationFrame(() => {
+    chunkSyncRaf = null
+    syncChunkWindow(false)
+  })
+}
+
+function syncChunkWindow(initial = false) {
+  const pane = previewRef.value
+  const state = chunkState
+  if (!pane || !state || !chunked.value) return
+  const total = state.chunks.length
+  if (!total) return
+  const range = chunkVisibleRange()
+  if (!range) return
+  const { first, last } = range
+  const renderFrom = Math.max(0, first - 1)
+  const renderTo = Math.min(total - 1, last + 2)
+  const keepFrom = Math.max(0, first - 3)
+  const keepTo = Math.min(total - 1, last + 5)
+  const toRender = []
+  for (let i = renderFrom; i <= renderTo; i++) {
+    if (!state.rendered.has(i)) toRender.push(i)
+  }
+  const toUnrender = []
+  for (const i of [...state.rendered]) {
+    if (i < keepFrom || i > keepTo) toUnrender.push(i)
+  }
+  if (!toRender.length && !toUnrender.length) return
+
+  const anchorIndex = first
+  const offsetBefore = initial ? 0 : pane.scrollTop - chunkTop(anchorIndex)
+  for (const i of toUnrender) unrenderChunk(i)
+  for (const i of toRender) renderChunk(i)
+  if (!initial) {
+    // Placeholders keep their last measured height, so crossing a chunk
+    // boundary usually moves nothing; correct any drift so the text under the
+    // cursor stays put while scrolling.
+    const target = chunkTop(anchorIndex) + offsetBefore
+    if (Math.abs(target - pane.scrollTop) > 1) pane.scrollTop = Math.max(0, target)
+  }
+}
+
+function buildChunkedContent(markdown) {
+  const root = previewContentRef.value
+  if (!root) return
+  clearChunkState()
+  const { chunks, tokens } = prepareMarkdownChunks(markdown, resolvedBaseDir.value)
+  if (!chunks.length) {
+    chunked.value = false
+    root.innerHTML = markdown ? renderMarkdown(markdown, resolvedBaseDir.value) : ''
+    prepareEditableDom(root)
+    collectHeadings()
+    return
+  }
+  chunked.value = true
+  const state = {
+    chunks,
+    tokens,
+    elements: [],
+    rendered: new Set(),
+    heights: chunks.map(chunk => chunk.estimate),
+    outline: []
+  }
+  chunkState = state
+  let headingIndex = 0
+  const outline = []
+  for (const chunk of chunks) {
+    chunk.headings.forEach((heading, withinIndex) => {
+      outline.push({ index: headingIndex++, level: heading.level, text: heading.text, chunkIndex: chunk.index, withinIndex })
+    })
+  }
+  state.outline = outline
+  outlineItems.value = outline.map(({ index, level, text }) => ({ index, level, text }))
+  activeHeadingIndex.value = outline.length ? 0 : -1
+  const fragment = document.createDocumentFragment()
+  for (const chunk of chunks) {
+    const el = document.createElement('div')
+    el.className = 'md-chunk is-placeholder'
+    el.dataset.chunkIndex = String(chunk.index)
+    el.style.height = `${chunk.estimate}px`
+    state.elements[chunk.index] = el
+    fragment.appendChild(el)
+  }
+  root.replaceChildren(fragment)
+  clearPreviewSelectionHighlight()
+  syncChunkWindow(true)
+  if (typeof ResizeObserver === 'function') {
+    chunkResizeObserver = new ResizeObserver(() => {
+      if (chunked.value) scheduleChunkSync()
+    })
+    chunkResizeObserver.observe(previewRef.value)
+  }
 }
 
 function serializeCurrentContent() {
@@ -416,7 +650,7 @@ function setCaretTextOffset(root, offset) {
 }
 
 function prepareEditableDom(root) {
-  if (!props.editable) return
+  if (!isEditable.value) return
   root.querySelectorAll('input[type="checkbox"]').forEach((input) => {
     input.removeAttribute('disabled')
   })
@@ -467,6 +701,14 @@ function renderContent(markdownOverride) {
   pendingCaretOffset = null
   pendingMarkdownCaret = null
 
+  if (isLongMarkdown(content)) {
+    buildChunkedContent(content)
+    return
+  }
+  if (chunked.value) {
+    chunked.value = false
+    clearChunkState()
+  }
   root.innerHTML = content ? renderMarkdown(content, resolvedBaseDir.value) : ''
   prepareEditableDom(root)
   clearPreviewSelectionHighlight()
@@ -484,7 +726,7 @@ function renderContent(markdownOverride) {
 // `beforeinput` still sees the pre-change DOM, which is exactly what an undo
 // needs. Grouped so one continuous burst of typing is a single history entry.
 function handleContentBeforeInput(event) {
-  if (!props.editable) return
+  if (!isEditable.value) return
   if (event && event.isComposing) return
   if (!typingGroupTimer) {
     captureUndoSnapshot()
@@ -496,7 +738,7 @@ function handleContentBeforeInput(event) {
 
 function handleContentInput() {
   const root = previewContentRef.value
-  if (!root || !props.editable) return
+  if (!root || !isEditable.value) return
 
   const markdown = serializeCurrentContent()
   if (markdown === null || markdown === props.content) return
@@ -508,7 +750,7 @@ function handleContentInput() {
 }
 
 function handleContentKeydown(event) {
-  if (!props.editable || event.isComposing) return
+  if (!isEditable.value || event.isComposing) return
   if (!event.metaKey && !event.ctrlKey) return
 
   const key = event.key.toLowerCase()
@@ -532,7 +774,7 @@ function handleContentKeydown(event) {
 }
 
 function handleContentPaste(event) {
-  if (!props.editable) return
+  if (!isEditable.value) return
 
   const text = event.clipboardData?.getData('text/plain')
   if (!text) return
@@ -562,7 +804,7 @@ function handleContentPaste(event) {
 
 function applyCommand(command) {
   const root = previewContentRef.value
-  if (!root || !props.editable) return
+  if (!root || !isEditable.value) return
 
   const selection = readDomSelection(root)
   const serialized = serializeMarkdownWithMap(root, { imageBaseDir: resolvedBaseDir.value })
@@ -631,7 +873,7 @@ function handlePreviewDragStart(event) {
 }
 
 function handlePreviewClick(event) {
-  if (props.editable) {
+  if (isEditable.value) {
     // Editing: let the browser place the caret, but never navigate away.
     if (event.target.closest?.('a')) event.preventDefault()
     return
@@ -673,7 +915,7 @@ function getCaretRangeFromPoint(clientX, clientY) {
 
 function buildLocatePayload(event) {
   const root = previewContentRef.value
-  if (!root) return null
+  if (!root || chunked.value) return null
 
   const caretRange = getCaretRangeFromPoint(event.clientX, event.clientY)
   if (!caretRange || !root.contains(caretRange.startContainer)) return null
@@ -784,7 +1026,7 @@ function emitSelectionPayload(payload) {
 }
 
 function handleSelectionChange() {
-  if (props.editable) return
+  if (isEditable.value || chunked.value) return
 
   const payload = buildSelectionPayload()
   if (!payload) return
@@ -796,14 +1038,14 @@ function handleSelectionChange() {
 }
 
 function handlePreviewPointerDown() {
-  if (props.editable) return
+  if (isEditable.value || chunked.value) return
   isPointerSelecting = true
   pendingSelectionPayload = null
   clearPreviewSelectionHighlight()
 }
 
 function handleDocumentPointerUp() {
-  if (props.editable) {
+  if (isEditable.value) {
     isPointerSelecting = false
     return
   }
@@ -819,9 +1061,40 @@ function handleDocumentPointerUp() {
 let _selectionWatcher = null
 let _pointerUpWatcher = null
 
+function scheduleChunkedRender() {
+  if (chunkedRenderTimer) {
+    window.clearTimeout(chunkedRenderTimer)
+    chunkedRenderTimer = null
+  }
+  // In split mode the textarea updates the preview on every keystroke; long
+  // notes rebuild their chunks a beat later instead of blocking typing.
+  if (!props.editable && chunkState) {
+    chunkedRenderTimer = window.setTimeout(() => {
+      chunkedRenderTimer = null
+      renderContent()
+    }, 160)
+    return
+  }
+  resetUndoHistory()
+  renderContent()
+}
+
 watch(
   () => props.content,
   () => {
+    if (isLongMarkdown(props.content)) {
+      lastEmittedContent = null
+      scheduleChunkedRender()
+      return
+    }
+    if (chunked.value) {
+      chunked.value = false
+      clearChunkState()
+      lastEmittedContent = null
+      resetUndoHistory()
+      renderContent()
+      return
+    }
     // A pending caret means this pane asked for the re-render (command/undo) and
     // needs it to place the cursor.
     if (pendingCaretOffset !== null || pendingMarkdownCaret !== null) {
@@ -861,7 +1134,8 @@ watch(
   () => props.editable,
   () => {
     const root = previewContentRef.value
-    if (root) prepareEditableDom(root)
+    if (root && isEditable.value) prepareEditableDom(root)
+    if (chunked.value) scheduleChunkSync()
   }
 )
 
@@ -891,6 +1165,7 @@ onUnmounted(() => {
   clearPreviewSelectionHighlight()
   clearLocateTarget()
   stopOutlineResize()
+  clearChunkState()
   previewRef.value?.removeEventListener('scroll', handlePaneScroll)
   if (outlineRefreshRaf !== null) {
     cancelAnimationFrame(outlineRefreshRaf)
@@ -1039,6 +1314,16 @@ function captureTopAnchor() {
   const ratio = getScrollRatio()
   const empty = { ratio, rawOffset: null, offsetRatio: 0, selectedText: '', before: '', after: '' }
   if (!pane || !root) return empty
+  if (chunked.value && chunkState) {
+    const range = chunkVisibleRange()
+    const chunkIndex = range ? range.first : 0
+    return {
+      ...empty,
+      chunked: true,
+      chunkIndex,
+      chunkOffset: pane.scrollTop - chunkTop(chunkIndex)
+    }
+  }
 
   const position = topVisibleTextPosition(pane, root)
   if (!position) return empty
@@ -1105,6 +1390,13 @@ function scrollTextOffsetToTop(rawOffset) {
 function restoreTopAnchor(anchor) {
   const pane = previewRef.value
   if (!pane || !anchor) return false
+  if (anchor.chunked && chunked.value && chunkState) {
+    renderChunk(anchor.chunkIndex)
+    if (!chunkState.elements[anchor.chunkIndex]) return false
+    pane.scrollTop = Math.max(0, chunkTop(anchor.chunkIndex) + Number(anchor.chunkOffset || 0))
+    scheduleChunkSync()
+    return true
+  }
 
   const root = previewContentRef.value
   const fullText = root?.textContent || ''
@@ -1138,6 +1430,11 @@ function restoreTopAnchor(anchor) {
 function locateTextContext({ before = '', after = '', offsetRatio = 0, align = 'center' } = {}) {
   const root = previewContentRef.value
   if (!root) return
+  if (chunked.value && chunkState) {
+    scrollToRatio(Math.max(0, Math.min(1, Number(offsetRatio) || 0)))
+    scheduleChunkSync()
+    return
+  }
 
   const rootRange = document.createRange()
   rootRange.selectNodeContents(root)
@@ -1189,6 +1486,26 @@ defineExpose({
 
 .markdown-preview-content {
   font-family: var(--bm-font-ui);
+}
+
+.markdown-preview-content .md-chunk {
+  display: flow-root;
+}
+
+.markdown-preview-content .md-chunk.is-placeholder {
+  min-height: 24px;
+}
+
+.markdown-preview-chunk-hint {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 0 12px;
+  padding: 4px 10px;
+  border: 1px solid var(--bm-border-subtle);
+  border-radius: 999px;
+  background: var(--bm-bg-hover, #f6f5f1);
+  color: var(--bm-text-muted);
+  font: 11px/1.5 var(--bm-font-ui);
 }
 
 .markdown-preview-title {

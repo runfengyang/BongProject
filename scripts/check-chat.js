@@ -157,7 +157,10 @@ const database = new DatabaseService(dbPath)
   assert.equal(skillTranscript.length, 1, '技能应与所属用户消息一起渲染为胶囊')
   assert.equal(skillTranscript[0].type, 'user')
   assert.equal(skillTranscript[0].message.metadata.skills[0].name, 'writing-style-english')
-  const { turnsToMessages } = await import('../src/utils/kimi-live-transcript.mjs')
+  const { turnsToMessages, withdrawnUserText } = await import('../src/utils/kimi-live-transcript.mjs')
+  assert.equal(withdrawnUserText({ turn_id: 't9', items: [{ type: 'user_message', item_id: 'u9', text: '撤回前发出的信息', origin: { kind: 'user' } }, { type: 'assistant_message', item_id: 'a9', text: '回答' }] }), '撤回前发出的信息', '撤回后应把该轮用户消息放回输入框')
+  assert.equal(withdrawnUserText({ turn_id: 't10', items: [] }), '')
+  assert.equal(withdrawnUserText(null), '')
   const liveAttachmentMessages = turnsToMessages([{
     turn_id: 't1',
     ordinal: 1,

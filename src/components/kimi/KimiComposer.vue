@@ -559,7 +559,23 @@ function appendComment(value) {
   nextTick(() => { resize(); focus() })
 }
 
-defineExpose({ appendMention, appendText, appendComment, focus, flushDraft: () => saveDraftSnapshot(true) })
+// Undo in Kimi Code puts the withdrawn message back into the composer so it can
+// be edited and sent again.
+function restoreText(value) {
+  const piece = String(value || '')
+  if (!piece.trim()) return
+  const current = text.value.trim()
+  if (!current) text.value = piece
+  else if (!current.includes(piece)) text.value = `${piece}\n\n${current}`
+  menu.value = ''
+  nextTick(() => {
+    resize()
+    setCaret(text.value.length)
+    focus()
+  })
+}
+
+defineExpose({ appendMention, appendText, appendComment, restoreText, focus, flushDraft: () => saveDraftSnapshot(true) })
 function toggleContext() {
   menu.value = ''
   contextOpen.value = !contextOpen.value
@@ -612,7 +628,11 @@ async function runCommand(id, options = {}) {
   }
   if (id === 'undo') {
     if (store.busy) { notify('正在运行中，无法撤回'); return }
-    try { await store.undo(); emit('sent', { undo: true }) } catch (failure) { localError.value = errorMessage(failure) }
+    try {
+      const result = await store.undo()
+      restoreText(result?.restoredText)
+      emit('sent', { undo: true })
+    } catch (failure) { localError.value = errorMessage(failure) }
     return
   }
   if (id === 'fork') { emit('fork'); return }

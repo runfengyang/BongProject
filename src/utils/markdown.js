@@ -92,14 +92,74 @@ function extractMathTokens(content) {
 }
 
 function restoreMathTokens(html, tokens) {
-  return tokens.reduce((output, { token, displayMode, html: mathHtml }) => {
-    const tokenPattern = escapeRegExp(token);
-    let nextOutput = output;
-    if (displayMode) {
-      nextOutput = nextOutput.replace(new RegExp(`<p>\\s*${tokenPattern}\\s*</p>`, 'g'), mathHtml);
+  if (!tokens.length || !html) return html;
+  // Display math arrived as its own paragraph (`<p>@@BM_MATH_n@@</p>`) and must
+  // replace that paragraph instead of nesting a block element inside it.
+  const withoutDisplayParagraphs = html.replace(/<p>\s*@@BM_MATH_(\d+)@@\s*<\/p>/g, (match, index) => {
+    const token = tokens[Number(index)];
+    return token && token.displayMode ? token.html : match;
+  });
+  return withoutDisplayParagraphs.replace(/@@BM_MATH_(\d+)@@/g, (match, index) => {
+    const token = tokens[Number(index)];
+    return token ? token.html : match;
+  });
+}
+
+const SANITIZE_OPTIONS = {
+  ALLOWED_TAGS: [
+    'p', 'br', 'hr',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'blockquote', 'pre', 'code',
+    'ul', 'ol', 'li',
+    'strong', 'em', 'del', 's', 'ins', 'mark',
+    'a', 'img',
+    'input',
+    'table', 'thead', 'tbody', 'tr', 'th', 'td',
+    'div', 'span', 'sup', 'sub'
+  ],
+  ALLOWED_ATTR: [
+    'href', 'title', 'target', 'rel',
+    'src', 'alt', 'width', 'height',
+    'class', 'id',
+    'align', 'colspan', 'rowspan',
+    'type', 'checked', 'disabled',
+    'aria-hidden'
+  ],
+  ALLOW_DATA_ATTR: false,
+  // Local notes serve images from file:// URLs under the app data dir.
+  ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+};
+
+// Notes longer than this are rendered as virtualized chunks (viewport window)
+// instead of one giant DOM tree: a 600 KB note with formulas is several MB of
+// rendered HTML and hundreds of thousands of nodes, which froze / crashed the
+// renderer when built all at once.
+export const LONG_MARKDOWN_CHARS = 50000;
+const CHUNK_MAX_CHARS = 12000;
+const CHUNK_MIN_CHARS = 4000;
+
+function escapeHtml(value) {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function preprocessMarkdown(content, baseDir = '') {
+  // Convert local image paths to file:// URLs before parsing.
+  const processedContent = content.replace(
+    /!\[([^\]]*)\]\(([^)]+)\)/g,
+    (match, alt, src) => {
+      if (src.match(/^https?:\/\//i) || src.match(/^data:/i) || src.match(/^file:\/\//i)) {
+        return match;
+      }
+      const cleanSrc = src.replace(/^\.?\//, '');
+      const fileUrl = encodeURI(`file://${baseDir ? baseDir + '/' : ''}${cleanSrc}`);
+      return `![${alt}](${fileUrl})`;
     }
-    return nextOutput.replace(new RegExp(tokenPattern, 'g'), mathHtml);
-  }, html);
+  );
+  const { processed, tokens } = extractMathTokens(processedContent);
+  return { processed, tokens };
 }
 
 /**
@@ -114,65 +174,104 @@ export function renderMarkdown(content, baseDir = '') {
   }
 
   try {
-    // First, handle image paths manually before parsing
-    let processedContent = content;
-
-    // Convert local image paths to file:// URLs
-    // Match ![](path) or ![alt](path)
-    processedContent = processedContent.replace(
-      /!\[([^\]]*)\]\(([^)]+)\)/g,
-      (match, alt, src) => {
-        // Skip if already absolute URL
-        if (src.match(/^https?:\/\//i) || src.match(/^data:/i) || src.match(/^file:\/\//i)) {
-          return match;
-        }
-        // Convert to file:// URL. baseDir often contains spaces
-        // (e.g. "Application Support"), which would terminate the Markdown
-        // link destination and leave the image syntax as plain text.
-        const cleanSrc = src.replace(/^\.?\//, '');
-        const fileUrl = encodeURI(`file://${baseDir ? baseDir + '/' : ''}${cleanSrc}`);
-        return `![${alt}](${fileUrl})`;
-      }
-    );
-
-    // Render markdown to HTML
-    const { processed, tokens } = extractMathTokens(processedContent);
+    const { processed, tokens } = preprocessMarkdown(content, baseDir);
     const rawHtml = marked.parse(processed);
-
-    // Sanitize HTML output
-    const cleanHtml = DOMPurify.sanitize(rawHtml, {
-      ALLOWED_TAGS: [
-        'p', 'br', 'hr',
-        'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
-        'blockquote', 'pre', 'code',
-        'ul', 'ol', 'li',
-        'strong', 'em', 'del', 's', 'ins', 'mark',
-        'a', 'img',
-        'input',
-        'table', 'thead', 'tbody', 'tr', 'th', 'td',
-        'div', 'span', 'sup', 'sub'
-      ],
-      ALLOWED_ATTR: [
-        'href', 'title', 'target', 'rel',
-        'src', 'alt', 'width', 'height',
-        'class', 'id',
-        'align', 'colspan', 'rowspan',
-        'type', 'checked', 'disabled',
-        'aria-hidden'
-      ],
-      ALLOW_DATA_ATTR: false,
-      // Local notes serve images from file:// URLs under the app data dir.
-      ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
-    });
-
+    const cleanHtml = DOMPurify.sanitize(rawHtml, SANITIZE_OPTIONS);
     return restoreMathTokens(cleanHtml, tokens);
   } catch (error) {
     console.error('[renderMarkdown] Error:', error);
-    // Fallback: return content with HTML entities escaped
-    return content
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
+    return escapeHtml(content);
+  }
+}
+
+export function isLongMarkdown(content) {
+  return typeof content === 'string' && content.length > LONG_MARKDOWN_CHARS;
+}
+
+function estimateChunkHeight(raw) {
+  if (!raw) return 0;
+  let rows = 0;
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) {
+      rows += 0.45;
+      continue;
+    }
+    rows += Math.max(1, Math.ceil(line.length / 58));
+  }
+  return Math.max(48, Math.round(rows * 26 + 16));
+}
+
+/**
+ * Split long markdown into independently renderable chunks at top-level block
+ * boundaries (marked tokens never cut a code fence, table, list or math block).
+ * `marked.lexer` resolves inline syntax and link definitions for the whole
+ * document, so each chunk can later be rendered with `marked.parser(chunk.tokens)`
+ * and the chunks still behave like one document.
+ */
+export function prepareMarkdownChunks(content, baseDir = '', options = {}) {
+  const maxChars = options.maxChars || CHUNK_MAX_CHARS;
+  const minChars = Math.min(CHUNK_MIN_CHARS, Math.floor(maxChars / 3));
+  if (!content || typeof content !== 'string') return { chunks: [], tokens: [] };
+
+  let lexed = [];
+  let tokens = [];
+  try {
+    const pre = preprocessMarkdown(content, baseDir);
+    tokens = pre.tokens;
+    lexed = marked.lexer(pre.processed);
+  } catch (error) {
+    console.error('[prepareMarkdownChunks] Error:', error);
+    return { chunks: [], tokens: [] };
+  }
+
+  const chunks = [];
+  let current = null;
+  const begin = () => ({ raw: '', tokens: [], headings: [] });
+  const flush = () => {
+    if (!current) return;
+    if (current.tokens.some(token => token.type !== 'space')) {
+      chunks.push({
+        index: chunks.length,
+        raw: current.raw,
+        tokens: current.tokens,
+        headings: current.headings,
+        estimate: estimateChunkHeight(current.raw)
+      });
+    }
+    current = null;
+  };
+
+  for (const token of lexed) {
+    if (!current) {
+      if (token.type === 'space') continue;
+      current = begin();
+    }
+    if (token.type === 'heading' && current.tokens.length && current.raw.trim().length >= minChars) {
+      flush();
+      current = begin();
+    }
+    current.tokens.push(token);
+    current.raw += token.raw;
+    if (token.type === 'heading') {
+      const text = String(token.text || '').replace(/\s+/g, ' ').trim();
+      current.headings.push({ level: Number(token.depth) || 1, text: text || '标题' });
+    }
+    if (current.raw.length >= maxChars) flush();
+  }
+  flush();
+
+  return { chunks, tokens };
+}
+
+export function renderMarkdownChunk(chunk, tokens = [], baseDir = '') {
+  if (!chunk || !Array.isArray(chunk.tokens) || !chunk.tokens.length) return '';
+  try {
+    const rawHtml = marked.parser(chunk.tokens);
+    const cleanHtml = DOMPurify.sanitize(rawHtml, SANITIZE_OPTIONS);
+    return restoreMathTokens(cleanHtml, tokens);
+  } catch (error) {
+    console.error('[renderMarkdownChunk] Error:', error);
+    return `<pre>${escapeHtml(chunk.raw || '')}</pre>`;
   }
 }
 
