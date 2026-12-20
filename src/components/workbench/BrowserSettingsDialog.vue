@@ -7,6 +7,7 @@ const tab = ref('search')
 const settings = ref({ searchEngine: 'google', homepage: '', downloadDir: '', engines: [] })
 const chromeState = ref({ profile: '', bookmarks: [], settingsManaged: false, importedAt: 0, syncedAt: 0 })
 const profiles = ref([])
+const profileRestricted = ref(false)
 const profileError = ref('')
 const loading = ref(false)
 const importing = ref(false)
@@ -40,10 +41,13 @@ async function load() {
 async function loadProfiles() {
   profileError.value = ''
   try {
-    profiles.value = await window.electronAPI.browser.chrome.profiles()
+    const result = await window.electronAPI.browser.chrome.profiles()
+    profileRestricted.value = Boolean(result?.restricted)
+    profiles.value = Array.isArray(result?.profiles) ? result.profiles : []
     if (!selectedProfile.value && profiles.value.length) selectedProfile.value = profiles.value[0].dir
   } catch (failure) {
     profiles.value = []
+    profileRestricted.value = false
     profileError.value = cleanError(failure)
   }
 }
@@ -180,7 +184,7 @@ defineExpose({ show, hide })
         </div>
 
         <div v-else-if="tab === 'chrome'" class="bs-panel">
-          <p class="bs-lead">从 Google Chrome 直接读取收藏夹和部分浏览器设置，单向同步到 BongProject（Chrome 的改动会自动更新，本应用不会写回 Chrome）。</p>
+          <p class="bs-lead">导入 Google Chrome 的收藏夹和部分浏览器设置，单向同步到 BongProject（Chrome 的改动会自动更新，本应用不会写回 Chrome）。</p>
           <div v-if="profileError" class="bs-error">
             <p>{{ profileError }}</p>
             <div class="bs-error-actions">
@@ -188,6 +192,9 @@ defineExpose({ show, hide })
               <button type="button" class="bm-btn bm-btn-ghost" @click="openPermission">打开系统设置</button>
               <button type="button" class="bm-btn bm-btn-ghost" @click="loadProfiles">重试</button>
             </div>
+          </div>
+          <div v-else-if="profileRestricted" class="bs-restricted">
+            <p><strong>无法直接读取 Chrome 配置目录</strong><br>macOS 不允许其他应用直接访问 Chrome 数据，重新构建过的 App 也需要重新授权。请使用下方「手动选择」，选中后即可导入收藏夹，不需要额外权限。</p>
           </div>
           <template v-else>
             <p v-if="!profiles.length" class="bs-empty">没有找到 Chrome 配置。请确认已安装 Google Chrome 并至少创建过一个配置文件。</p>
@@ -197,11 +204,11 @@ defineExpose({ show, hide })
               <span class="bs-profile-name">{{ profile.name }}</span>
               <span class="bs-engine-host">{{ profile.bookmarks }} 个收藏</span>
             </label>
-            <div class="bs-checks">
+            <div v-if="profiles.length" class="bs-checks">
               <label><input v-model="importBookmarks" type="checkbox"> 导入收藏夹</label>
               <label><input v-model="importSettings" type="checkbox"> 导入搜索引擎、主页与下载位置</label>
             </div>
-            <div class="bs-actions">
+            <div v-if="profiles.length" class="bs-actions">
               <button type="button" class="bm-btn bm-btn-primary" :disabled="!selectedProfile || importing" @click="importChrome">{{ importing ? '处理中…' : '导入 Chrome 数据' }}</button>
               <button v-if="chromeState.profileDir" type="button" class="bm-btn bm-btn-ghost" :disabled="importing" @click="syncChrome">立即同步</button>
               <button v-if="chromeState.profileDir" type="button" class="bm-btn bm-btn-ghost" :disabled="importing" @click="clearChrome">清除导入</button>
@@ -211,9 +218,12 @@ defineExpose({ show, hide })
             </p>
             <p class="bs-hint">密码、Cookie 和 Chrome 扩展不会被导入：Chrome 对它们做了系统级加密，Electron 内嵌浏览器也无法运行 Chrome 扩展。</p>
           </template>
-          <div class="bs-actions bs-manual">
+          <div v-if="!profiles.length || profileRestricted" class="bs-manual">
+            <button type="button" class="bm-btn bm-btn-primary" :disabled="picking" @click="pickBookmarks">{{ picking ? '选择中…' : '选择 Bookmarks 或书签 HTML' }}</button>
+            <p class="bs-hint">如何导出：Chrome 打开「书签管理器（⌘⌥B）→ 右上角 ⋮ → 导出书签」，保存为 HTML 后在这里选择即可；也可以直接选择 Chrome 配置目录里的 Bookmarks 文件。整个导入不需要完全磁盘访问权限。</p>
+          </div>
+          <div v-else class="bs-manual is-secondary">
             <button type="button" class="bm-btn bm-btn-ghost" :disabled="picking" @click="pickBookmarks">{{ picking ? '选择中…' : '手动选择 Bookmarks 或书签 HTML' }}</button>
-            <span class="bs-hint">不需要完全磁盘访问权限：可选择 Chrome 配置目录（例如 Default）里的 Bookmarks 文件，或 Chrome「书签管理器 → 导出书签」得到的 HTML 文件。</span>
           </div>
         </div>
 
@@ -268,8 +278,12 @@ defineExpose({ show, hide })
 .bs-checks { display: flex; flex-direction: column; gap: 5px; margin: 2px 0; color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 11.5px; }
 .bs-checks label { display: flex; align-items: center; gap: 7px; }
 .bs-actions { display: flex; gap: 6px; margin-top: 4px; }
-.bs-manual { align-items: center; margin-top: 10px; padding-top: 9px; border-top: 1px dashed var(--bm-border-subtle); }
+.bs-manual { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--bm-border-subtle); }
 .bs-manual .bs-hint { margin: 0; }
+.bs-manual.is-secondary { align-items: flex-start; }
+.bs-restricted { padding: 9px 11px; border-radius: 9px; background: color-mix(in srgb, var(--bm-text-primary) 4%, transparent); color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 11.5px; line-height: 1.55; }
+.bs-restricted p { margin: 0; }
+.bs-restricted strong { color: var(--bm-text-primary); font-weight: 600; }
 .bs-status { margin: 2px 0 0; color: #1a73e8; font-family: var(--bm-font-ui); font-size: 11px; }
 .bs-hint { margin: 6px 0 0; color: var(--bm-text-muted); font-family: var(--bm-font-ui); font-size: 10.5px; line-height: 1.5; }
 .bs-empty { color: var(--bm-text-muted); font-family: var(--bm-font-ui); font-size: 11.5px; }

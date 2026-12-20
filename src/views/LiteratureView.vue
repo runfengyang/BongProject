@@ -471,6 +471,10 @@ const tagCounts = computed(() => {
     .sort((a, b) => a[0].localeCompare(b[0], 'zh-Hans-CN'))
     .map(([name, count]) => ({ name, count }))
 })
+const relatedTags = computed(() => {
+  const item = selected.value
+  return new Set(item ? tagsOf(item).map(tag => tag.toLocaleLowerCase()) : [])
+})
 const hasFilters = computed(() => Boolean(query.value.trim() || activeTag.value || onlyAttached.value || attachmentFilter.value))
 const filtered = computed(() => {
   const needle = query.value.trim().toLocaleLowerCase()
@@ -1208,7 +1212,7 @@ onBeforeUnmount(() => {
         <template v-if="tagCounts.length">
           <div class="bp-lit-separator"></div>
           <div class="bp-lit-rail-head"><p class="bp-eyebrow">标签</p><button v-if="activeTag" type="button" class="bp-lit-clear" @click="activeTag = ''">清除</button></div>
-          <div class="bp-lit-tags"><button v-for="tag in tagCounts" :key="tag.name" type="button" class="bp-lit-tag" :class="{ active: activeTag === tag.name }" :aria-pressed="activeTag === tag.name" @click="selectTag(tag.name)">{{ tag.name }} <span>{{ tag.count }}</span></button></div>
+          <div class="bp-lit-tags"><button v-for="tag in tagCounts" :key="tag.name" type="button" class="bp-lit-tag" :class="{ active: activeTag === tag.name, 'is-related': relatedTags.has(tag.name.toLocaleLowerCase()) }" :aria-pressed="activeTag === tag.name" @click="selectTag(tag.name)">{{ tag.name }} <span>{{ tag.count }}</span></button></div>
         </template>
       </div>
     </aside>
@@ -1258,7 +1262,6 @@ onBeforeUnmount(() => {
                       <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 11v6M9 14h6"/></svg>
                     </button>
                   </div>
-                  <small v-if="tagsOf(item).length" :title="tagsOf(item).join(' · ')">{{ tagsOf(item).join(' · ') }}</small>
                 </th>
                 <td class="bp-lit-col-authors" :title="item.authors || '—'">{{ item.authors || '—' }}</td>
                 <td class="bp-mono bp-lit-year bp-lit-col-year">{{ item.year || '—' }}</td>

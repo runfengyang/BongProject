@@ -15,7 +15,7 @@ const clean = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().sl
 
 function permissionMessage(target, appPath = '') {
   const app = appPath ? `当前运行的 App（${appPath}）` : 'BongProject'
-  return `无法读取 Chrome 配置（${target}）。请把${app}加入「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，然后退出并重新打开 App。如果已经授权，请先在权限列表移除 BongProject 再重新添加（重新构建过的 App 需要重新授权）；也可以在「收藏夹与导入」里手动选择 Bookmarks 文件。`
+  return `无法读取 Chrome 配置（${target}）。可以在「收藏夹与导入」里手动选择 Bookmarks 文件或 Chrome 导出的书签 HTML；或把${app}加入「系统设置 → 隐私与安全性 → 完全磁盘访问权限」并重启 App（重新构建过的 App 需要重新授权）。`
 }
 
 function readJson(file, options = {}) {
@@ -285,19 +285,24 @@ class ChromeImportService {
     try {
       entries = fs.readdirSync(this.root)
     } catch (error) {
-      if (['EPERM', 'EACCES'].includes(error?.code)) {
-        throw new Error(permissionMessage(this.root, this.appPath))
-      }
-      return []
+      if (['EPERM', 'EACCES'].includes(error?.code)) return { profiles: [], restricted: true }
+      return { profiles: [], restricted: false }
     }
     const localState = readJson(path.join(this.root, 'Local State'))
     const info = localState?.profile?.info_cache || {}
     const names = Object.keys(info)
     const dirs = names.length ? names : entries.filter(name => fs.existsSync(path.join(this.root, name, 'Bookmarks')))
-    return dirs.flatMap(dir => {
+    let restricted = false
+    const list = dirs.flatMap(dir => {
       const profileDir = path.join(this.root, dir)
-      if (!readableBookmarks(profileDir, this.appPath)) return []
-      const bookmarks = readBookmarks(profileDir, this.appPath)
+      let bookmarks = null
+      try {
+        if (!readableBookmarks(profileDir, this.appPath)) return []
+        bookmarks = readBookmarks(profileDir, this.appPath)
+      } catch (error) {
+        if (['EPERM', 'EACCES'].includes(error?.code) || /完全磁盘访问权限/.test(String(error?.message || ''))) restricted = true
+        return []
+      }
       return [{
         dir: profileDir,
         key: dir,
@@ -305,6 +310,7 @@ class ChromeImportService {
         bookmarks: bookmarks.length
       }]
     }).sort((left, right) => (left.key === 'Default' ? -1 : 0) - (right.key === 'Default' ? -1 : 0) || left.name.localeCompare(right.name))
+    return { profiles: list, restricted }
   }
 
   ensureDir(profileDir) {
@@ -333,7 +339,7 @@ class ChromeImportService {
 
   importProfile(profileDir, options = {}) {
     const target = this.ensureDir(profileDir)
-    const profile = this.profiles().find(item => item.dir === target)
+    const profile = this.profiles().profiles.find(item => item.dir === target)
     const withBookmarks = options.bookmarks !== false
     const withSettings = options.settings !== false
     const parsed = withBookmarks ? buildBookmarkTree(target, this.appPath) : null
@@ -397,8 +403,11 @@ class ChromeImportService {
     if (this.syncing) return this.syncing
     this.syncing = (async () => {
       const target = this.data.profileDir
-      if (!target || !readableBookmarks(target, this.appPath)) return this.state()
-      const parsed = buildBookmarkTree(target, this.appPath)
+      let readable = false
+      try { readable = Boolean(target && readableBookmarks(target, this.appPath)) } catch { readable = false }
+      if (!readable) return this.state()
+      let parsed
+      try { parsed = buildBookmarkTree(target, this.appPath) } catch { return this.state() }
       const nextHash = hash(parsed.tree)
       let changed = false
       if (nextHash !== this.data.bookmarksHash) {
