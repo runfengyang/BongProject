@@ -257,6 +257,7 @@ async function ensureDraftOwned() {
   await kimi.startDraft({
     cwd,
     roots: snap.roots?.length ? snap.roots : (kimiRoots.value.length ? kimiRoots.value : [cwd]),
+    projectId: props.projectId,
     model: snap.model || undefined,
     thinking: snap.thinking !== undefined ? snap.thinking : undefined,
     permissionMode: snap.permissionMode || undefined,
@@ -2115,7 +2116,7 @@ async function beginDraft() {
   selectedIds.value = []
   notice.value = ''
   draftSnapshot.value = null
-  await kimi.startDraft({ cwd: root, roots: kimiRoots.value.length ? kimiRoots.value : [root], owner: draftOwnerId })
+  await kimi.startDraft({ cwd: root, roots: kimiRoots.value.length ? kimiRoots.value : [root], projectId: props.projectId, owner: draftOwnerId })
   if (boundProject !== props.projectId) {
     kimi.stopDraftSession()
     draftMode.value = false

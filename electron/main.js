@@ -586,6 +586,36 @@ function projectDirectoryRoots(projectId) {
     .sort((left, right) => right.length - left.length)
 }
 
+function projectSessionContext(projectId, cwd) {
+  const id = Number(projectId)
+  if (!Number.isInteger(id) || id <= 0) return ''
+  let project = null
+  let sources = []
+  try {
+    project = database.getProject(id)
+    sources = database.getWorkspace(id).sources || []
+  } catch { return '' }
+  const current = String(cwd || '').replace(/\/+$/, '')
+  const seen = new Set()
+  const rows = []
+  for (const source of sources) {
+    if (source.kind !== 'directory' || !source.path || !fs.existsSync(source.path)) continue
+    const dir = path.resolve(String(source.path)).replace(/\/+$/, '') || '/'
+    if (seen.has(dir)) continue
+    seen.add(dir)
+    const name = String(source.name || '').trim()
+    const suffix = name && name !== path.basename(dir) ? `（来源「${name}」）` : ''
+    rows.push(`- ${dir === current ? '当前工作目录' : '项目挂载目录'}：${dir}${suffix}`)
+  }
+  if (seen.size < 2) return ''
+  if (current && !seen.has(current)) rows.unshift(`- 当前工作目录：${current}`)
+  return [
+    `这是 BongProject 项目「${project?.name || id}」中的对话。该项目共挂载了 ${seen.size} 个本地目录：`,
+    ...rows,
+    '这些目录都属于同一个项目；如需读取或操作当前工作目录以外的目录，请直接使用上面对应的绝对路径。'
+  ].join('\n')
+}
+
 
 function setupHandlers() {
   receive('project:getAll', () => database.listProjects())
@@ -1710,7 +1740,15 @@ function setupHandlers() {
   receive('kimi:workspace:ensure', root => activeKernel().ensureWorkspace(root))
   receive('kimi:workspace:skills', workspaceId => activeKernel().listWorkspaceSkills(workspaceId))
   receive('kimi:session:get', sessionId => kernelForSession(sessionId).getSession(sessionId))
-  receive('kimi:session:create', input => activeKernel().createSession(input))
+  receive('kimi:session:create', async input => {
+    const kernel = activeKernel()
+    const session = await kernel.createSession(input)
+    if (kernel === opencodeKernel && session?.id) {
+      const context = projectSessionContext(input?.projectId, session.cwd || input?.cwd)
+      if (context) await opencodeKernel.setInstructionEntry(session.id, 'bongproject-project-context', context).catch(() => {})
+    }
+    return session
+  })
   receive('kimi:session:profile', (sessionId, input) => kernelForSession(sessionId).updateSession(sessionId, input))
   receive('kimi:session:fork', async (sessionId, input) => {
     if (kernelForSession(sessionId) !== opencodeKernel) return kimiLive.forkSession(sessionId, input)

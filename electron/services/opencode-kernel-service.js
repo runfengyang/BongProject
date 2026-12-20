@@ -2220,6 +2220,12 @@ class OpenCodeKernelService {
     return mapped
   }
 
+  async setInstructionEntry(sessionId, key, value) {
+    if (!sessionId || !key) return false
+    await this.request('PUT', `/api/experimental/session/${encodeURIComponent(sessionId)}/instructions/entries/${encodeURIComponent(key)}`, { body: { value }, timeout: 15000 })
+    return true
+  }
+
   async pickDefaultModel() {
     const rows = await this.apiData('GET', '/api/model', { timeout: 12000 }).catch(() => [])
     const list = Array.isArray(rows) ? rows : []

@@ -125,9 +125,11 @@ async function main() {
     assert.equal(await service.subscribe(session.id, ['main']), true)
     assert.ok(await waitFor(() => events.slice(beforeResubscribe).some(event => event.sessionId === session.id && event.frame.type === 'agent' && event.frame.permission_mode === 'auto'), 4000), 'initial agent state should include saved permission mode')
 
+    assert.equal(await service.setInstructionEntry(session.id, 'bongproject-project-context', 'MOUNTED_DIRS_MARKER'), true)
     const prompt = await service.submitPrompt(session.id, { content: [{ type: 'text', text: 'run echo' }], promptId: 'msg_check' })
     assert.ok(prompt.prompt_id)
     assert.ok(await waitFor(() => events.some(event => event.frame.type === 'turn.ended' && event.sessionId === session.id), 12000), 'turn should end')
+    assert.ok(server.requests.some(request => String(request.body || '').includes('MOUNTED_DIRS_MARKER')), 'instruction entry should be injected into the session prompt')
 
     const sideStartedAt = events.length
     await service.submitPrompt(session.id, { content: [{ type: 'text', text: 'side read only' }], agentId: side.agent_id, promptId: 'msg_side_check' })

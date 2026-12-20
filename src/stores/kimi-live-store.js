@@ -122,7 +122,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
   const runningProjects = reactive({})
   const sessionProjectCache = reactive(new Map())
   const taskOutput = reactive({})
-  const draft = reactive({ active: false, cwd: '', roots: [], title: '', model: '', thinking: '', permissionMode: '', planMode: false, swarmMode: false, owner: '' })
+  const draft = reactive({ active: false, cwd: '', roots: [], projectId: null, title: '', model: '', thinking: '', permissionMode: '', planMode: false, swarmMode: false, owner: '' })
   const listeners = new Set()
 
   let timer = null
@@ -1395,6 +1395,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     draft.active = true
     draft.cwd = String(options.cwd || options.roots?.[0] || '')
     draft.roots = Array.isArray(options.roots) ? options.roots : []
+    draft.projectId = Number.isInteger(Number(options.projectId)) && Number(options.projectId) > 0 ? Number(options.projectId) : null
     draft.title = ''
     draft.model = options.model !== undefined ? String(options.model || '') : (defaultModels[kernelMode.value] || '')
     draft.thinking = options.thinking !== undefined ? String(options.thinking || '') : defaultThinkingFor(kernelMode.value, draft.model)
@@ -1416,6 +1417,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     draft.active = false
     draft.cwd = ''
     draft.roots = []
+    draft.projectId = null
     draft.title = ''
     draft.owner = ''
   }
@@ -1424,7 +1426,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     if (!api) throw new Error('Kimi 集成不可用')
     if (!draft.cwd) throw new Error('请先选择项目目录')
     const config = draftAgentConfig()
-    const session = await api.createSession({ cwd: draft.cwd, workspaceId: workspaceId.value || undefined, title: draft.title || undefined, agentConfig: config })
+    const session = await api.createSession({ cwd: draft.cwd, workspaceId: workspaceId.value || undefined, projectId: draft.projectId || undefined, title: draft.title || undefined, agentConfig: config })
     if (!session?.id) throw new Error('Kimi 没有返回新会话')
     const owner = draft.owner
     draft.active = false
