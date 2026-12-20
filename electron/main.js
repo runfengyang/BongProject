@@ -23,7 +23,7 @@ const { QuotaSettingsStore } = require('./services/quota-settings')
 const { PdfEngineService } = require('./services/pdf-engine-service')
 const { BrowserService } = require('./services/browser-service')
 const { BrowserSettingsService } = require('./services/browser-settings-service')
-const { ChromeImportService, CHROME_ROOT } = require('./services/chrome-import-service')
+const { ChromeImportService, browserConfig, mergeImportStates } = require('./services/chrome-import-service')
 const { PaperWatchService } = require('./services/paper-watch-service')
 const { editableContextMenuTemplate } = require('./services/edit-context-menu')
 const { listenForBrowserOpens, normalizeExternalUrl } = require('./services/browser-bridge-service')
@@ -67,7 +67,7 @@ let quotaSettings
 let browserService
 let browserBridge
 let browserSettings
-let chromeImport
+let browserImports = {}
 let paperWatch
 let activeBrowserProjectId = null
 let tray = null
@@ -616,6 +616,17 @@ function projectSessionContext(projectId, cwd) {
   ].join('\n')
 }
 
+
+function importService(browser) {
+  const config = browserConfig(browser)
+  const service = browserImports[config.key]
+  if (!service) throw new Error(`暂不支持从 ${config.name} 导入`)
+  return service
+}
+
+function mergedImportState() {
+  return mergeImportStates(Object.values(browserImports).map(service => service.state()))
+}
 
 function setupHandlers() {
   receive('project:getAll', () => database.listProjects())
@@ -1234,24 +1245,27 @@ function setupHandlers() {
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { title: '选择下载文件夹', properties: ['openDirectory', 'createDirectory'] })
     return canceled || !filePaths?.length ? '' : filePaths[0]
   })
-  receive('browser:chrome:profiles', () => chromeImport.profiles())
-  receive('browser:chrome:state', () => chromeImport.state())
-  receive('browser:chrome:import', (profileDir, options) => chromeImport.importProfile(profileDir, options || {}))
-  receive('browser:chrome:pick', async () => {
+  receive('browser:import:state', () => mergedImportState())
+  receive('browser:import:browserState', browser => importService(browser).state())
+  receive('browser:import:profiles', browser => importService(browser).profiles())
+  receive('browser:import:import', (browser, profileDir, options) => importService(browser).importProfile(profileDir, options || {}))
+  receive('browser:import:pick', async browser => {
+    const config = browserConfig(browser)
+    const service = importService(browser)
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
-      title: '选择 Chrome 的 Bookmarks 文件或导出的书签 HTML',
-      defaultPath: path.join(CHROME_ROOT, 'Default'),
+      title: `选择 ${config.name} 的 Bookmarks 文件或导出的书签 HTML`,
+      defaultPath: path.join(config.root, 'Default'),
       properties: ['openFile']
     })
     if (canceled || !filePaths?.length) return null
-    return chromeImport.importFromFile(filePaths[0])
+    return service.importFromFile(filePaths[0])
   })
-  receive('browser:chrome:revealApp', () => {
+  receive('browser:import:revealApp', () => {
     try { shell.showItemInFolder(app.getPath('exe')); return true } catch { return false }
   })
-  receive('browser:chrome:sync', () => chromeImport.sync())
-  receive('browser:chrome:clear', () => chromeImport.clear())
-  receive('browser:chrome:permission', () => {
+  receive('browser:import:sync', browser => importService(browser).sync())
+  receive('browser:import:clear', browser => importService(browser).clear())
+  receive('browser:import:permission', () => {
     shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles').catch(() => {})
     return true
   })
@@ -2169,14 +2183,18 @@ if (!app.requestSingleInstanceLock()) {
     })
     chatService = new ChatService(database, { dataDir: app.getPath('userData') })
     browserSettings = new BrowserSettingsService(app.getPath('userData'), { downloadDir: app.getPath('downloads') })
-    chromeImport = new ChromeImportService({
+    const importOptions = {
       userData: app.getPath('userData'),
       settings: browserSettings,
       appPath: app.getPath('exe'),
-      onState: state => {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('browser:chrome:state', state)
+      onState: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('browser:import:state', mergedImportState())
       }
-    })
+    }
+    browserImports = {
+      chrome: new ChromeImportService({ ...importOptions, browser: 'chrome' }),
+      edge: new ChromeImportService({ ...importOptions, browser: 'edge' })
+    }
     kimiLive = new KimiLiveService({
       mediaDir: path.join(app.getPath('userData'), 'kimi-media'),
       onEvent: (sessionId, frame) => {
@@ -2291,7 +2309,8 @@ app.on('will-quit', event => {
   tray = null
   navFloat?.destroy()
   navFloat = null
-  chromeImport?.dispose()
+  Object.values(browserImports).forEach(service => service.dispose())
+  browserImports = {}
   browserBridge?.close()
   browserService?.dispose()
   chatService?.stopWatching()

@@ -474,8 +474,16 @@ defineExpose({ open })
                       <label class="bp-quota-field"><span>Base URL</span><input v-model="profile.baseUrl" class="bm-form-control" placeholder="https://example.com" /></label>
 
                       <template v-if="profile.adapter === 'sub2api'">
-                        <label class="bp-quota-field"><span>Access Token</span><input v-model="profile.accessToken" type="password" class="bm-form-control" :placeholder="profile.hasAccessToken ? '已配置，留空保持不变' : '未配置'" autocomplete="off" /></label>
-                        <label class="bp-quota-field"><span>Refresh Token（可选）</span><input v-model="profile.refreshToken" type="password" class="bm-form-control" :placeholder="profile.hasRefreshToken ? '已配置，留空保持不变' : '可选'" autocomplete="off" /></label>
+                        <label class="bp-quota-field">
+                          <span>Access Token</span>
+                          <input v-model="profile.accessToken" type="password" class="bm-form-control" :placeholder="profile.hasAccessToken ? '已配置，留空保持不变' : '未配置'" autocomplete="off" />
+                          <small class="bp-quota-field-hint">登录 Sub2API 控制台后按 F12 打开开发者工具 → Application（应用）→ Local Storage → 选中站点 → 复制 <code>auth_token</code> 的值粘贴到这里。</small>
+                        </label>
+                        <label class="bp-quota-field">
+                          <span>Refresh Token（可选）</span>
+                          <input v-model="profile.refreshToken" type="password" class="bm-form-control" :placeholder="profile.hasRefreshToken ? '已配置，留空保持不变' : '可选'" autocomplete="off" />
+                          <small class="bp-quota-field-hint">在同一处 Local Storage 复制 <code>refresh_token</code> 的值。它是短期访问令牌续期用的；只填 Access Token 时过期后需重新获取。</small>
+                        </label>
                       </template>
                       <template v-else-if="profile.adapter === 'newapi-account'">
                         <label class="bp-quota-field"><span>Access Token</span><input v-model="profile.accessToken" type="password" class="bm-form-control" :placeholder="profile.hasAccessToken ? '已配置，留空保持不变' : '未配置'" autocomplete="off" /></label>
@@ -568,6 +576,8 @@ defineExpose({ open })
 .bp-quota-secret .bm-form-control { flex: 1; min-width: 0; }
 .bp-quota-secret .bm-btn { min-height: 27px; padding: 0 8px; font-size: 10px; }
 .bp-quota-field-note { margin: 0; color: var(--bm-text-muted); font-size: 10px; line-height: 1.5; }
+.bp-quota-field-hint { color: var(--bm-text-muted); font: 400 9.5px/1.45 var(--bm-font-ui); }
+.bp-quota-field-hint code { padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, var(--bm-text-primary) 6%, transparent); font-family: var(--bm-font-mono); font-size: 9px; }
 .bp-quota-profiles { margin-top: 2px; padding-top: 7px; border-top: 1px dashed var(--bm-border-subtle); }
 .bp-quota-profiles-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
 .bp-quota-profiles-head strong { color: var(--bm-text-secondary); font-size: 10px; font-weight: 600; }

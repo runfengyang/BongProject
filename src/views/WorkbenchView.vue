@@ -270,7 +270,7 @@ async function loadBrowserSettings() {
 }
 async function loadChromeState() {
   try {
-    chromeState.value = await window.electronAPI.browser.chrome.state()
+    chromeState.value = await window.electronAPI.browser.imports.state()
     ensureBookmarkRoots(chromeState.value.tree)
   } catch { /* 没有导入过 Chrome 数据 */ }
 }
@@ -835,7 +835,7 @@ onMounted(() => {
   })
   unsubscribeBrowserAction = window.electronAPI.browser.onAction(onBrowserAction)
   unsubscribeBrowserQuote = window.electronAPI.browser.onQuote?.(onBrowserQuote) || null
-  unsubscribeChromeState = window.electronAPI.browser.onChromeState(state => {
+  unsubscribeChromeState = window.electronAPI.browser.onImportState(state => {
     chromeState.value = state
     ensureBookmarkRoots(state.tree)
   })
@@ -949,7 +949,7 @@ watch(activeFile, async file => {
           <div v-if="moreOpen" class="wb-more-menu" @click.stop>
             <button type="button" @click="openHistory">网页历史</button>
             <button type="button" @click="openSettings('search')">浏览器设置…</button>
-            <button type="button" @click="openSettings('chrome')">Chrome 收藏夹与设置…</button>
+            <button type="button" @click="openSettings('chrome')">浏览器收藏夹与设置…</button>
             <button v-if="homepage" type="button" @click="openHomepage">打开主页</button>
             <button type="button" :disabled="!activeFile || activeFile.type === 'blank'" @click="reloadActive">重新加载</button>
             <button type="button" :disabled="!files.length" @click="closeAll">关闭全部标签</button>
@@ -968,8 +968,8 @@ watch(activeFile, async file => {
     <div v-if="bookmarksOpen && bookmarkTotal" class="wb-bookmarks-panel">
       <header class="wb-bookmarks-head">
         <span class="wb-bookmarks-title">收藏</span>
-        <input v-model="bookmarkSearch" type="search" class="wb-chromebooks-search" placeholder="搜索本地与 Chrome 收藏" aria-label="搜索收藏">
-        <button type="button" class="wb-chromebooks-settings" @click="openSettings('chrome')">Chrome 设置</button>
+        <input v-model="bookmarkSearch" type="search" class="wb-chromebooks-search" placeholder="搜索本地与导入的收藏" aria-label="搜索收藏">
+        <button type="button" class="wb-chromebooks-settings" @click="openSettings('chrome')">导入设置</button>
       </header>
       <div class="wb-bookmarks-body">
         <section v-if="filteredLocalBookmarks.length" class="wb-bookmarks-section">
@@ -981,7 +981,7 @@ watch(activeFile, async file => {
           </div>
         </section>
         <section v-if="bookmarkRows.length" class="wb-bookmarks-section">
-          <h3 class="wb-bookmarks-sect">Chrome 收藏 <small>{{ chromeBookmarks.length }}</small><em v-if="chromeState.profile">{{ chromeState.profile }}</em></h3>
+          <h3 class="wb-bookmarks-sect">导入的收藏 <small>{{ chromeBookmarks.length }}</small><em v-if="chromeState.profile">{{ chromeState.profile }}</em></h3>
           <div class="wb-bookmarks-tree">
             <template v-for="row in bookmarkRows" :key="row.key">
               <button v-if="row.type === 'folder'" type="button" class="wb-bookmarks-folder" :style="{ paddingLeft: `${8 + row.depth * 16}px` }" :aria-expanded="isBookmarkFolderOpen(row.path)" @click="toggleBookmarkFolder(row.path)">
@@ -998,7 +998,7 @@ watch(activeFile, async file => {
         </section>
         <p v-if="!filteredLocalBookmarks.length && !bookmarkRows.length" class="wb-chromebooks-empty">没有匹配的收藏</p>
       </div>
-      <footer class="wb-chromebooks-foot">本地 {{ bookmarks.length }} 个<span v-if="chromeBookmarks.length"> · Chrome「{{ chromeState.profile }}」{{ chromeBookmarks.length }} 个 · 自动单向同步</span><span v-else> · 可在 Chrome 设置中导入收藏夹</span></footer>
+      <footer class="wb-chromebooks-foot">本地 {{ bookmarks.length }} 个<span v-if="chromeBookmarks.length"> · 「{{ chromeState.profile }}」{{ chromeBookmarks.length }} 个 · 自动单向同步</span><span v-else> · 可在浏览器设置中导入 Chrome / Edge 收藏夹</span></footer>
     </div>
 
     <div v-if="savePopover.open" class="wb-save-bar">

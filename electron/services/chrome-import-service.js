@@ -4,18 +4,33 @@ const os = require('node:os')
 const crypto = require('node:crypto')
 
 const CHROME_ROOT = path.join(os.homedir(), 'Library', 'Application Support', 'Google', 'Chrome')
+const EDGE_ROOT = path.join(os.homedir(), 'Library', 'Application Support', 'Microsoft Edge')
 const BOOKMARK_ROOTS = [
   ['bookmark_bar', '书签栏'],
   ['other', '其他书签'],
   ['synced', '移动设备书签']
 ]
+const EDGE_BOOKMARK_ROOTS = [
+  ['bookmark_bar', '收藏夹栏'],
+  ['other', '其他收藏夹'],
+  ['synced', '移动设备收藏夹']
+]
+const BROWSERS = {
+  chrome: { key: 'chrome', name: 'Chrome', root: CHROME_ROOT, roots: BOOKMARK_ROOTS, stateFile: 'chrome-import.json', exportName: 'Chrome 书签导出' },
+  edge: { key: 'edge', name: 'Edge', root: EDGE_ROOT, roots: EDGE_BOOKMARK_ROOTS, stateFile: 'edge-import.json', exportName: 'Edge 收藏夹导出' }
+}
 const MAX_BOOKMARKS = 5000
+
+function browserConfig(browser) {
+  const key = String(browser || 'chrome').toLowerCase()
+  return BROWSERS[key] || BROWSERS.chrome
+}
 
 const clean = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 
-function permissionMessage(target, appPath = '') {
+function permissionMessage(target, appPath = '', browserName = 'Chrome') {
   const app = appPath ? `当前运行的 App（${appPath}）` : 'BongProject'
-  return `无法读取 Chrome 配置（${target}）。可以在「收藏夹与导入」里手动选择 Bookmarks 文件或 Chrome 导出的书签 HTML；或把${app}加入「系统设置 → 隐私与安全性 → 完全磁盘访问权限」并重启 App（重新构建过的 App 需要重新授权）。`
+  return `无法读取 ${browserName} 配置（${target}）。可以在「收藏夹与导入」里手动选择 Bookmarks 文件或 ${browserName} 导出的收藏夹 HTML；或把${app}加入「系统设置 → 隐私与安全性 → 完全磁盘访问权限」并重启 App（重新构建过的 App 需要重新授权）。`
 }
 
 function readJson(file, options = {}) {
@@ -61,17 +76,17 @@ function convertBookmarkNode(node, rootLabel, folderParts, flat, state) {
   }
 }
 
-function buildBookmarkTree(profileDir, appPath = '') {
+function buildBookmarkTree(profileDir, appPath = '', roots = BOOKMARK_ROOTS, browserName = 'Chrome') {
   const bookmarksPath = path.join(profileDir, 'Bookmarks')
   const data = readJson(bookmarksPath, {
     strict: true,
     appPath,
-    permissionMessage: permissionMessage(bookmarksPath, appPath)
+    permissionMessage: permissionMessage(bookmarksPath, appPath, browserName)
   })
   const flat = []
   const tree = []
   const state = { count: 0 }
-  for (const [key, label] of BOOKMARK_ROOTS) {
+  for (const [key, label] of roots) {
     const root = data?.roots?.[key]
     if (!root) continue
     const children = []
@@ -183,15 +198,49 @@ function parseBookmarkHtml(text) {
   return { flat, tree }
 }
 
-function parseBookmarkExport(filePath) {
+function parseBookmarkExport(filePath, browserName = 'Chrome') {
   const raw = fs.readFileSync(filePath, 'utf8')
   const parsed = parseBookmarkHtml(raw)
-  if (!parsed.flat.length) throw new Error('这个文件里没有可导入的书签，请确认是 Chrome 书签管理器导出的 HTML 文件')
+  if (!parsed.flat.length) throw new Error(`这个文件里没有可导入的书签，请确认是 ${browserName} 导出的书签 HTML 文件`)
   return parsed
 }
 
-function readBookmarks(profileDir, appPath = '') {
-  return buildBookmarkTree(profileDir, appPath).flat
+function readBookmarks(profileDir, appPath = '', roots = BOOKMARK_ROOTS, browserName = 'Chrome') {
+  return buildBookmarkTree(profileDir, appPath, roots, browserName).flat
+}
+
+// Merge the per-browser mirrors for the workbench bookmark panel. With a single
+// imported browser the tree keeps its original root labels; with both Chrome and
+// Edge imported each root is prefixed with the browser name.
+function mergeImportStates(states = []) {
+  const list = (states || []).filter(state => state && (state.profileDir || (state.bookmarks || []).length))
+  if (!list.length) {
+    return { profile: '', profileDir: '', browsers: [], bookmarks: [], tree: [], settingsManaged: false, importedAt: 0, syncedAt: 0 }
+  }
+  if (list.length === 1) return { ...list[0], browsers: list[0].browser ? [list[0].browser] : [] }
+  const bookmarks = []
+  const tree = []
+  for (const state of list) {
+    const prefix = `${state.browser || '浏览器'} · `
+    for (const node of state.tree || []) {
+      tree.push({ ...node, name: `${prefix}${node.name}`, folder: `${prefix}${node.folder || node.name}`, children: node.children || [] })
+    }
+    for (const item of state.bookmarks || []) {
+      const parts = String(item.folder || '').split(' / ')
+      if (parts.length) parts[0] = `${prefix}${parts[0]}`
+      bookmarks.push({ ...item, folder: parts.join(' / ') })
+    }
+  }
+  return {
+    profile: list.map(item => `${item.browser || ''} ${item.profile}`.trim()).join('、'),
+    profileDir: '',
+    browsers: list.map(item => item.browser).filter(Boolean),
+    bookmarks,
+    tree,
+    settingsManaged: list.some(item => item.settingsManaged),
+    importedAt: Math.max(...list.map(item => Number(item.importedAt) || 0)),
+    syncedAt: Math.max(...list.map(item => Number(item.syncedAt) || 0))
+  }
 }
 
 function readChromeSettings(profileDir) {
@@ -212,23 +261,27 @@ function hash(value) {
   return crypto.createHash('sha1').update(JSON.stringify(value)).digest('hex')
 }
 
-function readableBookmarks(profileDir, appPath = '') {
+function readableBookmarks(profileDir, appPath = '', browserName = 'Chrome') {
   const bookmarksPath = path.join(profileDir, 'Bookmarks')
   try {
     fs.accessSync(bookmarksPath, fs.constants.R_OK)
     return true
   } catch (error) {
     if (['EPERM', 'EACCES'].includes(error?.code)) {
-      throw new Error(permissionMessage(bookmarksPath, appPath))
+      throw new Error(permissionMessage(bookmarksPath, appPath, browserName))
     }
     return false
   }
 }
 
 class ChromeImportService {
-  constructor({ userData, settings, onState = () => {}, root = CHROME_ROOT, appPath = '' }) {
-    this.file = path.join(String(userData), 'chrome-import.json')
-    this.root = path.resolve(String(root || CHROME_ROOT))
+  constructor({ userData, settings, onState = () => {}, root, appPath = '', browser = 'chrome' }) {
+    this.config = browserConfig(browser)
+    this.browser = this.config.key
+    this.browserName = this.config.name
+    this.roots = this.config.roots
+    this.file = path.join(String(userData), this.config.stateFile)
+    this.root = path.resolve(String(root || this.config.root))
     this.settings = settings
     this.onState = onState
     this.appPath = String(appPath || '')
@@ -266,6 +319,7 @@ class ChromeImportService {
 
   state() {
     return {
+      browser: this.browserName,
       profile: this.data.profileName,
       profileDir: this.data.profileDir,
       bookmarks: this.data.bookmarks,
@@ -297,8 +351,8 @@ class ChromeImportService {
       const profileDir = path.join(this.root, dir)
       let bookmarks = null
       try {
-        if (!readableBookmarks(profileDir, this.appPath)) return []
-        bookmarks = readBookmarks(profileDir, this.appPath)
+        if (!readableBookmarks(profileDir, this.appPath, this.browserName)) return []
+        bookmarks = readBookmarks(profileDir, this.appPath, this.roots, this.browserName)
       } catch (error) {
         if (['EPERM', 'EACCES'].includes(error?.code) || /完全磁盘访问权限/.test(String(error?.message || ''))) restricted = true
         return []
@@ -315,8 +369,8 @@ class ChromeImportService {
 
   ensureDir(profileDir) {
     const target = path.resolve(String(profileDir || ''))
-    if (!target.startsWith(`${this.root}${path.sep}`)) throw new Error('只能从 Chrome 配置目录导入')
-    if (!readableBookmarks(target, this.appPath)) throw new Error('这个 Chrome 配置没有收藏夹文件')
+    if (!target.startsWith(`${this.root}${path.sep}`)) throw new Error(`只能从 ${this.browserName} 配置目录导入`)
+    if (!readableBookmarks(target, this.appPath, this.browserName)) throw new Error(`这个 ${this.browserName} 配置没有收藏夹文件`)
     return target
   }
 
@@ -342,7 +396,7 @@ class ChromeImportService {
     const profile = this.profiles().profiles.find(item => item.dir === target)
     const withBookmarks = options.bookmarks !== false
     const withSettings = options.settings !== false
-    const parsed = withBookmarks ? buildBookmarkTree(target, this.appPath) : null
+    const parsed = withBookmarks ? buildBookmarkTree(target, this.appPath, this.roots, this.browserName) : null
     const imported = withSettings ? readChromeSettings(target) : null
     if (withSettings) this.applySettings(imported)
     this.data = {
@@ -370,16 +424,16 @@ class ChromeImportService {
     const target = path.resolve(String(filePath || ''))
     const base = path.basename(target)
     const isHtml = /\.html?$/i.test(base)
-    if (!isHtml && base !== 'Bookmarks') throw new Error('请选择 Chrome 配置中的 Bookmarks 文件，或 Chrome 导出的书签 HTML 文件')
+    if (!isHtml && base !== 'Bookmarks') throw new Error(`请选择 ${this.browserName} 配置中的 Bookmarks 文件，或 ${this.browserName} 导出的书签 HTML 文件`)
     let parsed
     let profileDir = ''
     let profileName = ''
     if (isHtml) {
-      parsed = parseBookmarkExport(target)
-      profileName = 'Chrome 书签导出'
+      parsed = parseBookmarkExport(target, this.browserName)
+      profileName = this.config.exportName
     } else {
       profileDir = path.dirname(target)
-      parsed = buildBookmarkTree(profileDir, this.appPath)
+      parsed = buildBookmarkTree(profileDir, this.appPath, this.roots, this.browserName)
       profileName = this.profileNameFor(profileDir)
     }
     this.data = {
@@ -404,10 +458,10 @@ class ChromeImportService {
     this.syncing = (async () => {
       const target = this.data.profileDir
       let readable = false
-      try { readable = Boolean(target && readableBookmarks(target, this.appPath)) } catch { readable = false }
+      try { readable = Boolean(target && readableBookmarks(target, this.appPath, this.browserName)) } catch { readable = false }
       if (!readable) return this.state()
       let parsed
-      try { parsed = buildBookmarkTree(target, this.appPath) } catch { return this.state() }
+      try { parsed = buildBookmarkTree(target, this.appPath, this.roots, this.browserName) } catch { return this.state() }
       const nextHash = hash(parsed.tree)
       let changed = false
       if (nextHash !== this.data.bookmarksHash) {
@@ -471,8 +525,14 @@ class ChromeImportService {
 module.exports = {
   ChromeImportService,
   CHROME_ROOT,
+  EDGE_ROOT,
+  BOOKMARK_ROOTS,
+  EDGE_BOOKMARK_ROOTS,
+  BROWSERS,
+  browserConfig,
   buildBookmarkTree,
   treeFromFlat,
   parseBookmarkHtml,
-  permissionMessage
+  permissionMessage,
+  mergeImportStates
 }

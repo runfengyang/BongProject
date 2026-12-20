@@ -112,22 +112,23 @@ contextBridge.exposeInMainWorld('electronAPI', {
       save: patch => ipcRenderer.invoke('browser:settings:save', patch),
       pickDownloadDir: () => ipcRenderer.invoke('browser:settings:pickDownloadDir')
     },
-    chrome: {
-      profiles: () => ipcRenderer.invoke('browser:chrome:profiles'),
-      state: () => ipcRenderer.invoke('browser:chrome:state'),
-      import: (profileDir, options) => ipcRenderer.invoke('browser:chrome:import', profileDir, options),
-      pick: () => ipcRenderer.invoke('browser:chrome:pick'),
-      revealApp: () => ipcRenderer.invoke('browser:chrome:revealApp'),
-      sync: () => ipcRenderer.invoke('browser:chrome:sync'),
-      clear: () => ipcRenderer.invoke('browser:chrome:clear'),
-      openPermission: () => ipcRenderer.invoke('browser:chrome:permission')
+    imports: {
+      state: () => ipcRenderer.invoke('browser:import:state'),
+      browserState: browser => ipcRenderer.invoke('browser:import:browserState', browser),
+      profiles: browser => ipcRenderer.invoke('browser:import:profiles', browser),
+      import: (browser, profileDir, options) => ipcRenderer.invoke('browser:import:import', browser, profileDir, options),
+      pick: browser => ipcRenderer.invoke('browser:import:pick', browser),
+      revealApp: () => ipcRenderer.invoke('browser:import:revealApp'),
+      sync: browser => ipcRenderer.invoke('browser:import:sync', browser),
+      clear: browser => ipcRenderer.invoke('browser:import:clear', browser),
+      openPermission: () => ipcRenderer.invoke('browser:import:permission')
     },
     previewLiterature: (projectId, key) => ipcRenderer.invoke('browser:literature:preview', projectId, key),
     saveLiterature: (projectId, key, options) => ipcRenderer.invoke('browser:literature:save', projectId, key, options || {}),
-    onChromeState: callback => {
+    onImportState: callback => {
       const listener = (_event, payload) => callback(payload)
-      ipcRenderer.on('browser:chrome:state', listener)
-      return () => ipcRenderer.removeListener('browser:chrome:state', listener)
+      ipcRenderer.on('browser:import:state', listener)
+      return () => ipcRenderer.removeListener('browser:import:state', listener)
     },
     onAction: callback => {
       const listener = (_event, payload) => callback(payload)

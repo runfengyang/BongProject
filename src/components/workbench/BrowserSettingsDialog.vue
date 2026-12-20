@@ -5,7 +5,13 @@ const emit = defineEmits(['saved', 'close', 'open'])
 const dialog = ref(null)
 const tab = ref('search')
 const settings = ref({ searchEngine: 'google', homepage: '', downloadDir: '', engines: [] })
-const chromeState = ref({ profile: '', bookmarks: [], settingsManaged: false, importedAt: 0, syncedAt: 0 })
+const browsers = [
+  { id: 'chrome', name: 'Google Chrome', short: 'Chrome' },
+  { id: 'edge', name: 'Microsoft Edge', short: 'Edge' }
+]
+const browser = ref('chrome')
+const browserMeta = computed(() => browsers.find(item => item.id === browser.value) || browsers[0])
+const chromeState = ref({ browser: 'Chrome', profile: '', bookmarks: [], tree: [], settingsManaged: false, importedAt: 0, syncedAt: 0 })
 const profiles = ref([])
 const profileRestricted = ref(false)
 const profileError = ref('')
@@ -29,27 +35,36 @@ const selectedProfileInfo = computed(() => profiles.value.find(item => item.dir 
 const cleanError = failure => String(failure?.message || failure).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
 
 async function load() {
-  const [nextSettings, nextChrome] = await Promise.all([
-    window.electronAPI.browser.settings.get(),
-    window.electronAPI.browser.chrome.state()
-  ])
-  settings.value = nextSettings
-  chromeState.value = nextChrome
-  if (nextChrome.profileDir) selectedProfile.value = nextChrome.profileDir
-  await loadProfiles()
+  settings.value = await window.electronAPI.browser.settings.get()
+  await loadBrowser()
 }
-async function loadProfiles() {
+async function loadBrowser() {
   profileError.value = ''
+  const current = browser.value
   try {
-    const result = await window.electronAPI.browser.chrome.profiles()
+    const [nextState, result] = await Promise.all([
+      window.electronAPI.browser.imports.browserState(current),
+      window.electronAPI.browser.imports.profiles(current)
+    ])
+    if (current !== browser.value) return
+    chromeState.value = nextState
     profileRestricted.value = Boolean(result?.restricted)
     profiles.value = Array.isArray(result?.profiles) ? result.profiles : []
-    if (!selectedProfile.value && profiles.value.length) selectedProfile.value = profiles.value[0].dir
+    if (chromeState.value.profileDir) selectedProfile.value = chromeState.value.profileDir
+    else if (!profiles.value.some(item => item.dir === selectedProfile.value)) selectedProfile.value = profiles.value[0]?.dir || ''
   } catch (failure) {
+    if (current !== browser.value) return
     profiles.value = []
     profileRestricted.value = false
     profileError.value = cleanError(failure)
   }
+}
+function chooseBrowser(id) {
+  if (id === browser.value) return
+  browser.value = id
+  selectedProfile.value = ''
+  notice.value = ''
+  loadBrowser()
 }
 async function saveSettings(patch) {
   try {
@@ -81,14 +96,14 @@ async function importChrome() {
   importing.value = true
   notice.value = ''
   try {
-    const result = await window.electronAPI.browser.chrome.import(selectedProfile.value, {
+    const result = await window.electronAPI.browser.imports.import(browser.value, selectedProfile.value, {
       bookmarks: importBookmarks.value,
       settings: importSettings.value
     })
     chromeState.value = result
-    await loadProfiles()
+    await loadBrowser()
     settings.value = await window.electronAPI.browser.settings.get()
-    notice.value = `已从 Chrome 导入 ${result.importedBookmarks} 个收藏${importSettings.value ? '，并同步了搜索引擎与下载设置' : ''}`
+    notice.value = `已从 ${browserMeta.value.short} 导入 ${result.importedBookmarks} 个收藏${importSettings.value ? '，并同步了搜索引擎与下载设置' : ''}`
     emit('saved', settings.value)
   } catch (failure) { notice.value = cleanError(failure) }
   finally { importing.value = false }
@@ -97,9 +112,9 @@ async function syncChrome() {
   importing.value = true
   notice.value = ''
   try {
-    chromeState.value = await window.electronAPI.browser.chrome.sync()
+    chromeState.value = await window.electronAPI.browser.imports.sync(browser.value)
     settings.value = await window.electronAPI.browser.settings.get()
-    notice.value = '已与 Chrome 同步'
+    notice.value = `已与 ${browserMeta.value.short} 同步`
     emit('saved', settings.value)
   } catch (failure) { notice.value = cleanError(failure) }
   finally { importing.value = false }
@@ -109,7 +124,7 @@ async function pickBookmarks() {
   picking.value = true
   notice.value = ''
   try {
-    const result = await window.electronAPI.browser.chrome.pick()
+    const result = await window.electronAPI.browser.imports.pick(browser.value)
     if (!result) return
     chromeState.value = result
     selectedProfile.value = result.profileDir
@@ -122,15 +137,15 @@ async function pickBookmarks() {
   }
 }
 function revealApp() {
-  window.electronAPI.browser.chrome.revealApp()
+  window.electronAPI.browser.imports.revealApp()
 }
 async function clearChrome() {
-  if (!window.confirm('清除从 Chrome 导入的收藏镜像？不影响 Chrome 本身，也不影响项目内的收藏。')) return
-  chromeState.value = await window.electronAPI.browser.chrome.clear()
-  notice.value = '已清除 Chrome 导入数据'
+  if (!window.confirm(`清除从 ${browserMeta.value.short} 导入的收藏镜像？不影响 ${browserMeta.value.short} 本身，也不影响项目内的收藏。`)) return
+  chromeState.value = await window.electronAPI.browser.imports.clear(browser.value)
+  notice.value = `已清除 ${browserMeta.value.short} 导入数据`
 }
 function openPermission() {
-  window.electronAPI.browser.chrome.openPermission()
+  window.electronAPI.browser.imports.openPermission()
 }
 async function show(tabId = 'search') {
   tab.value = tabs.some(item => item.id === tabId) ? tabId : 'search'
@@ -141,7 +156,7 @@ async function show(tabId = 'search') {
   await nextTick()
   if (!dialog.value?.open) dialog.value?.showModal()
   emit('open')
-  if (!offChromeState) offChromeState = window.electronAPI.browser.onChromeState(state => { chromeState.value = state })
+  if (!offChromeState) offChromeState = window.electronAPI.browser.onImportState(() => { if (dialog.value?.open) loadBrowser() })
 }
 function hide() {
   dialog.value?.close()
@@ -184,20 +199,33 @@ defineExpose({ show, hide })
         </div>
 
         <div v-else-if="tab === 'chrome'" class="bs-panel">
-          <p class="bs-lead">导入 Google Chrome 的收藏夹和部分浏览器设置，单向同步到 BongProject（Chrome 的改动会自动更新，本应用不会写回 Chrome）。</p>
+          <p class="bs-lead">导入 Google Chrome 或 Microsoft Edge 的收藏夹和部分浏览器设置，单向同步到 BongProject（浏览器里的改动会自动更新，本应用不会写回浏览器）。</p>
+          <div class="bs-browsers" role="tablist" aria-label="选择浏览器">
+            <button
+              v-for="item in browsers"
+              :key="item.id"
+              type="button"
+              class="bs-browser"
+              :class="{ active: browser === item.id }"
+              role="tab"
+              :aria-selected="browser === item.id"
+              @click="chooseBrowser(item.id)"
+            >{{ item.name }}</button>
+          </div>
           <div v-if="profileError" class="bs-error">
             <p>{{ profileError }}</p>
             <div class="bs-error-actions">
               <button type="button" class="bm-btn bm-btn-ghost" @click="revealApp">在 Finder 中显示 App</button>
               <button type="button" class="bm-btn bm-btn-ghost" @click="openPermission">打开系统设置</button>
-              <button type="button" class="bm-btn bm-btn-ghost" @click="loadProfiles">重试</button>
+              <button type="button" class="bm-btn bm-btn-ghost" @click="loadBrowser">重试</button>
             </div>
           </div>
           <div v-else-if="profileRestricted" class="bs-restricted">
-            <p>在 Chrome 中按 ⌘+Option+B 打开书签管理器，点击右上角「三点」→「导出书签」，保存为 .html 文件。</p>
+            <p v-if="browser === 'edge'">在 Microsoft Edge 中打开 edge://favorites/（收藏夹），点击右上角「…」→「导出收藏夹」，保存为 .html 文件。</p>
+            <p v-else>在 Chrome 中按 ⌘+Option+B 打开书签管理器，点击右上角「三点」→「导出书签」，保存为 .html 文件。</p>
           </div>
           <template v-else>
-            <p v-if="!profiles.length" class="bs-empty">没有找到 Chrome 配置。请确认已安装 Google Chrome 并至少创建过一个配置文件。</p>
+            <p v-if="!profiles.length" class="bs-empty">没有找到 {{ browserMeta.short }} 配置。请确认已安装 {{ browserMeta.name }} 并至少创建过一个配置文件。</p>
             <label v-for="profile in profiles" :key="profile.dir" class="bs-radio" :class="{ active: selectedProfile === profile.dir }" @click="selectedProfile = profile.dir">
               <input v-model="selectedProfile" type="radio" name="bs-profile" :value="profile.dir">
               <span class="bs-radio-dot" aria-hidden="true"></span>
@@ -209,18 +237,18 @@ defineExpose({ show, hide })
               <label><input v-model="importSettings" type="checkbox"> 导入搜索引擎、主页与下载位置</label>
             </div>
             <div v-if="profiles.length" class="bs-actions">
-              <button type="button" class="bm-btn bm-btn-primary" :disabled="!selectedProfile || importing" @click="importChrome">{{ importing ? '处理中…' : '导入 Chrome 数据' }}</button>
+              <button type="button" class="bm-btn bm-btn-primary" :disabled="!selectedProfile || importing" @click="importChrome">{{ importing ? '处理中…' : `导入 ${browserMeta.short} 数据` }}</button>
               <button v-if="chromeState.profileDir" type="button" class="bm-btn bm-btn-ghost" :disabled="importing" @click="syncChrome">立即同步</button>
               <button v-if="chromeState.profileDir" type="button" class="bm-btn bm-btn-ghost" :disabled="importing" @click="clearChrome">清除导入</button>
             </div>
             <p v-if="chromeState.profileDir" class="bs-status">
               正在单向同步「{{ chromeState.profile }}」· {{ bookmarkCount }} 个收藏<span v-if="chromeState.syncedAt"> · 上次同步 {{ new Date(chromeState.syncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}</span>
             </p>
-            <p class="bs-hint">密码、Cookie 和 Chrome 扩展不会被导入：Chrome 对它们做了系统级加密，Electron 内嵌浏览器也无法运行 Chrome 扩展。</p>
+            <p class="bs-hint">密码、Cookie 和浏览器扩展不会被导入：浏览器对它们做了系统级加密，Electron 内嵌浏览器也无法运行 Chrome 扩展。</p>
           </template>
           <div v-if="!profiles.length || profileRestricted" class="bs-manual">
             <button type="button" class="bm-btn bm-btn-primary" :disabled="picking" @click="pickBookmarks">{{ picking ? '选择中…' : '选择 Bookmarks 或书签 HTML' }}</button>
-            <p class="bs-hint">选择刚才导出的 .html 文件（或 Chrome 配置目录里的 Bookmarks 文件）即可导入。</p>
+            <p class="bs-hint">选择刚才导出的 .html 文件（或 {{ browserMeta.short }} 配置目录里的 Bookmarks 文件）即可导入。</p>
           </div>
           <div v-else class="bs-manual is-secondary">
             <button type="button" class="bm-btn bm-btn-ghost" :disabled="picking" @click="pickBookmarks">{{ picking ? '选择中…' : '手动选择 Bookmarks 或书签 HTML' }}</button>
@@ -260,6 +288,10 @@ defineExpose({ show, hide })
 .bs-close:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bs-panel { display: flex; flex-direction: column; gap: 7px; }
 .bs-lead { margin: 0 0 2px; color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 11.5px; line-height: 1.5; }
+.bs-browsers { display: flex; gap: 6px; margin: 2px 0 4px; }
+.bs-browser { flex: 1; min-height: 30px; padding: 0 10px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 11%, transparent); border-radius: 9px; background: transparent; color: var(--bm-text-secondary); font: 500 12px var(--bm-font-ui); cursor: pointer; transition: border-color 130ms ease, background 130ms ease, color 130ms ease; }
+.bs-browser:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.bs-browser.active { border-color: color-mix(in srgb, var(--bm-text-primary) 32%, transparent); background: color-mix(in srgb, var(--bm-text-primary) 5%, transparent); color: var(--bm-text-primary); font-weight: 600; }
 .bs-radio { position: relative; display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 11%, transparent); border-radius: 10px; cursor: pointer; transition: border-color 130ms ease, background 130ms ease; }
 .bs-radio:hover { background: var(--bm-bg-hover); }
 .bs-radio.active { border-color: color-mix(in srgb, var(--bm-text-primary) 32%, transparent); background: color-mix(in srgb, var(--bm-text-primary) 3%, transparent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--bm-text-primary) 20%, transparent) inset; }
