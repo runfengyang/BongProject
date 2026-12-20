@@ -7,6 +7,7 @@ import { useWorkbenchStore } from '../stores/workbench-store'
 import { assetTypeLabel, moveArrayItem, normalizeAssetBrowserState, parentAssetPath, sortAssetRows } from '../utils/asset-browser.mjs'
 import { assetClipboard as clipboard, consumeAssetProjectDirty, markAssetProjectDirty, markAssetProjectsDirty } from '../utils/asset-clipboard.mjs'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
+import { takeAssetFocus } from '../utils/asset-focus.mjs'
 import PdfToolsDialog from '../components/pdf/PdfToolsDialog.vue'
 import AssetStateBadge from '../components/AssetStateBadge.vue'
 
@@ -81,6 +82,8 @@ let columnWidthsCustomized = false
 const query = ref('')
 const selectedId = ref(null)
 const selectedKeys = ref(new Set())
+let pendingFocusRequest = null
+let pendingFocusTarget = null
 const selectionAnchorKey = ref(null)
 const marqueeRect = ref(null)
 const marqueeActive = ref(false)
@@ -2879,6 +2882,70 @@ function applyWorkspace(ws, preferredSourceId = null) {
   workspace.value = { project: ws.project, sources: ws.sources || [] }
   settleNavigation(preferredSourceId)
 }
+function applyPendingFocusSelection() {
+  const target = pendingFocusTarget
+  if (!target || localPath.value || !tabsLoaded) return
+  if (sourceId.value !== target.sourceId || currentPath.value !== target.path) return
+  const key = fileKey(target.assetId)
+  const list = rows.value
+  const index = list.findIndex(row => row.key === key)
+  if (index === -1) {
+    const more = directory.value.total > list.length && Number.isFinite(visibleLimit.value)
+    if (more) {
+      visibleLimit.value = Number.POSITIVE_INFINITY
+      return
+    }
+    pendingFocusTarget = null
+    flash('这个文件已不在当前目录中')
+    return
+  }
+  pendingFocusTarget = null
+  applySelection([key], key)
+  nextTick(() => {
+    const wrap = tableWrap.value
+    const row = wrap?.querySelector(`tr[data-row-key="${key}"]`)
+    if (!wrap || !row) return
+    const rect = row.getBoundingClientRect()
+    const box = wrap.getBoundingClientRect()
+    if (rect.top < box.top || rect.bottom > box.bottom) wrap.scrollTop += rect.top - box.top - (box.height - rect.height) / 2
+  })
+}
+async function resolvePendingFocus() {
+  const request = pendingFocusRequest
+  if (!request || disposed || !workspace.value) return false
+  pendingFocusRequest = null
+  let file = fileLookup.get(request.assetId) || null
+  if (!file) {
+    try { file = await api.getAsset(projectId, request.assetId) } catch { file = null }
+  }
+  if (disposed) return true
+  if (!file || !sources.value.some(item => item.id === file.source_id)) {
+    flash('资产界面找不到这个文件，可能已移除或来源已解除关联')
+    return true
+  }
+  rememberFile(file)
+  const folder = parentAssetPath(file.path || '')
+  pendingFocusTarget = { assetId: request.assetId, sourceId: file.source_id, path: folder }
+  if (query.value) query.value = ''
+  if (localPath.value || sourceId.value !== file.source_id || currentPath.value !== folder) {
+    navigate(file.source_id, folder)
+    await nextTick()
+    clearDirectoryTimer()
+  }
+  await loadDirectory({ force: true })
+  return true
+}
+function receiveAssetFocus() {
+  const focus = takeAssetFocus(projectId)
+  const assetId = Number(focus?.assetId)
+  if (Number.isSafeInteger(assetId) && assetId > 0) pendingFocusRequest = { assetId }
+  if (!pendingFocusRequest) return
+  if (workspace.value) resolvePendingFocus().catch(() => {})
+}
+function onAssetFocusEvent(event) {
+  if (Number(event?.detail?.projectId) !== projectId || !viewActive) return
+  receiveAssetFocus()
+}
 function reconcileSelectionAfterDirectoryLoad() {
   if (localPath.value) return
   if (!selectedKeys.value.size) return
@@ -2968,6 +3035,7 @@ async function loadDirectory({ force = false, refresh = true } = {}) {
     if (sourceId.value !== requestedSourceId || currentPath.value !== requestedPath) return
     directory.value = { rows, total: data.total || 0, sourceId: requestedSourceId, path: requestedPath, exists: data.exists !== false }
     reconcileSelectionAfterDirectoryLoad()
+    applyPendingFocusSelection()
   } catch (failure) {
     if (!disposed && token === directoryToken) error.value = errorMessage(failure)
   } finally {
@@ -3195,7 +3263,7 @@ async function loadWorkspace() {
     await ensureInspectedAsset()
     busy.value = ''
     clearDirectoryTimer()
-    await loadDirectory({ force: true })
+    if (!(await resolvePendingFocus())) await loadDirectory({ force: true })
     if (disposed || token !== loadToken) return
     loadFolderSummary()
     nextTick(() => {
@@ -3274,6 +3342,7 @@ onMounted(() => {
   document.addEventListener('paste', onDocumentPaste)
   document.addEventListener('wheel', onDocumentWheel, { passive: false })
   document.addEventListener('scroll', onDocumentScroll, true)
+  window.addEventListener('bp:asset-focus', onAssetFocusEvent)
 })
 onDeactivated(() => {
   viewActive = false
@@ -3286,8 +3355,16 @@ onActivated(() => {
   viewActive = true
   consumeAssetProjectDirty(projectId)
   clearDirectoryTimer()
-  if (localPath.value) restoreLocalDirectory(localPath.value).catch(() => {})
-  else loadDirectory({ force: true }).catch(() => {})
+  const focus = takeAssetFocus(projectId)
+  const focusId = Number(focus?.assetId)
+  if (Number.isSafeInteger(focusId) && focusId > 0) pendingFocusRequest = { assetId: focusId }
+  if (pendingFocusRequest && workspace.value) {
+    resolvePendingFocus().catch(() => {})
+  } else if (localPath.value) {
+    restoreLocalDirectory(localPath.value).catch(() => {})
+  } else if (!pendingFocusRequest) {
+    loadDirectory({ force: true }).catch(() => {})
+  }
   nextTick(() => {
     if (tableWrap.value) tableWrap.value.scrollTop = scrollMemo.table
     if (sideScroll.value) sideScroll.value.scrollTop = scrollMemo.side
@@ -3317,6 +3394,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('paste', onDocumentPaste)
   document.removeEventListener('wheel', onDocumentWheel)
   document.removeEventListener('scroll', onDocumentScroll, true)
+  window.removeEventListener('bp:asset-focus', onAssetFocusEvent)
 })
 </script>
 

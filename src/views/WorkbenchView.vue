@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import WorkbenchPane from '../components/workbench/WorkbenchPane.vue'
 import BrowserPane from '../components/workbench/BrowserPane.vue'
@@ -11,6 +11,7 @@ import { useThemeStore } from '../stores/theme-store'
 import { normalizeWebUrl } from '../utils/web-tab.mjs'
 import { QUOTE_CHAT_EVENT, buildQuoteMessage } from '../utils/quote-to-chat.mjs'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
+import { requestAssetFocus } from '../utils/asset-focus.mjs'
 
 const props = defineProps({ projectId: { type: Number, required: true }, visible: { type: Boolean, default: true }, paneKey: { type: String, default: 'main' } })
 const workbenchRoot = ref(null)
@@ -19,11 +20,13 @@ const chromeRevealed = ref(false)
 let chromeHideTimer = null
 const router = useRouter()
 const store = useWorkbenchStore()
+const parallelView = inject('projectParallelView', null)
 const { menuOpen: themeMenuOpen } = useThemeStore()
 const notice = ref('')
 const moreOpen = ref(false)
 const bookmarksOpen = ref(false)
 const addressMenu = ref({ visible: false, x: 0, y: 0 })
+const tabMenu = ref({ visible: false, x: 0, y: 0, file: null })
 const reloadTokens = ref({})
 const resolvedPath = ref('')
 const pathToken = ref(0)
@@ -583,9 +586,67 @@ async function openPicker() {
   }
 }
 
+function closeTabMenu() {
+  if (!tabMenu.value.visible) return
+  tabMenu.value = { visible: false, x: 0, y: 0, file: null }
+}
+function openTabMenu(file, event) {
+  if (!file) return
+  moreOpen.value = false
+  addressMenu.value.visible = false
+  const rows = 2 + (file.type === 'asset' ? 1 : 0)
+  const height = 16 + rows * 32
+  tabMenu.value = {
+    visible: true,
+    file,
+    x: Math.max(6, Math.min(event.clientX, window.innerWidth - 232)),
+    y: Math.max(6, Math.min(event.clientY, window.innerHeight - height))
+  }
+}
+function closeTabFromMenu() {
+  const file = tabMenu.value.file
+  closeTabMenu()
+  if (file) closeFile(file.key)
+}
+function revealTabInAssets() {
+  const file = tabMenu.value.file
+  closeTabMenu()
+  if (!file || file.type !== 'asset') return
+  const assetId = Number(file.assetId)
+  if (!Number.isSafeInteger(assetId) || assetId <= 0) return
+  requestAssetFocus(props.projectId, assetId)
+  window.dispatchEvent(new CustomEvent('bp:asset-focus', { detail: { projectId: props.projectId, assetId } }))
+  if (router.currentRoute.value.name === 'Project' && router.currentRoute.value.params.section === 'assets') return
+  router.push({ name: 'Project', params: { id: props.projectId, section: 'assets' } }).catch(() => {})
+}
+async function openTabInClone() {
+  const file = tabMenu.value.file
+  closeTabMenu()
+  if (!file) return
+  try {
+    const result = parallelView?.openInCloneWorkbench
+      ? await parallelView.openInCloneWorkbench(file)
+      : await store.open(props.projectId, file, 'clone')
+    if (result === 'limit') { notice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个`; return }
+    if (result === 'invalid') { notice.value = '这个文件不能在工作台打开'; return }
+    showToast(`已在右侧分身打开 ${file.name || ''}`)
+  } catch (failure) { notice.value = cleanError(failure) }
+}
+async function openTabInMain() {
+  const file = tabMenu.value.file
+  closeTabMenu()
+  if (!file) return
+  try {
+    const result = await store.open(props.projectId, file, 'main')
+    if (result === 'limit') { notice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个`; return }
+    if (result === 'invalid') { notice.value = '这个文件不能在工作台打开'; return }
+    showToast(`已在主工作台打开 ${file.name || ''}`)
+  } catch (failure) { notice.value = cleanError(failure) }
+}
 function onDocumentClick(event) {
   if (!event.target.closest('.wb-more-wrap')) moreOpen.value = false
   if (!event.target.closest('.wb-address-menu')) addressMenu.value.visible = false
+  if (!event.target.closest('.wb-tab-menu')) closeTabMenu()
   if (autoChrome.value && chromeRevealed.value && event.target instanceof Element) {
     if (!event.target.closest('a, button, input, select, textarea, label, summary, [role="tab"], [role="button"], [role="menuitem"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])')) hideChrome()
   }
@@ -665,6 +726,7 @@ function handlePaneZoomShortcut(event) {
 }
 function onWorkbenchKeydown(event) {
   if (!props.visible) return
+  if (event.key === 'Escape') closeTabMenu()
   if (handlePaneZoomShortcut(event)) return
   if (event.key !== 'F5' || event.altKey || event.ctrlKey || event.metaKey) return
   event.preventDefault()
@@ -898,7 +960,7 @@ watch(activeFile, async file => {
     <div class="wb-chrome-head" @mouseenter="cancelHideChrome" @mouseleave="scheduleHideChrome" @focusin="cancelHideChrome" @focusout="scheduleHideChrome">
     <div class="wb-chrome-tabs">
       <div ref="tablistEl" class="wb-chrome-tablist" role="tablist" aria-label="工作台文件">
-        <div v-for="file in files" :key="file.key" class="wb-chrome-tab" :class="{ active: file.key === state.active }" role="tab" tabindex="0" :aria-selected="file.key === state.active" :title="file.name" :data-drag-key="file.key" @click="activate(file.key)" @keydown.enter="activate(file.key)">
+        <div v-for="file in files" :key="file.key" class="wb-chrome-tab" :class="{ active: file.key === state.active }" role="tab" tabindex="0" :aria-selected="file.key === state.active" :title="file.name" :data-drag-key="file.key" @click="activate(file.key)" @keydown.enter="activate(file.key)" @contextmenu.prevent.stop="openTabMenu(file, $event)">
           <span class="wb-chrome-favicon" :data-kind="badgeKind(file)" aria-hidden="true">
             <svg v-if="file.type === 'blank' || file.type === 'web'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c2.1 2.2 3.2 5 3.2 8s-1.1 5.8-3.2 8c-2.1-2.2-3.2-5-3.2-8S9.9 6.2 12 4Z"/></svg>
             <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg>
@@ -1094,6 +1156,25 @@ watch(activeFile, async file => {
       <footer class="bm-modal-footer"><button type="button" class="bm-btn bm-btn-ghost" @click="picker.close()">关闭</button></footer>
     </dialog>
 
+    <div v-if="tabMenu.visible && tabMenu.file" class="wb-tab-menu bp-cmenu" :style="{ left: `${tabMenu.x}px`, top: `${tabMenu.y}px` }" role="menu" aria-label="标签页操作" @click.stop @contextmenu.prevent>
+      <button v-if="paneScope === 'main'" type="button" @click="openTabInClone">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2.2"/><path d="M12 5v14"/></svg>
+        <span>在右侧分身中打开</span>
+      </button>
+      <button v-else type="button" @click="openTabInMain">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2.2"/><path d="M12 5v14"/></svg>
+        <span>在主工作台打开</span>
+      </button>
+      <button v-if="tabMenu.file.type === 'asset'" type="button" @click="revealTabInAssets">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><circle cx="11.5" cy="13" r="2.6"/><path d="m13.6 15.1 2.1 2.1"/></svg>
+        <span>在资产界面中显示</span>
+      </button>
+      <div class="bp-overview-menu-divider" role="separator"></div>
+      <button type="button" @click="closeTabFromMenu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11"/></svg>
+        <span>关闭标签</span>
+      </button>
+    </div>
     <div v-if="addressMenu.visible" class="wb-address-menu bp-cmenu" :style="{ left: `${addressMenu.x}px`, top: `${addressMenu.y}px` }" role="menu" @click.stop @contextmenu.prevent>
       <button type="button" @click="copyAddress">复制<span class="wb-address-menu-key">⌘C</span></button>
       <button v-if="activeFile" type="button" @click="copyFullAddress">{{ activeFile.type === 'web' ? '复制网址' : '复制完整路径' }}</button>

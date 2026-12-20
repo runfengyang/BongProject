@@ -975,6 +975,7 @@ html[data-theme='paper'] .bp-rail-link:hover .rail-i-seal, html[data-theme='pape
 .wb-more-menu button { display: block; width: 100%; padding: 7px 9px; border: 0; border-radius: 4px; background: none; color: var(--bm-text-secondary); text-align: left; font-size: 13px; }
 .wb-more-menu button:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .wb-more-menu button:disabled { opacity: .45; }
+.wb-tab-menu { position: fixed; z-index: 1300; }
 .wb-address-menu { position: fixed; z-index: 1300; width: 206px; padding: 5px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md); }
 .wb-address-menu button { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 7px 9px; border: 0; border-radius: 5px; background: none; color: var(--bm-text-secondary); text-align: left; font-size: 12.5px; }
 .wb-address-menu button:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
