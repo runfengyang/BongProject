@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
+  body { -webkit-user-select: none; user-select: none; }
+  #wrap { display: inline-flex; padding: 10px; }
+  .bp-nav-float { position: relative; display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 10px; border: 1px solid #c3c3bd; border-radius: 11px; background: linear-gradient(180deg, #f0f0ed, #e6e6e2 48%, #dddddb); color: #3f3f3a; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', 'Helvetica Neue', Arial, sans-serif; font-size: 14px; box-shadow: 0 1px 2px rgba(35, 33, 27, .13), 0 4px 12px -5px rgba(35, 33, 27, .30), inset 0 1px 0 rgba(255, 255, 255, .72); backdrop-filter: blur(14px) saturate(1.1); -webkit-backdrop-filter: blur(14px) saturate(1.1); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease; }
+  .bp-nav-float:hover, .bp-nav-float.active { background: linear-gradient(180deg, #fafaf8, #ecece8 52%, #e4e4e0); border-color: #aeaea7; color: #23231f; box-shadow: 0 2px 4px rgba(35, 33, 27, .12), 0 8px 18px -6px rgba(35, 33, 27, .32), inset 0 1px 0 #fff; }
+  .bp-nav-float.active { border-color: color-mix(in srgb, #2e6e8e 42%, #c3c3bd); background: linear-gradient(180deg, #f0f4f5, #e0e9ec); color: #22353e; }
+  @property --bp-nav-float-angle { syntax: '<angle>'; initial-value: 0deg; inherits: false; }
+  .bp-nav-float.is-running { border-color: color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 30%, #c3c3bd); background: linear-gradient(180deg, color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 4%, #f0f0ed), color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 8%, #dddddb)); color: #30383b; box-shadow: 0 1px 2px rgba(35, 33, 27, .11), 0 4px 12px -5px color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 30%, transparent), inset 0 1px 0 rgba(255, 255, 255, .65); }
+  .bp-nav-float.is-running:hover, .bp-nav-float.is-running.active { border-color: color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 44%, #c3c3bd); background: linear-gradient(180deg, color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 5%, #fafaf8), color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 10%, #e4e4e0)); color: #242b2e; }
+  .bp-nav-float::before { content: ''; position: absolute; inset: -1px; z-index: 2; border-radius: inherit; padding: 2px; background: conic-gradient(from var(--bp-nav-float-angle), transparent 0deg 145deg, color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 62%, transparent) 232deg, color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 82%, white) 292deg, transparent 340deg 360deg); -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); mask-composite: exclude; opacity: 0; pointer-events: none; }
+  .bp-nav-float.is-running::before { opacity: 1; animation: bpNavFloatRingSpin 1.9s linear infinite; }
+  @keyframes bpNavFloatRingSpin { to { --bp-nav-float-angle: 360deg; } }
+  .bp-nav-float.dragging { cursor: grabbing; transition: none; box-shadow: 0 4px 14px rgba(35, 33, 27, .22); }
+  .bp-nav-float svg { width: 26px; height: 26px; flex: none; }
+  .bp-nav-float.is-running svg { animation: bpNavFloatRingIcon 1.9s ease-in-out infinite; }
+  @keyframes bpNavFloatRingIcon { 0%, 100% { transform: scale(1); opacity: .86; } 50% { transform: scale(1.09); opacity: 1; } }
+  .bp-nav-float-badge { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 6px; font: 650 13.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', sans-serif; letter-spacing: -.02em; white-space: nowrap; }
+  .bp-nav-float-badge[hidden] { display: none; }
+  .bp-nav-float-badge.done { background: #e3edf9; color: #1b5aa5; border: 1px solid #b7cfe9; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .75); }
+  .bp-nav-float-badge.error { background: #f6e7e5; color: #a9443c; border: 1px solid #deb2ad; transform: rotate(-3deg); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .65); }
+  .bp-nav-float.hv-1 { animation: bpNavFloatLift .54s cubic-bezier(.22, 1, .36, 1); }
+  .bp-nav-float.hv-2 { animation: bpNavFloatFlutter .62s cubic-bezier(.3, .7, .3, 1); }
+  .bp-nav-float.hv-3 { animation: bpNavFloatRingPulse .58s ease-out; }
+  .bp-nav-float.hv-4 svg { animation: bpNavFloatStampDip .52s cubic-bezier(.34, 1.4, .64, 1); }
+  .bp-nav-float.hv-5 { animation: bpNavFloatPaperGlow .6s ease-out; }
+  @keyframes bpNavFloatLift { 0% { transform: none; } 45% { transform: translateY(-2.5px) rotate(-1deg); box-shadow: 0 7px 18px -6px rgba(35, 33, 27, .28); } 100% { transform: none; } }
+  @keyframes bpNavFloatFlutter { 0% { transform: none; } 22% { transform: rotate(-5deg) translateY(-1px); } 48% { transform: rotate(4deg); } 72% { transform: rotate(-1.5deg); } 100% { transform: none; } }
+  @keyframes bpNavFloatStampDip { 0% { transform: none; } 40% { transform: scale(1.16) translateY(-2px) rotate(-4deg); } 70% { transform: scale(.94) translateY(.5px); } 100% { transform: none; } }
+  @keyframes bpNavFloatRingPulse { 0%, 100% { box-shadow: 0 1px 2px rgba(35, 33, 27, .13), 0 4px 12px -5px rgba(35, 33, 27, .30), inset 0 1px 0 rgba(255, 255, 255, .72); } 45% { border-color: color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 32%, #c3c3bd); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 12%, transparent), 0 5px 14px -5px rgba(35, 33, 27, .28), inset 0 1px 0 rgba(255, 255, 255, .7); } }
+  @keyframes bpNavFloatPaperGlow { 0% { box-shadow: 0 1px 2px rgba(35, 33, 27, .13), 0 4px 12px -5px rgba(35, 33, 27, .30), inset 0 1px 0 rgba(255, 255, 255, .72); } 45% { background: linear-gradient(180deg, #f7f7f5, #ebece9); border-color: color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 28%, #c3c3bd); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bp-nav-float-accent, #2e6e8e) 9%, transparent), 0 4px 12px -4px rgba(35, 33, 27, .2), inset 0 1px 0 #fff; } 100% { box-shadow: 0 1px 2px rgba(35, 33, 27, .13), 0 4px 12px -5px rgba(35, 33, 27, .30), inset 0 1px 0 rgba(255, 255, 255, .72); } }
+  @media (prefers-reduced-motion: reduce) { .bp-nav-float, .bp-nav-float::before, .bp-nav-float svg { animation: none !important; transition: none; } }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <button id="btn" class="bp-nav-float" type="button" aria-label="显示顶部导航">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="6.5" width="17" height="13" rx="2.2"/><path d="M6.5 3.5h11"/></svg>
+    <span id="badge" class="bp-nav-float-badge done" hidden></span>
+  </button>
+</div>
+<script>
+(() => {
+  const api = window.navFloat
+  const btn = document.getElementById('btn')
+  const badge = document.getElementById('badge')
+  const wrap = document.getElementById('wrap')
+  const HOVER_CLASSES = ['hv-1', 'hv-2', 'hv-3', 'hv-4', 'hv-5']
+  let lastHover = 0
+  let hoverTimer = null
+  let drag = null
+  let lastDragEnd = 0
+
+  function clearHover() {
+    if (hoverTimer) { clearTimeout(hoverTimer); hoverTimer = null }
+    btn.classList.remove(...HOVER_CLASSES)
+  }
+  function playHover() {
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    if (hoverTimer) clearTimeout(hoverTimer)
+    let pick = 1 + Math.floor(Math.random() * HOVER_CLASSES.length)
+    if (pick === lastHover) pick = (pick % HOVER_CLASSES.length) + 1
+    lastHover = pick
+    btn.classList.remove(...HOVER_CLASSES)
+    requestAnimationFrame(() => btn.classList.add('hv-' + pick))
+    hoverTimer = setTimeout(() => {
+      btn.classList.remove(...HOVER_CLASSES)
+      hoverTimer = null
+    }, 760)
+  }
+
+  let lastWidth = 0
+  let lastHeight = 0
+  function reportSize() {
+    const rect = wrap.getBoundingClientRect()
+    const width = Math.ceil(rect.width)
+    const height = Math.ceil(rect.height)
+    if (!width || !height || (width === lastWidth && height === lastHeight)) return
+    lastWidth = width
+    lastHeight = height
+    api.resize(width, height)
+  }
+  if (typeof ResizeObserver !== 'undefined') new ResizeObserver(reportSize).observe(wrap)
+  reportSize()
+
+  function applyState(state) {
+    btn.style.setProperty('--bp-nav-float-accent', state.accent || '#2e6e8e')
+    btn.classList.toggle('active', Boolean(state.active))
+    btn.classList.toggle('is-running', Boolean(state.running))
+    const title = state.title || ''
+    btn.title = title
+    btn.setAttribute('aria-label', title || '显示顶部导航')
+    if (Number(state.errorCount) > 0) {
+      badge.hidden = false
+      badge.className = 'bp-nav-float-badge error'
+      badge.textContent = '!'
+    } else if (Number(state.doneCount) > 0) {
+      const count = Number(state.doneCount)
+      badge.hidden = false
+      badge.className = 'bp-nav-float-badge done'
+      badge.textContent = count > 99 ? '99+' : String(count)
+    } else {
+      badge.hidden = true
+    }
+    requestAnimationFrame(reportSize)
+  }
+
+  api.onState(applyState)
+
+  btn.addEventListener('pointerenter', playHover)
+  btn.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return
+    clearHover()
+    drag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      offsetX: event.clientX,
+      offsetY: event.clientY,
+      moved: false
+    }
+    try { btn.setPointerCapture(event.pointerId) } catch { /* synthetic events may not support capture */ }
+    event.preventDefault()
+  })
+  btn.addEventListener('pointermove', event => {
+    if (!drag || event.pointerId !== drag.pointerId) return
+    const dx = event.clientX - drag.startX
+    const dy = event.clientY - drag.startY
+    if (!drag.moved && Math.hypot(dx, dy) < 4) return
+    drag.moved = true
+    btn.classList.add('dragging')
+    api.dragMove({ screenX: event.screenX, screenY: event.screenY, offsetX: drag.offsetX, offsetY: drag.offsetY })
+  })
+  const endDrag = event => {
+    if (!drag || event.pointerId !== drag.pointerId) return
+    const moved = drag.moved
+    drag = null
+    btn.classList.remove('dragging')
+    try { btn.releasePointerCapture(event.pointerId) } catch { /* ignore */ }
+    if (moved) {
+      lastDragEnd = performance.now()
+      api.dragEnd()
+    }
+  }
+  btn.addEventListener('pointerup', endDrag)
+  btn.addEventListener('pointercancel', endDrag)
+  btn.addEventListener('click', event => {
+    if (performance.now() - lastDragEnd < 350) return
+    event.preventDefault()
+    api.click()
+  })
+  btn.addEventListener('contextmenu', event => {
+    event.preventDefault()
+    event.stopPropagation()
+    if (drag) return
+    api.contextMenu()
+  })
+})()
+</script>
+</body>
+</html>

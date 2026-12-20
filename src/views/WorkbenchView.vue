@@ -11,7 +11,6 @@ import { useThemeStore } from '../stores/theme-store'
 import { normalizeWebUrl } from '../utils/web-tab.mjs'
 import { QUOTE_CHAT_EVENT, buildQuoteMessage } from '../utils/quote-to-chat.mjs'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
-import { nativeWebviewSuspended } from '../utils/native-webview.mjs'
 
 const props = defineProps({ projectId: { type: Number, required: true }, visible: { type: Boolean, default: true }, paneKey: { type: String, default: 'main' } })
 const workbenchRoot = ref(null)
@@ -115,7 +114,7 @@ const files = computed(() => state.value.files)
 const bookmarks = computed(() => state.value.bookmarks)
 const activeFile = computed(() => files.value.find(file => file.key === state.value.active) || null)
 const activeBookmarked = computed(() => Boolean(activeFile.value && bookmarks.value.some(file => file.key === activeFile.value.key)))
-const browserPaused = computed(() => settingsOpen.value || themeMenuOpen.value || addressMenu.value.visible || bookmarksOpen.value || moreOpen.value || savePopover.value.open || nativeWebviewSuspended.value)
+const browserPaused = computed(() => settingsOpen.value || themeMenuOpen.value || addressMenu.value.visible || bookmarksOpen.value || moreOpen.value || savePopover.value.open)
 const activeWebState = computed(() => activeFile.value?.type === 'web' ? (webStates.value[activeFile.value.key] || {}) : null)
 const displayPath = computed(() => {
   if (!activeFile.value) return '从资产或文献打开文件'

@@ -14,6 +14,7 @@ const { NoteImageService } = require('./services/note-image-service')
 const { ChatService } = require('./services/chat-service')
 const { KimiLiveService } = require('./services/kimi-live-service')
 const { OpenCodeUpdater } = require('./services/opencode-updater')
+const { NavFloatWindow } = require('./services/nav-float-window')
 const { OpenCodeKernelService } = require('./services/opencode-kernel-service')
 const { LocalTaskService } = require('./services/local-task-service')
 const { ActivityService } = require('./services/activity-service')
@@ -57,6 +58,7 @@ let chatService
 let kimiLive
 let opencodeUpdater
 let opencodeKernel
+let navFloat = null
 let chatKernelMode = 'kimi'
 let localTasks
 let activityService
@@ -1091,6 +1093,10 @@ function setupHandlers() {
     if (!['http:', 'https:', 'mailto:'].includes(target.protocol)) throw new Error('不支持此外部链接')
     await shell.openExternal(target.href)
   })
+  ipcMain.on('app:nav-float:update', (event, state) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return
+    navFloat?.update(state || {})
+  })
   receive('update:check', force => {
     if (!opencodeOnlyMode()) {
       return { available: false, disabled: true, reason: 'personal-build', currentVersion: app.getVersion(), latestVersion: '', releaseUrl: '', notes: '', asset: null, parts: [], packaged: app.isPackaged, platform: process.platform }
@@ -1800,6 +1806,13 @@ function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, scrollBounce: false, backgroundThrottling: false }
   })
   mainWindow = window
+  navFloat?.destroy()
+  navFloat = new NavFloatWindow({
+    mainWindow: window,
+    userDataDir: app.getPath('userData'),
+    htmlPath: path.join(__dirname, 'nav-float.html'),
+    preloadPath: path.join(__dirname, 'nav-float-preload.js')
+  })
   browserService = new BrowserService({
     window,
     onState: (projectId, key, state) => {
@@ -2220,6 +2233,8 @@ app.on('will-quit', event => {
   }
   tray?.destroy()
   tray = null
+  navFloat?.destroy()
+  navFloat = null
   chromeImport?.dispose()
   browserBridge?.close()
   browserService?.dispose()

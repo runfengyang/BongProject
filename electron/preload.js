@@ -352,6 +352,22 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.on('app:toggle-navbar', listener)
     return () => ipcRenderer.removeListener('app:toggle-navbar', listener)
   },
+  updateNavFloat: state => ipcRenderer.send('app:nav-float:update', state || {}),
+  onNavFloatClick: callback => {
+    const listener = () => callback()
+    ipcRenderer.on('app:nav-float-click', listener)
+    return () => ipcRenderer.removeListener('app:nav-float-click', listener)
+  },
+  onNavFloatMenu: callback => {
+    const listener = (_event, pos) => callback(pos || {})
+    ipcRenderer.on('app:nav-float-menu', listener)
+    return () => ipcRenderer.removeListener('app:nav-float-menu', listener)
+  },
+  onNavFloatAction: callback => {
+    const listener = (_event, payload) => callback(payload || {})
+    ipcRenderer.on('app:nav-float-action', listener)
+    return () => ipcRenderer.removeListener('app:nav-float-action', listener)
+  },
   tray: {
     sync: payload => ipcRenderer.send('app:tray:sync', payload),
     notify: payload => ipcRenderer.send('app:tray:notify', payload),

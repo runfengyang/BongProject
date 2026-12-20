@@ -9,7 +9,7 @@ import { useTabsStore } from './stores/tab-store'
 import { useKimiLiveStore } from './stores/kimi-live-store'
 import { useWorkbenchStore } from './stores/workbench-store'
 import { projectColor } from './utils/project-color'
-import { nativeWebviewRect, nativeWebviewSuspended } from './utils/native-webview.mjs'
+import { nativeWebviewRect } from './utils/native-webview.mjs'
 import { requestNewChat } from './utils/new-chat-request.mjs'
 
 const route = useRoute()
@@ -26,78 +26,10 @@ let navbarHideTimer = null
 let navbarKeyboard = false
 let unsubscribeTitlebarHover = null
 let unsubscribeToggleNavbar = null
-const NAV_FLOAT_POS_KEY = 'bongproject:nav-float-pos'
-const NAV_FLOAT_MARGIN = 4
-const navFloatStored = (() => {
-  try {
-    const saved = JSON.parse(localStorage.getItem(NAV_FLOAT_POS_KEY) || 'null')
-    if (saved && Number.isFinite(saved.rx) && Number.isFinite(saved.ry)) return { ratio: { rx: saved.rx, ry: saved.ry }, legacy: null }
-    if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) return { ratio: null, legacy: { x: saved.x, y: saved.y } }
-  } catch { /* ignore invalid stored position */ }
-  return { ratio: null, legacy: null }
-})()
-const navFloatRatio = ref(navFloatStored.ratio)
-const navFloatPos = ref(null)
-let legacyNavFloatPos = navFloatStored.legacy
-const navFloatDragging = ref(false)
-const navFloatHover = ref(0)
-const navFloatHoverClass = computed(() => navFloatHover.value ? `hv-${navFloatHover.value}` : '')
-let navFloatHoverTimer = null
-let lastNavFloatHover = 0
-const NAV_FLOAT_HOVER_COUNT = 5
+let unsubscribeNavFloatClick = null
+let unsubscribeNavFloatMenu = null
+let unsubscribeNavFloatAction = null
 const navFloatAccent = computed(() => projectColor(route.name === 'Project' ? Number(route.params.id) : 0))
-const navFloatAvoidPos = ref(null)
-const navFloatStyle = computed(() => {
-  const pos = navFloatAvoidPos.value || navFloatPos.value
-  return {
-    ...(pos ? { left: `${pos.x}px`, top: `${pos.y}px` } : {}),
-    '--bp-nav-float-accent': navFloatAccent.value
-  }
-})
-function navFloatBaseRect() {
-  const el = document.querySelector('.bp-nav-float')
-  if (!el) return null
-  const width = el.offsetWidth || 48
-  const height = el.offsetHeight || 38
-  if (navFloatPos.value) return { x: navFloatPos.value.x, y: navFloatPos.value.y, width, height }
-  return {
-    x: Math.round(window.innerWidth - window.innerWidth * 0.036 - width),
-    y: Math.round(window.innerHeight * 0.23),
-    width,
-    height
-  }
-}
-function updateNavFloatAvoid() {
-  if (navFloatDragging.value) { navFloatAvoidPos.value = null; return }
-  const base = navFloatBaseRect()
-  const web = nativeWebviewRect.value
-  if (!base || !web) { navFloatAvoidPos.value = null; return }
-  const { width: w, height: h } = base
-  const margin = 4
-  const maxX = Math.max(margin, window.innerWidth - w - margin)
-  const maxY = Math.max(margin, window.innerHeight - h - margin)
-  const overlaps = (x, y) => x < web.right && x + w > web.left && y < web.bottom && y + h > web.top
-  if (!overlaps(base.x, base.y)) { navFloatAvoidPos.value = null; return }
-  const inside = (x, y) => x >= margin && x <= maxX && y >= margin && y <= maxY && !overlaps(x, y)
-  const clampX = value => Math.min(maxX, Math.max(margin, value))
-  const clampY = value => Math.min(maxY, Math.max(margin, value))
-  const candidates = [
-    { x: web.left - w - 10, y: base.y },
-    { x: web.right + 10, y: base.y },
-    { x: clampX(base.x), y: 4 },
-    { x: web.left - w - 10, y: 4 },
-    { x: web.right + 10, y: 4 },
-    { x: clampX(base.x), y: web.top - h - 10 },
-    { x: clampX(base.x), y: web.bottom + 10 },
-    { x: 3, y: clampY(base.y) }
-  ]
-  // 松手位置落在网页区域内时，吸附到离落点最近的可放置位置（而不是固定顺序的第一个）。
-  const safe = candidates
-    .map(item => ({ x: Math.round(item.x), y: Math.round(item.y) }))
-    .filter(item => inside(item.x, item.y))
-    .sort((a, b) => ((a.x - base.x) ** 2 + (a.y - base.y) ** 2) - ((b.x - base.x) ** 2 + (b.y - base.y) ** 2))[0]
-  navFloatAvoidPos.value = safe || { x: 3, y: 4 }
-}
 function avoidMenuOverWebview(pos, width, height) {
   const web = nativeWebviewRect.value
   if (!web) return pos
@@ -188,23 +120,6 @@ const navFloatDone = computed(() => Object.entries(kimi.projectAlerts || {})
   })
   .sort((a, b) => b.at - a.at))
 const navFloatHasStatuses = computed(() => Boolean(navFloatRunning.value.length || navFloatErrors.value.length || navFloatDone.value.length))
-let navFloatDrag = null
-let navFloatDraggedAt = 0
-function playNavFloatHover() {
-  if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return
-  if (navFloatHoverTimer) window.clearTimeout(navFloatHoverTimer)
-  let pick = 1 + Math.floor(Math.random() * NAV_FLOAT_HOVER_COUNT)
-  if (pick === lastNavFloatHover) pick = (pick % NAV_FLOAT_HOVER_COUNT) + 1
-  lastNavFloatHover = pick
-  navFloatHover.value = 0
-  window.requestAnimationFrame(() => {
-    navFloatHover.value = pick
-  })
-  navFloatHoverTimer = window.setTimeout(() => {
-    navFloatHover.value = 0
-    navFloatHoverTimer = null
-  }, 760)
-}
 const navRunningCount = computed(() => tabsStore.tabs.filter(tab => Boolean(kimi.runningProjects?.[tab.id])).length)
 const navDoneCount = computed(() => tabsStore.tabs.reduce((sum, tab) => sum + (Number(kimi.projectAlerts?.[tab.id]?.count) || 0), 0))
 const navErrorCount = computed(() => tabsStore.tabs.filter(tab => Boolean(kimi.failureProjects?.[tab.id])).length)
@@ -271,11 +186,10 @@ function toggleNavbarFromRail() {
 function openNavbarMenuFromRail(event) {
   const { x, y } = event?.detail || {}
   if (!Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) return
-  openNavFloatMenu({ clientX: Number(x), clientY: Number(y) })
+  openNavFloatMenu({ x: Number(x), y: Number(y) })
 }
-watch(isOverview, async overview => {
+watch(isOverview, overview => {
   if (overview) closeNavbar()
-  else { await nextTick(); initNavFloatPosition() }
 })
 function onNavbarInteraction() {
   scheduleNavbarAutoHide()
@@ -292,128 +206,32 @@ function onNavbarDocumentKeydown(event) {
     toggleNavbarFromKeyboard()
   }
 }
-function persistNavFloatPos() {
-  try {
-    if (navFloatRatio.value) localStorage.setItem(NAV_FLOAT_POS_KEY, JSON.stringify(navFloatRatio.value))
-    else localStorage.removeItem(NAV_FLOAT_POS_KEY)
-  } catch { /* ignore storage errors */ }
-}
-function navFloatSpan(el) {
-  const rect = el.getBoundingClientRect()
-  return {
-    spanX: Math.max(1, window.innerWidth - rect.width - NAV_FLOAT_MARGIN * 2),
-    spanY: Math.max(1, window.innerHeight - rect.height - NAV_FLOAT_MARGIN * 2)
-  }
-}
-function applyNavFloatRatio() {
-  if (!navFloatRatio.value) return
-  const el = document.querySelector('.bp-nav-float')
-  if (!el) return
-  const { spanX, spanY } = navFloatSpan(el)
-  const rx = Math.min(1, Math.max(0, navFloatRatio.value.rx))
-  const ry = Math.min(1, Math.max(0, navFloatRatio.value.ry))
-  navFloatPos.value = {
-    x: Math.round(NAV_FLOAT_MARGIN + rx * spanX),
-    y: Math.round(NAV_FLOAT_MARGIN + ry * spanY)
-  }
-}
-function initNavFloatPosition() {
-  const el = document.querySelector('.bp-nav-float')
-  if (!el) return
-  if (legacyNavFloatPos) {
-    const { spanX, spanY } = navFloatSpan(el)
-    navFloatRatio.value = {
-      rx: Math.min(1, Math.max(0, (legacyNavFloatPos.x - NAV_FLOAT_MARGIN) / spanX)),
-      ry: Math.min(1, Math.max(0, (legacyNavFloatPos.y - NAV_FLOAT_MARGIN) / spanY))
-    }
-    legacyNavFloatPos = null
-    persistNavFloatPos()
-  }
-  applyNavFloatRatio()
-}
-watch([navRunningCount, navDoneCount, navErrorCount], () => {
-  if (!navFloatDragging.value) nextTick(applyNavFloatRatio)
-  nextTick(updateNavFloatAvoid)
-})
-watch([nativeWebviewRect, navFloatPos], () => nextTick(updateNavFloatAvoid))
-function onNavFloatPointerDown(event) {
-  if (event.button !== 0) return
-  navFloatAvoidPos.value = null
-  nativeWebviewSuspended.value = true
-  const rect = event.currentTarget.getBoundingClientRect()
-  navFloatDrag = {
-    pointerId: event.pointerId,
-    startX: event.clientX,
-    startY: event.clientY,
-    offsetX: event.clientX - rect.left,
-    offsetY: event.clientY - rect.top,
-    width: rect.width,
-    height: rect.height,
-    moved: false
-  }
-  try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch { /* synthetic or inactive pointer */ }
-  window.addEventListener('pointermove', onNavFloatPointerMove)
-  window.addEventListener('pointerup', onNavFloatPointerUp)
-  window.addEventListener('pointercancel', onNavFloatPointerUp)
-}
-function onNavFloatPointerMove(event) {
-  if (!navFloatDrag || event.pointerId !== navFloatDrag.pointerId) return
-  const dx = event.clientX - navFloatDrag.startX
-  const dy = event.clientY - navFloatDrag.startY
-  if (!navFloatDrag.moved && Math.hypot(dx, dy) < 4) return
-  navFloatDrag.moved = true
-  navFloatDragging.value = true
-  const maxX = Math.max(NAV_FLOAT_MARGIN, window.innerWidth - navFloatDrag.width - NAV_FLOAT_MARGIN)
-  const maxY = Math.max(NAV_FLOAT_MARGIN, window.innerHeight - navFloatDrag.height - NAV_FLOAT_MARGIN)
-  const x = Math.round(Math.min(Math.max(NAV_FLOAT_MARGIN, event.clientX - navFloatDrag.offsetX), maxX))
-  const y = Math.round(Math.min(Math.max(NAV_FLOAT_MARGIN, event.clientY - navFloatDrag.offsetY), maxY))
-  navFloatPos.value = { x, y }
-  navFloatRatio.value = {
-    rx: (x - NAV_FLOAT_MARGIN) / Math.max(1, maxX - NAV_FLOAT_MARGIN),
-    ry: (y - NAV_FLOAT_MARGIN) / Math.max(1, maxY - NAV_FLOAT_MARGIN)
-  }
-  if (navbarOpen.value) scheduleNavbarAutoHide()
-}
-function onNavFloatPointerUp(event) {
-  if (!navFloatDrag) return
-  const moved = navFloatDrag.moved
-  navFloatDrag = null
-  navFloatDragging.value = false
-  nativeWebviewSuspended.value = false
-  window.removeEventListener('pointermove', onNavFloatPointerMove)
-  window.removeEventListener('pointerup', onNavFloatPointerUp)
-  window.removeEventListener('pointercancel', onNavFloatPointerUp)
-  if (moved) {
-    navFloatDraggedAt = performance.now()
-    persistNavFloatPos()
-  }
-  nextTick(updateNavFloatAvoid)
-}
-function onNavFloatClick() {
-  if (performance.now() - navFloatDraggedAt < 350) return
-  closeNavFloatMenu()
-  toggleNavbar()
-}
-function openNavFloatMenu(event) {
+function openNavFloatMenu(anchor = {}) {
   if (navbarOpen.value) closeNavbar()
   const pad = 8
+  const margin = 6
+  const cursorX = Number(anchor.x)
+  const cursorY = Number(anchor.y)
+  if (!Number.isFinite(cursorX) || !Number.isFinite(cursorY)) return
   const width = 132
   const height = 42 + (navFloatRecent.value.length + navFloatRunning.value.length + navFloatErrors.value.length + navFloatDone.value.length) * 27
-  navFloatMenu.value = {
-    visible: true,
-    x: Math.round(Math.max(pad, Math.min(event.clientX, window.innerWidth - width - pad))),
-    y: Math.round(Math.max(pad, Math.min(event.clientY, window.innerHeight - height - pad)))
+  const float = anchor.float && Number.isFinite(Number(anchor.float.x)) ? anchor.float : null
+  const menuWidth = 150
+  const menuHeight = Math.min(height, window.innerHeight - pad * 2)
+  let x = Math.min(Math.max(pad, cursorX + 4), Math.max(pad, window.innerWidth - menuWidth - pad))
+  let y = Math.min(Math.max(pad, cursorY + 4), Math.max(pad, window.innerHeight - menuHeight - pad))
+  if (float) {
+    const f = { left: float.x, top: float.y, right: float.x + float.width, bottom: float.y + float.height }
+    x = Math.min(Math.max(pad, f.right + margin), Math.max(pad, window.innerWidth - menuWidth - pad))
+    y = Math.min(Math.max(pad, f.top), Math.max(pad, window.innerHeight - menuHeight - pad))
+    if (x + menuWidth > window.innerWidth - pad || (f.right + margin + menuWidth > window.innerWidth - pad && f.left - margin - menuWidth >= pad)) {
+      x = Math.max(pad, f.left - menuWidth - margin)
+    }
+    if (f.bottom + margin + menuHeight <= window.innerHeight - pad) y = Math.max(pad, f.top)
+    else if (f.top - margin - menuHeight >= pad) y = Math.max(pad, f.bottom - menuHeight)
   }
-  nextTick(() => {
-    const el = navFloatMenuRef.value
-    if (!el || !navFloatMenu.value.visible) return
-    const rect = el.getBoundingClientRect()
-    const pos = avoidMenuOverWebview({
-      x: Math.round(Math.max(pad, Math.min(event.clientX, window.innerWidth - rect.width - pad))),
-      y: Math.round(Math.max(pad, Math.min(event.clientY, window.innerHeight - rect.height - pad)))
-    }, rect.width, rect.height)
-    navFloatMenu.value = { visible: true, x: pos.x, y: pos.y }
-  })
+  const pos = avoidMenuOverWebview({ x, y }, menuWidth, menuHeight)
+  navFloatMenu.value = { visible: true, x: Math.round(pos.x), y: Math.round(pos.y) }
 }
 function closeNavFloatMenu() {
   if (!navFloatMenu.value.visible) return
@@ -449,6 +267,37 @@ function openNavFloatRecent(item) {
 watch(navbarOpen, open => {
   document.body.classList.toggle('bp-navbar-open', open)
   window.dispatchEvent(new CustomEvent('bp:navbar', { detail: { open } }))
+}, { immediate: true })
+// 浮动按钮右键菜单由主进程用原生 Menu 弹出（DOM 菜单会被原生网页视图盖住）。
+const navFloatMenuModel = computed(() => {
+  const items = [{ action: 'home', label: '项目概况' }]
+  for (const item of navFloatRecent.value) items.push({ action: 'recent', label: item.projectName, projectId: item.projectId, section: item.section || 'assets' })
+  if (navFloatHasStatuses.value) {
+    items.push({ separator: true })
+    for (const item of navFloatRunning.value) items.push({ action: 'status', label: item.projectName, meta: '运行中', projectId: item.projectId, sessionId: item.sessionId })
+    if (navFloatErrors.value.length) {
+      if (navFloatRunning.value.length) items.push({ separator: true })
+      for (const item of navFloatErrors.value) items.push({ action: 'status', label: item.projectName, meta: '报错', projectId: item.projectId, sessionId: item.sessionId })
+    }
+    if (navFloatDone.value.length) {
+      if (navFloatRunning.value.length || navFloatErrors.value.length) items.push({ separator: true })
+      for (const item of navFloatDone.value) items.push({ action: 'status', label: item.projectName, meta: item.count > 1 ? `${item.count} 条完成` : '已完成', projectId: item.projectId, sessionId: item.sessionId })
+    }
+  }
+  return items
+})
+const navFloatState = computed(() => ({
+  visible: !isOverview.value && !isPaperWatch.value,
+  running: navRunningCount.value > 0,
+  active: navbarOpen.value,
+  accent: navFloatAccent.value,
+  errorCount: navErrorCount.value,
+  doneCount: navDoneCount.value,
+  title: navTriggerTitle.value,
+  menu: navFloatMenuModel.value
+}))
+watch(navFloatState, state => {
+  window.electronAPI?.updateNavFloat?.(state)
 }, { immediate: true })
 const desktop = Boolean(window.electronAPI)
 const brandAnim = ref(0)
@@ -612,16 +461,24 @@ watch(() => route.fullPath, () => {
 onMounted(() => {
   window.addEventListener('dragover', preventFileDrop)
   window.addEventListener('drop', preventFileDrop)
-  window.addEventListener('resize', initNavFloatPosition)
-  window.addEventListener('resize', updateNavFloatAvoid)
   window.addEventListener('resize', closeNavFloatMenu)
   window.addEventListener('blur', closeNavFloatMenu)
   document.addEventListener('keydown', onNavbarDocumentKeydown)
   window.addEventListener('bp:toggle-navbar-from-rail', toggleNavbarFromRail)
   window.addEventListener('bp:open-navbar-menu', openNavbarMenuFromRail)
   unsubscribeToggleNavbar = window.electronAPI?.onToggleNavbar?.(() => toggleNavbarFromKeyboard()) || null
+  unsubscribeNavFloatClick = window.electronAPI?.onNavFloatClick?.(() => {
+    closeNavFloatMenu()
+    toggleNavbar()
+  }) || null
+  unsubscribeNavFloatMenu = window.electronAPI?.onNavFloatMenu?.(pos => openNavFloatMenu(pos)) || null
+  unsubscribeNavFloatAction = window.electronAPI?.onNavFloatAction?.(payload => {
+    if (payload.action === 'home') goHomeFromNavFloatMenu()
+    else if (payload.action === 'recent') openNavFloatRecent({ projectId: payload.projectId, section: payload.section })
+    else if (payload.action === 'status') openNavFloatStatus({ projectId: payload.projectId, sessionId: payload.sessionId })
+  }) || null
   unsubscribeTitlebarHover = window.electronAPI?.onTitlebarHover?.(payload => {
-    if (isOverview.value || navFloatDragging.value || navFloatMenu.value.visible) return
+    if (isOverview.value || navFloatMenu.value.visible) return
     if (isTitlebarOverSplitClone(payload?.x)) {
       if (navbarOpen.value) closeNavbar()
       window.dispatchEvent(new CustomEvent('bp:reveal-workbench-chrome', { detail: { paneKey: 'clone' } }))
@@ -632,8 +489,7 @@ onMounted(() => {
   }) || null
   document.addEventListener('pointerdown', onNavFloatMenuPointerDown)
   document.addEventListener('pointerdown', onNavbarBlankPointerDown)
-  initNavFloatPosition()
-  nextTick(updateNavFloatAvoid)
+  window.electronAPI?.updateNavFloat?.(navFloatState.value)
   unsubscribeProject = window.electronAPI?.onProjectDbChange?.(scheduleProjectSync) || null
   unsubscribeBrowserOpen = window.electronAPI?.browser?.onOpen(openBrowserRequest) || null
   unsubscribeTrayChat = window.electronAPI?.tray?.onOpenChat?.(openChatFromTray) || null
@@ -652,8 +508,6 @@ onUnmounted(() => {
   unsubscribeTrayNewChat?.()
   window.removeEventListener('dragover', preventFileDrop)
   window.removeEventListener('drop', preventFileDrop)
-  window.removeEventListener('resize', initNavFloatPosition)
-  window.removeEventListener('resize', updateNavFloatAvoid)
   window.removeEventListener('resize', closeNavFloatMenu)
   window.removeEventListener('blur', closeNavFloatMenu)
   document.removeEventListener('keydown', onNavbarDocumentKeydown)
@@ -661,20 +515,18 @@ onUnmounted(() => {
   window.removeEventListener('bp:open-navbar-menu', openNavbarMenuFromRail)
   unsubscribeTitlebarHover?.()
   unsubscribeToggleNavbar?.()
+  unsubscribeNavFloatClick?.()
+  unsubscribeNavFloatMenu?.()
+  unsubscribeNavFloatAction?.()
+  window.electronAPI?.updateNavFloat?.({ visible: false })
   document.removeEventListener('pointerdown', onNavFloatMenuPointerDown)
   document.removeEventListener('pointerdown', onNavbarBlankPointerDown)
   clearNavbarTimer()
-  if (navFloatHoverTimer) window.clearTimeout(navFloatHoverTimer)
   document.body.classList.remove('bp-navbar-open')
 })
 </script>
 
 <template>
-  <button v-if="!isOverview" type="button" class="bp-nav-float" :class="[navFloatHoverClass, { active: navbarOpen, 'has-position': Boolean(navFloatPos || navFloatAvoidPos), dragging: navFloatDragging, 'is-running': Boolean(navRunningCount) }]" :style="navFloatStyle" :title="navTriggerTitle" :aria-label="navTriggerTitle" :aria-expanded="navbarOpen" aria-controls="bp-navbar-shell" @pointerenter="playNavFloatHover" @pointerdown="onNavFloatPointerDown" @click="onNavFloatClick" @contextmenu.prevent.stop="openNavFloatMenu">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="6.5" width="17" height="13" rx="2.2"/><path d="M6.5 3.5h11"/></svg>
-    <span v-if="navErrorCount" class="bp-nav-float-badge error" aria-hidden="true">!</span>
-    <span v-else-if="navDoneCount" class="bp-nav-float-badge done" aria-hidden="true">{{ navDoneCount > 99 ? '99+' : navDoneCount }}</span>
-  </button>
   <div v-if="navFloatMenu.visible" ref="navFloatMenuRef" class="bp-overview-menu bp-cmenu bp-nav-float-menu" :style="navFloatMenuStyle" role="menu" aria-label="项目快捷跳转" @click.stop @contextmenu.prevent>
     <button type="button" class="bp-overview-menu-item" role="menuitem" @click="goHomeFromNavFloatMenu">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="7" height="7" rx="1.6"/><rect x="13.5" y="4" width="7" height="7" rx="1.6"/><rect x="3.5" y="13" width="7" height="7" rx="1.6"/><rect x="13.5" y="13" width="7" height="7" rx="1.6"/></svg>
