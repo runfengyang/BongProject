@@ -119,6 +119,14 @@ async function resolveDroppedFile(payload) {
     if (!Number.isSafeInteger(assetId) || assetId <= 0) return null
     return { type: 'asset', assetId, name: String(payload.name || ''), kind: String(payload.kind || 'other'), path: String(payload.path || '') }
   }
+  if (payload.type === 'dir' || payload.type === 'local') {
+    return { type: payload.type, path: String(payload.path), name: String(payload.name || '') }
+  }
+  if (payload.type === 'literature') {
+    const itemId = Number(payload.itemId)
+    if (!Number.isSafeInteger(itemId) || itemId <= 0) return null
+    return { type: 'literature', itemId, attachmentId: Number(payload.attachmentId) || 0, name: String(payload.name || ''), kind: String(payload.kind || 'other'), path: String(payload.path || '') }
+  }
   const href = String(payload.path)
   const errors = []
   if (payload.type === 'chat-file' && payload.sessionId) {

@@ -1466,8 +1466,15 @@ function showDragGhost(event, entry) {
   requestAnimationFrame(() => ghost.remove())
 }
 function workbenchDragPayload(entry) {
-  if (entry?.kind !== 'file') return ''
-  return JSON.stringify({ type: 'asset', assetId: entry.fileId, name: entry.name, kind: entry.assetKind || 'other', path: entry.path })
+  if (entry?.kind === 'file') return JSON.stringify({ type: 'asset', assetId: entry.fileId, name: entry.name, kind: entry.assetKind || 'other', path: entry.path })
+  if (entry?.kind === 'folder') {
+    const base = entry.localPath || sources.value.find(source => source.id === entry.sourceId)?.path
+    if (!base) return ''
+    const absolute = entry.localPath || (entry.path ? `${String(base).replace(/\/+$/, '')}/${entry.path}` : base)
+    return JSON.stringify({ type: 'dir', path: absolute, name: entry.name })
+  }
+  if (entry?.localPath) return JSON.stringify({ type: 'path', path: entry.localPath, name: entry.name })
+  return ''
 }
 function startAssetDrag(event, entry) {
   if (!entry) return
@@ -1534,6 +1541,8 @@ function startLocalDrag(event, row) {
   if (!entry?.localPath) return
   event.dataTransfer.effectAllowed = 'copy'
   event.dataTransfer.setData('application/x-bong-local-asset', JSON.stringify({ localPath: entry.localPath, name: entry.name, kind: entry.kind }))
+  const workbenchPayload = workbenchDragPayload(entry)
+  if (workbenchPayload) event.dataTransfer.setData('application/x-bong-workbench-file', workbenchPayload)
   event.dataTransfer.setData('text/plain', entry.name)
   showDragGhost(event, entry)
 }
@@ -1885,7 +1894,12 @@ function startFavoriteDrag(event, index) {
   event.dataTransfer.setData('application/x-bong-favorite', String(index))
   if (item?.type === 'folder') event.dataTransfer.setData('application/x-bong-folder-tab', JSON.stringify({ sourceId: item.node.source.id, path: item.node.path || '' }))
   if (item?.type === 'local-dir') event.dataTransfer.setData('application/x-bong-folder-tab', JSON.stringify({ localPath: item.path }))
-  const workbenchPayload = item?.type === 'file' ? workbenchDragPayload(fileEntry(item.file)) : ''
+  let workbenchEntry = null
+  if (item?.type === 'file') workbenchEntry = fileEntry(item.file)
+  else if (item?.type === 'folder') workbenchEntry = folderEntry(item.node)
+  else if (item?.type === 'local-dir') workbenchEntry = { localPath: item.path, name: item.name, kind: 'folder' }
+  else if (item?.type === 'local-file') workbenchEntry = { localPath: item.path, name: item.name, kind: 'file' }
+  const workbenchPayload = workbenchEntry ? workbenchDragPayload(workbenchEntry) : ''
   if (workbenchPayload) event.dataTransfer.setData('application/x-bong-workbench-file', workbenchPayload)
 }
 function onFavoriteDragOver(event, index, item) {
@@ -2194,6 +2208,8 @@ const contextMenuItems = computed(() => {
     return [
       item('enter-folder', '打开文件夹', 'open'),
       item('open-folder-tab', '在新标签页打开', 'tab'),
+      item('open-workbench', '在工作台打开', 'open'),
+      item('open-workbench-clone', '在分身中打开', 'split'),
       item('folder-details', '文件夹详情', 'details'),
       item('paste', '粘贴到此文件夹', 'paste', { disabled: !pasteTargetAvailable(target) }),
       item('reveal-target', '在 Finder 中显示', 'pin'),
@@ -2667,8 +2683,14 @@ async function runContextAction(action) {
   if (action === 'reconnect-source') reconnect(target.source)
   if (action === 'unlink-source') unlink(target.source)
   if (action === 'pull-local') await pullTarget(target)
-  if (action === 'open-workbench') await openInWorkbench(target.file)
-  if (action === 'open-workbench-clone') await openInCloneWorkbench(target.file)
+  if (action === 'open-workbench') {
+    if (target.type === 'folder') await openFolderInWorkbench(target.node)
+    else await openInWorkbench(target.file)
+  }
+  if (action === 'open-workbench-clone') {
+    if (target.type === 'folder') await openFolderInCloneWorkbench(target.node)
+    else await openInCloneWorkbench(target.file)
+  }
   if (action === 'open-system') { selectedId.value = target.file.id; await open('open') }
   if (action === 'quick-preview') { selectedId.value = target.file.id; await open('preview') }
   if (action === 'copy') setClipboard(target, false)
@@ -2720,13 +2742,19 @@ function onDocumentKeydown(event) {
   }
   if (!viewActive) return
   if (event.target?.closest?.('.bp-workbench')) return
+  if (mod && !event.altKey && !event.shiftKey && !document.querySelector('dialog[open]') && (event.code === 'KeyF' || event.key.toLowerCase() === 'f')) {
+    event.preventDefault()
+    if (!searchOpen.value) toggleSearch()
+    else nextTick(() => { searchInputEl.value?.focus(); searchInputEl.value?.select?.() })
+    return
+  }
   if ((event.key === 'F5' || event.code === 'F5') && !document.querySelector('dialog[open]')) {
     event.preventDefault()
     refresh()
     return
   }
   if (mod && !event.altKey && !event.defaultPrevented && !document.querySelector('dialog[open]')) {
-    const key = event.code === 'NumpadAdd' ? '+' : event.code === 'NumpadSubtract' ? '-' : event.code === 'Numpad0' ? '0' : event.key
+    const key = event.code === 'NumpadAdd' || event.code === 'Equal' ? '+' : event.code === 'NumpadSubtract' || event.code === 'Minus' ? '-' : event.code === 'Numpad0' || event.code === 'Digit0' ? '0' : event.key
     if (key === '=' || key === '+') { event.preventDefault(); adjustAssetZoom(0.1); return }
     if (key === '-' || key === '_') { event.preventDefault(); adjustAssetZoom(-0.1); return }
     if (key === '0') { event.preventDefault(); resetAssetZoom(); return }
@@ -3057,6 +3085,36 @@ async function openInWorkbench(file = selected.value) {
   const result = await workbench.open(projectId, { type: 'asset', assetId: file.id, name: file.name, kind: file.kind, path: file.path })
   if (result === 'limit') { error.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
   if (result === 'ok' || result === 'existing') router.push({ name: 'Project', params: { id: projectId, section: 'workbench' } })
+}
+function folderWorkbenchRef(node) {
+  const sourceId = node?.sourceId ?? node?.source?.id
+  const source = sources.value.find(item => item.id === sourceId)
+  if (!source) return null
+  const relative = String(node.path || '')
+  const absolute = relative ? `${source.path.replace(/\/+$/, '')}/${relative}` : source.path
+  return { type: 'dir', path: absolute, name: node.name || relative.split('/').pop() || source.name }
+}
+async function openFolderInWorkbench(node) {
+  const target = folderWorkbenchRef(node)
+  if (!target) return
+  const result = await workbench.open(projectId, target)
+  if (result === 'limit') { flash('工作台最多同时打开 24 个标签，请先关闭一个'); return }
+  if (result === 'invalid') { flash('这个文件夹不能在工作台打开'); return }
+  router.push({ name: 'Project', params: { id: projectId, section: 'workbench' } })
+}
+async function openFolderInCloneWorkbench(node) {
+  const target = folderWorkbenchRef(node)
+  if (!target) return
+  try {
+    const result = parallelView?.openInCloneWorkbench
+      ? await parallelView.openInCloneWorkbench(target)
+      : await workbench.open(projectId, target, 'clone')
+    if (result === 'limit') { flash('工作台最多同时打开 24 个标签，请先关闭一个'); return }
+    if (result === 'invalid') { flash('这个文件夹不能在工作台打开'); return }
+    flash('已在分身工作台打开')
+  } catch (failure) {
+    flash(errorMessage(failure))
+  }
 }
 async function openInCloneWorkbench(file = selected.value) {
   if (!file || busy.value) return

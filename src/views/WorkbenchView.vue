@@ -106,7 +106,10 @@ let copyNoticeTimer = null
 let toastTimer = null
 
 const paneScope = computed(() => props.paneKey === 'clone' ? 'clone' : 'main')
+if (paneScope.value === 'clone') store.ensureClone(props.projectId)
 const state = computed(() => store.viewState(props.projectId, paneScope.value))
+const dropActive = ref(false)
+const WORKBENCH_DROP_MIME = 'application/x-bong-workbench-file'
 const files = computed(() => state.value.files)
 const bookmarks = computed(() => state.value.bookmarks)
 const activeFile = computed(() => files.value.find(file => file.key === state.value.active) || null)
@@ -288,7 +291,7 @@ async function openChromeBookmark(item) {
   try {
     if (activeFile.value?.type === 'web') {
       await window.electronAPI.browser.navigate({ projectId: props.projectId, key: activeFile.value.key, url: item.url })
-      store.updateWeb(props.projectId, activeFile.value.key, { url: item.url, title: item.name || item.url })
+      store.updateWeb(props.projectId, activeFile.value.key, { url: item.url, title: item.name || item.url }, paneScope.value)
     } else {
       const result = await store.openWeb(props.projectId, item.url, '', paneScope.value)
       if (result === 'limit') notice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个。`
@@ -435,9 +438,12 @@ function closeFile(key) {
   notice.value = ''
 }
 function closeAll() {
-  window.electronAPI.browser.closeProject(props.projectId).catch(failure => { notice.value = cleanError(failure) })
-  webStates.value = {}
-  store.closeAll(props.projectId)
+  for (const file of [...files.value]) {
+    if (file.type !== 'web') continue
+    window.electronAPI.browser.close({ projectId: props.projectId, key: file.key }).catch(() => {})
+    delete webStates.value[file.key]
+  }
+  store.closeAll(props.projectId, paneScope.value)
   moreOpen.value = false
   notice.value = ''
 }
@@ -486,7 +492,7 @@ async function openAddress() {
       if (result === 'invalid') notice.value = '这个网址不能在工作台打开。'
     } else {
       await window.electronAPI.browser.navigate({ projectId: props.projectId, key: activeFile.value.key, url })
-      store.updateWeb(props.projectId, activeFile.value.key, { url })
+      store.updateWeb(props.projectId, activeFile.value.key, { url }, paneScope.value)
     }
   } catch (failure) {
     notice.value = cleanError(failure)
@@ -524,7 +530,7 @@ async function openHistoryEntry(entry) {
   try {
     if (current?.type === 'web') {
       await window.electronAPI.browser.navigate({ projectId: props.projectId, key: current.key, url: entry.url })
-      store.updateWeb(props.projectId, current.key, { url: entry.url, title: entry.title })
+      store.updateWeb(props.projectId, current.key, { url: entry.url, title: entry.title }, paneScope.value)
     } else {
       const result = await store.openWeb(props.projectId, entry.url, '', paneScope.value)
       if (result === 'limit') notice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个。`
@@ -534,7 +540,7 @@ async function openHistoryEntry(entry) {
   }
 }
 function reorderWorkbenchTabs(keys) {
-  store.reorder(props.projectId, keys)
+  store.reorder(props.projectId, keys, paneScope.value)
   return nextTick()
 }
 async function openBookmark(file) {
@@ -550,7 +556,9 @@ async function systemAction(mode) {
     if (activeFile.value.type === 'web') {
       if (mode === 'open') await window.electronAPI.browser.openExternal(activeFile.value.url)
     } else if (activeFile.value.type === 'asset') await window.electronAPI.openAsset(props.projectId, activeFile.value.assetId, mode)
-    else await window.electronAPI.openLiteratureAttachment(props.projectId, activeFile.value.itemId, mode, activeFile.value.attachmentId)
+    else if (activeFile.value.type === 'literature') await window.electronAPI.openLiteratureAttachment(props.projectId, activeFile.value.itemId, mode, activeFile.value.attachmentId)
+    else if (mode === 'open') await window.electronAPI.openLocalPath(activeFile.value.path)
+    else await window.electronAPI.revealLocalPath(activeFile.value.path)
   } catch (failure) {
     notice.value = cleanError(failure)
   }
@@ -665,13 +673,159 @@ function onWorkbenchKeydown(event) {
 function onBrowserState(payload) {
   if (payload.projectId !== props.projectId) return
   webStates.value[payload.key] = payload
-  store.updateWeb(props.projectId, payload.key, { url: payload.url, title: payload.title })
+  store.updateWeb(props.projectId, payload.key, { url: payload.url, title: payload.title }, paneScope.value)
   if (isUsefulHistoryUrl(payload.url)) store.recordWebHistory(props.projectId, payload.key, payload)
   if (payload.key === state.value.active && payload.error) notice.value = payload.error
 }
 
+function hasWorkbenchDrop(event) {
+  const types = Array.from(event.dataTransfer?.types || [])
+  return types.includes('Files') || types.includes(WORKBENCH_DROP_MIME) || types.includes('application/x-bong-local-asset')
+}
+function onWorkbenchDragOver(event) {
+  if (!hasWorkbenchDrop(event)) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+  dropActive.value = true
+}
+function onWorkbenchDragLeave(event) {
+  if (!dropActive.value) return
+  const related = event.relatedTarget
+  if (related && event.currentTarget?.contains?.(related)) return
+  const rect = event.currentTarget?.getBoundingClientRect?.()
+  if (rect && event.clientX > rect.left && event.clientX < rect.right && event.clientY > rect.top && event.clientY < rect.bottom) return
+  dropActive.value = false
+}
+function stripFileUrl(value) {
+  const text = String(value || '').trim()
+  if (!/^file:\/\//i.test(text)) return text
+  try { return decodeURIComponent(text.replace(/^file:\/\//i, '')) } catch { return text }
+}
+function isAbsoluteLocalPath(value) {
+  const text = String(value || '')
+  return text.startsWith('/') || /^[A-Za-z]:[\\/]/.test(text)
+}
+async function inspectDroppedPath(rawPath, base = '') {
+  let candidate = stripFileUrl(rawPath)
+  if (!candidate || candidate.startsWith('~')) return null
+  if (!isAbsoluteLocalPath(candidate)) {
+    if (!base) return null
+    candidate = `${String(base).replace(/\/+$/, '')}/${candidate.replace(/^\.?\//, '')}`
+  }
+  const [info] = await window.electronAPI.inspectLocalPaths([candidate]).catch(() => [])
+  return info || null
+}
+async function resolveInspectOrAsset(absolutePath, fallbackName = '') {
+  const info = await inspectDroppedPath(absolutePath)
+  if (!info) return null
+  if (info.isDirectory) return { type: 'dir', path: info.path, name: info.name || fallbackName }
+  try {
+    const resolved = await window.electronAPI.resolveAssetPath(props.projectId, info.path)
+    if (resolved?.type === 'asset') return resolved
+  } catch { /* 不在项目来源内的本地文件 */ }
+  return { type: 'local', path: info.path, name: info.name || fallbackName }
+}
+async function resolveDroppedEntry(payload) {
+  if (!payload) return null
+  if (payload.type === 'asset') {
+    const assetId = Number(payload.assetId)
+    if (!Number.isSafeInteger(assetId) || assetId <= 0) return null
+    return { type: 'asset', assetId, name: String(payload.name || ''), kind: String(payload.kind || 'other'), path: String(payload.path || '') }
+  }
+  if (payload.type === 'literature') {
+    const itemId = Number(payload.itemId)
+    if (!Number.isSafeInteger(itemId) || itemId <= 0) return null
+    return { type: 'literature', itemId, attachmentId: Number(payload.attachmentId) || 0, name: String(payload.name || ''), kind: String(payload.kind || 'other'), path: String(payload.path || '') }
+  }
+  if (payload.type === 'dir' || payload.type === 'local') {
+    if (!payload.path) return null
+    return { type: payload.type, path: String(payload.path), name: String(payload.name || '') }
+  }
+  if (payload.type === 'path' || payload.type === 'chat-file') {
+    const href = String(payload.path || '')
+    if (!href) return null
+    if (payload.type === 'chat-file' && payload.sessionId) {
+      try {
+        const resolved = await window.electronAPI.resolveChatFile(props.projectId, payload.sessionId, href)
+        if (resolved?.type === 'asset') return resolved
+      } catch { /* 继续按本地路径解析 */ }
+    }
+    const base = String(payload.base || '')
+    if (base || payload.type !== 'chat-file') {
+      try {
+        const resolved = await window.electronAPI.resolveAssetPath(props.projectId, href, base)
+        if (resolved?.type === 'asset') return resolved
+      } catch { /* 可能是文件夹或不在项目内 */ }
+    }
+    const direct = await resolveInspectOrAsset(href, payload.name || '')
+    if (direct) return direct
+    if (!isAbsoluteLocalPath(stripFileUrl(href))) {
+      try {
+        const workspace = await window.electronAPI.getWorkspace(props.projectId)
+        for (const source of workspace.sources || []) {
+          if (source.kind !== 'directory') continue
+          const info = await inspectDroppedPath(href, source.path)
+          if (!info) continue
+          if (info.isDirectory) return { type: 'dir', path: info.path, name: info.name }
+          return await resolveInspectOrAsset(info.path, payload.name || '')
+        }
+      } catch { /* ignore */ }
+    }
+    return null
+  }
+  if (payload.path) return resolveInspectOrAsset(String(payload.path), payload.name || '')
+  return null
+}
+async function onWorkbenchDrop(event) {
+  if (!hasWorkbenchDrop(event)) return
+  event.preventDefault()
+  event.stopPropagation()
+  dropActive.value = false
+  notice.value = ''
+  const entries = []
+  const dropped = [...(event.dataTransfer?.files || [])]
+  if (dropped.length) {
+    const paths = dropped.map(file => window.electronAPI.getDroppedFilePath?.(file) || file.path || '').filter(Boolean)
+    const infos = await window.electronAPI.inspectLocalPaths(paths).catch(() => [])
+    for (const info of infos) {
+      if (info.isDirectory) {
+        entries.push({ type: 'dir', path: info.path, name: info.name })
+        continue
+      }
+      let entry = null
+      try {
+        const resolved = await window.electronAPI.resolveAssetPath(props.projectId, info.path)
+        if (resolved?.type === 'asset') entry = resolved
+      } catch { /* 不在项目来源内 */ }
+      entries.push(entry || { type: 'local', path: info.path, name: info.name })
+      if (entries.length >= MAX_WORKBENCH_FILES) break
+    }
+  } else {
+    let payload = null
+    try { payload = JSON.parse(event.dataTransfer.getData(WORKBENCH_DROP_MIME) || 'null') } catch { payload = null }
+    if (!payload) {
+      try {
+        const raw = JSON.parse(event.dataTransfer.getData('application/x-bong-local-asset') || 'null')
+        if (raw?.localPath) payload = { type: 'path', path: raw.localPath, name: raw.name || '' }
+      } catch { payload = null }
+    }
+    if (payload) {
+      const entry = await resolveDroppedEntry(payload)
+      if (entry) entries.push(entry)
+    }
+  }
+  if (!entries.length) return
+  let limited = false
+  for (const entry of entries) {
+    const result = await store.open(props.projectId, entry, paneScope.value)
+    if (result === 'limit') limited = true
+  }
+  if (limited) notice.value = `工作台最多同时打开 ${MAX_WORKBENCH_FILES} 个标签，请先关闭一个。`
+}
+
 onMounted(() => {
-  store.ensure(props.projectId).then(() => { if (paneScope.value === 'clone') store.ensureClone(props.projectId) }).catch(failure => { notice.value = errorMessage(failure) })
+  store.ensure(props.projectId).catch(failure => { notice.value = errorMessage(failure) })
   loadBrowserSettings()
   loadChromeState()
   unsubscribeBrowserState = window.electronAPI.browser.onState(onBrowserState)
@@ -728,7 +882,9 @@ watch(() => [activeFile.value?.key, activeFile.value?.type], () => {
 watch(activeFile, async file => {
   const token = ++pathToken.value
   resolvedPath.value = ''
-  if (!file || ['blank', 'web'].includes(file.type) || !window.electronAPI?.resolveWorkbenchFile) return
+  if (!file || ['blank', 'web'].includes(file.type)) return
+  if (file.type === 'local' || file.type === 'dir') { resolvedPath.value = file.path || ''; return }
+  if (!window.electronAPI?.resolveWorkbenchFile) return
   try {
     const ref = { type: file.type, assetId: file.assetId, itemId: file.itemId, attachmentId: file.attachmentId }
     const resolved = await window.electronAPI.resolveWorkbenchFile(props.projectId, ref)
@@ -738,7 +894,7 @@ watch(activeFile, async file => {
 </script>
 
 <template>
-  <div ref="workbenchRoot" class="bp-workbench wb-chrome" :class="{ 'is-auto-chrome': autoChrome, 'chrome-revealed': chromeRevealed }">
+  <div ref="workbenchRoot" class="bp-workbench wb-chrome" :class="{ 'is-auto-chrome': autoChrome, 'chrome-revealed': chromeRevealed, 'is-drop-target': dropActive }" @dragenter="onWorkbenchDragOver" @dragover="onWorkbenchDragOver" @dragleave="onWorkbenchDragLeave" @drop="onWorkbenchDrop">
     <div class="wb-chrome-head" @mouseenter="cancelHideChrome" @mouseleave="scheduleHideChrome" @focusin="cancelHideChrome" @focusout="scheduleHideChrome">
     <div class="wb-chrome-tabs">
       <div ref="tablistEl" class="wb-chrome-tablist" role="tablist" aria-label="工作台文件">
@@ -785,7 +941,7 @@ watch(activeFile, async file => {
       </div>
       <div class="wb-chrome-actions">
         <button v-if="activeFile?.type === 'web'" type="button" class="wb-chrome-icon" :disabled="savingLiterature" title="保存到文献库（⌘⇧S）" aria-label="保存到文献库" @click="openSavePopover" data-save-literature><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6H2v14a2 2 0 0 0 2 2h14v-2H4V6Zm16-4H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm-1 9h-4v4h-2v-4H9V9h4V5h2v4h4v2Z"/></svg></button>
-        <button type="button" class="wb-chrome-icon" title="在 Finder 中显示" aria-label="在 Finder 中显示" :disabled="!activeFile || !['asset', 'literature'].includes(activeFile.type)" @click="systemAction('reveal')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
+        <button type="button" class="wb-chrome-icon" title="在 Finder 中显示" aria-label="在 Finder 中显示" :disabled="!activeFile || !['asset', 'literature', 'local', 'dir'].includes(activeFile.type)" @click="systemAction('reveal')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
         <button type="button" class="wb-chrome-icon" :title="activeFile?.type === 'web' ? '在 Google Chrome 中打开' : '用系统应用打开'" :aria-label="activeFile?.type === 'web' ? '在 Google Chrome 中打开' : '用系统应用打开'" :disabled="!activeFile || activeFile.type === 'blank'" @click="systemAction('open')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 4h6v6M20 4l-8 8M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></button>
         <button type="button" class="wb-chrome-icon" title="浏览器设置" aria-label="浏览器设置" @click="openSettings('search')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.36.48.6.87.6H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg></button>
         <div class="wb-more-wrap">
@@ -898,6 +1054,15 @@ watch(activeFile, async file => {
         <WorkbenchPane :key="activeFile.key" :project-id="projectId" :file="activeFile" :pane-key="paneKey" chrome :reload-token="reloadTokens[activeFile.key] || 0" @close="closeFile" />
       </KeepAlive>
     </div>
+    <div v-if="dropActive" class="wb-drop-overlay" aria-hidden="true">
+      <div class="wb-drop-card">
+        <span class="wb-drop-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z"/><path d="M12 11v6m0 0-2.4-2.4M12 17l2.4-2.4"/></svg>
+        </span>
+        <strong>松开在工作台打开</strong>
+        <small>支持文件与文件夹</small>
+      </div>
+    </div>
 
     <PdfToolsDialog v-if="activeFile && ['asset', 'literature'].includes(activeFile.type)" ref="pdfTools" :project-id="projectId" :file-ref="activeFile.type === 'asset' ? { type: 'asset', assetId: activeFile.assetId } : { type: 'literature', itemId: activeFile.itemId, attachmentId: activeFile.attachmentId }" :name="activeFile.name" @saved="onPdfSaved" />
 
@@ -947,6 +1112,12 @@ watch(activeFile, async file => {
 <style scoped>
 .bp-workbench { position: relative; }
 .wb-chrome-head { display: flex; flex-direction: column; flex: none; min-width: 0; }
+.wb-drop-overlay { position: absolute; inset: 0; z-index: 80; display: grid; place-items: center; padding: 16px; border: 1px dashed color-mix(in srgb, var(--bm-accent-blue) 52%, transparent); border-radius: inherit; background: color-mix(in srgb, var(--bm-accent-blue) 9%, var(--bm-bg-card)); pointer-events: none; }
+.wb-drop-card { display: flex; flex-direction: column; align-items: center; gap: 4px; max-width: 240px; padding: 16px 20px; border: 1px solid color-mix(in srgb, var(--bm-accent-blue) 42%, var(--bm-border-default)); border-radius: 13px; background: var(--bm-bg-card); color: var(--bm-text-primary); text-align: center; box-shadow: var(--bm-shadow-md); }
+.wb-drop-icon { display: grid; place-items: center; width: 36px; height: 36px; margin-bottom: 2px; border-radius: 10px; background: color-mix(in srgb, var(--bm-accent-blue) 12%, var(--bm-bg-card)); color: var(--bm-accent-blue-hover); }
+.wb-drop-icon svg { width: 21px; height: 21px; }
+.wb-drop-card strong { font-size: 12.5px; font-weight: 600; line-height: 1.45; }
+.wb-drop-card small { color: var(--bm-text-tertiary); font-size: 10.5px; line-height: 1.4; }
 .bp-workbench.is-auto-chrome .wb-chrome-head {
   position: absolute; top: 0; left: 0; right: 0; z-index: 30;
   transform: translateY(-100%); opacity: 0; pointer-events: none;

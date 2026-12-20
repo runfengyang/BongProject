@@ -981,6 +981,22 @@ function onLiteratureTargetDrop(event, target) {
   updateLiteratureCollections(ids, [collection.id], 'add', `已将 ${ids.length} 篇文献加入「${collection.name}」`)
 }
 
+function menuOpenQuickClassify() {
+  const target = menu.value.item || selected.value
+  if (!target) return
+  const ids = normalizeLiteratureIds(menu.value.type === 'item' && !selectedIds.value.has(target.id) ? [target.id] : [...selectedIds.value])
+  const anchor = { x: menu.value.x, y: menu.value.y }
+  menu.value.visible = false
+  if (!ids.length) return
+  const width = 208
+  const height = Math.min(360, 76 + (collections.value.length + 1) * 30)
+  quickClassify.value = {
+    visible: true,
+    x: Math.max(8, Math.min(anchor.x, window.innerWidth - width - 8)),
+    y: Math.max(8, Math.min(anchor.y, window.innerHeight - height - 8)),
+    ids
+  }
+}
 function openQuickClassify(event, item = null) {
   const target = item || selected.value
   if (!target) return
@@ -1258,9 +1274,6 @@ onBeforeUnmount(() => {
                     <span class="bp-lit-title" :title="item.title">{{ item.title }}</span>
                     <button v-if="item.attachment_name" type="button" class="bp-lit-filetag bp-lit-filetag-btn" :title="`筛选附件类型：${attachmentExtension(item.attachment_name)}`" @click.stop="toggleAttachmentFilter(attachmentExtension(item.attachment_name))">{{ attachmentExtension(item.attachment_name) }}</button>
                     <span v-if="itemAttachments(item).length > 1" class="bp-lit-attach-count" :title="`${itemAttachments(item).length} 个附件`">{{ itemAttachments(item).length }}</span>
-                    <button type="button" class="bp-lit-quickclass-open" data-quick-classify title="快速分类" aria-label="快速分类" @click.stop="openQuickClassify($event, item)" @mousedown.stop>
-                      <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 11v6M9 14h6"/></svg>
-                    </button>
                   </div>
                 </th>
                 <td class="bp-lit-col-authors" :title="item.authors || '—'">{{ item.authors || '—' }}</td>
@@ -1373,10 +1386,13 @@ onBeforeUnmount(() => {
     <template v-if="menu.type === 'item'">
       <template v-if="selectedIds.size > 1">
         <div class="bp-lit-menu-caption">已选 {{ selectedIds.size }} 篇</div>
+        <button type="button" class="bp-overview-menu-item" @click="menuOpenQuickClassify">添加分类…</button>
         <button type="button" class="bp-overview-menu-item" @click="exportSelectedBib">导出所选 BibTeX</button>
         <button type="button" class="bp-overview-menu-item bp-danger-text" @click="removeSelected">删除所选文献</button>
       </template>
       <template v-else-if="menu.item">
+        <button type="button" class="bp-overview-menu-item" @click="menuOpenQuickClassify">添加分类…</button>
+        <div class="bp-overview-menu-divider"></div>
         <button v-if="itemAttachments(menu.item).length" type="button" class="bp-overview-menu-item" @click="menuOpenAttachment('open')">打开附件</button>
         <button v-if="itemAttachments(menu.item).length" type="button" class="bp-overview-menu-item" @click="menuOpenWorkbench">在工作台打开</button>
         <button v-if="itemHasPdf(menu.item)" type="button" class="bp-overview-menu-item" @click="menuOpenCloneWorkbench">在分身中打开</button>

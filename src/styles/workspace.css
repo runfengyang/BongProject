@@ -725,9 +725,6 @@ body .bp-cmenu.bp-cmenu.bp-nav-float-menu button > svg { width: 13px; height: 13
 .bp-lit-collection.drag-over .bp-lit-nav, .bp-lit-nav.drag-over { background: color-mix(in srgb, var(--bm-accent-blue) 14%, var(--bm-bg-card)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bm-accent-blue) 42%, transparent); color: var(--bm-accent-blue-hover); }
 .bp-lit-collection.drag-over .bp-lit-nav small, .bp-lit-nav.drag-over small { color: var(--bm-accent-blue-hover); }
 .bp-lit-table tbody tr.is-dragging { opacity: .5; }
-.bp-lit-title-line .bp-lit-quickclass-open { display: inline-grid; place-items: center; width: 17px; height: 17px; flex: none; margin-top: 1px; padding: 0; border: 0; border-radius: 3px; background: transparent; color: var(--bm-text-muted); opacity: .45; cursor: pointer; transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease; }
-.bp-lit-title-line .bp-lit-quickclass-open:hover, .bp-lit-title-line .bp-lit-quickclass-open:focus-visible { background: var(--bm-bg-active); color: var(--bm-accent-blue-hover); opacity: 1; }
-.bp-lit-table tbody tr:hover .bp-lit-title-line .bp-lit-quickclass-open, .bp-lit-table tbody tr.selected .bp-lit-title-line .bp-lit-quickclass-open, .bp-lit-table tbody tr.multi-selected .bp-lit-title-line .bp-lit-quickclass-open { opacity: .85; }
 .bp-lit-quickmenu { min-width: 208px; max-height: min(360px, calc(100vh - 16px)); overflow-y: auto; z-index: 1400; }
 .bp-lit-quickmenu .bp-lit-menu-caption { padding: 4px 8px 4px; }
 .bp-lit-quickmenu .bp-lit-quick-item { gap: 7px; }

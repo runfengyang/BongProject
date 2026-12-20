@@ -19,7 +19,8 @@ async function openExternal() {
   error.value = ''
   try {
     if (props.file.type === 'asset') await window.electronAPI.openAsset(props.projectId, props.file.assetId, 'open')
-    else await window.electronAPI.openLiteratureAttachment(props.projectId, props.file.itemId, 'open', props.file.attachmentId)
+    else if (props.file.type === 'literature') await window.electronAPI.openLiteratureAttachment(props.projectId, props.file.itemId, 'open', props.file.attachmentId)
+    else await window.electronAPI.openLocalPath(props.file.path)
   } catch (failure) {
     error.value = String(failure?.message || failure).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
   }

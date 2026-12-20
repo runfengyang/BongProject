@@ -1073,10 +1073,15 @@ function setupHandlers() {
     return { path: file.path, size: buffer.length }
   })
   receive('workbench:resolve', async (projectId, ref) => {
-    if (!ref || !['asset', 'literature'].includes(ref.type)) throw new Error('无效的文件引用')
-    const file = ref.type === 'asset'
-      ? await assetService.resolveAsset(projectId, ref.assetId)
-      : await literatureService.resolveAttachment(projectId, ref.itemId, ref.attachmentId)
+    if (!ref || !['asset', 'literature', 'local', 'dir'].includes(ref.type)) throw new Error('无效的文件引用')
+    let file
+    if (ref.type === 'asset') file = await assetService.resolveAsset(projectId, ref.assetId)
+    else if (ref.type === 'literature') file = await literatureService.resolveAttachment(projectId, ref.itemId, ref.attachmentId)
+    else {
+      const target = String(ref.path || '')
+      if (!target || !path.isAbsolute(target)) throw new Error('无效的文件路径')
+      file = { path: path.resolve(target), name: path.basename(target) }
+    }
     let exists = true
     try { await fs.promises.access(file.path) } catch { exists = false }
     return { path: file.path, name: file.name || path.basename(file.path), exists }
@@ -1228,10 +1233,21 @@ function setupHandlers() {
     }
   })
   receive('workbench:read', async (projectId, ref) => {
-    if (!ref || !['asset', 'literature'].includes(ref.type)) throw new Error('无效的文件引用')
-    const file = ref.type === 'asset'
-      ? await assetService.resolveAsset(projectId, ref.assetId)
-      : await literatureService.resolveAttachment(projectId, ref.itemId, ref.attachmentId)
+    if (!ref || !['asset', 'literature', 'local', 'dir'].includes(ref.type)) throw new Error('无效的文件引用')
+    if (ref.type === 'dir') {
+      const target = String(ref.path || '')
+      if (!target || !path.isAbsolute(target)) throw new Error('无效的文件夹路径')
+      const listing = await assetService.localDirectory(target)
+      return { type: 'dir', ...listing }
+    }
+    let file
+    if (ref.type === 'asset') file = await assetService.resolveAsset(projectId, ref.assetId)
+    else if (ref.type === 'literature') file = await literatureService.resolveAttachment(projectId, ref.itemId, ref.attachmentId)
+    else {
+      const target = String(ref.path || '')
+      if (!target || !path.isAbsolute(target)) throw new Error('无效的文件路径')
+      file = { path: path.resolve(target), name: path.basename(target) }
+    }
     const stat = await fs.promises.stat(file.path)
     if (stat.size > 100 * 1024 * 1024) throw new Error('文件超过 100MB，请在系统应用中打开')
     const ext = path.extname(file.path).toLowerCase()

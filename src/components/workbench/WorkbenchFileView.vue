@@ -7,8 +7,12 @@ import XlsxViewer from './XlsxViewer.vue'
 import PptxViewer from './PptxViewer.vue'
 import SheetViewer from './SheetViewer.vue'
 import { QUOTE_CHAT_EVENT, buildQuoteMessage, lineRangeFromText } from '../../utils/quote-to-chat.mjs'
+import { useWorkbenchStore } from '../../stores/workbench-store'
+import { dateTime, fileSize } from '../../stores/project-store'
 
 const props = defineProps({ projectId: { type: Number, required: true }, file: { type: Object, required: true }, paneKey: { type: String, default: 'main' }, reloadToken: { type: Number, default: 0 }, activationToken: { type: Number, default: 0 } })
+const store = useWorkbenchStore()
+const paneScope = computed(() => props.paneKey === 'clone' ? 'clone' : 'main')
 const loading = ref(true)
 const htmlSource = ref(false)
 const error = ref('')
@@ -26,7 +30,7 @@ async function load() {
   payload.value = null
   htmlSource.value = false
   try {
-    const result = await window.electronAPI.readWorkbenchFile(props.projectId, { type: props.file.type, assetId: props.file.assetId, itemId: props.file.itemId, attachmentId: props.file.attachmentId })
+    const result = await window.electronAPI.readWorkbenchFile(props.projectId, { type: props.file.type, assetId: props.file.assetId, itemId: props.file.itemId, attachmentId: props.file.attachmentId, path: props.file.path })
     if (current !== token) return
     payload.value = result
   } catch (failure) {
@@ -44,13 +48,36 @@ watch(() => [props.file?.key, props.file?.type], async () => {
   const current = ++pathToken
   resolvedPath.value = ''
   const file = props.file
-  if (!file || ['web', 'blank'].includes(file.type) || !window.electronAPI?.resolveWorkbenchFile) return
+  if (!file || ['web', 'blank'].includes(file.type)) return
+  if (file.type === 'local' || file.type === 'dir') { resolvedPath.value = file.path || ''; return }
+  if (!window.electronAPI?.resolveWorkbenchFile) return
   try {
     const ref = { type: file.type, assetId: file.assetId, itemId: file.itemId, attachmentId: file.attachmentId }
     const resolved = await window.electronAPI.resolveWorkbenchFile(props.projectId, ref)
     if (current === pathToken && resolved?.path) resolvedPath.value = resolved.path
   } catch { /* 来源暂不可用时退回文件名 */ }
 }, { immediate: true })
+
+async function openDirEntry(entry) {
+  if (!entry) return
+  if (entry.isDirectory) {
+    await store.open(props.projectId, { type: 'dir', path: entry.path, name: entry.name }, paneScope.value)
+    return
+  }
+  let file = null
+  try {
+    const resolved = await window.electronAPI.resolveAssetPath(props.projectId, entry.path)
+    if (resolved?.type === 'asset') file = resolved
+  } catch { /* 不在项目来源内的本地文件按本地文件打开 */ }
+  if (!file) file = { type: 'local', path: entry.path, name: entry.name }
+  await store.open(props.projectId, file, paneScope.value)
+}
+function dirEntryKind(entry) {
+  if (entry.isDirectory) return 'DIR'
+  const name = entry.name || ''
+  const index = name.lastIndexOf('.')
+  return index > 0 ? name.slice(index + 1).toUpperCase().slice(0, 4) : 'FILE'
+}
 const sourceLabel = computed(() => resolvedPath.value || props.file?.path || payload.value?.name || props.file?.name || '')
 
 const quoteMenu = ref({ visible: false, x: 0, y: 0 })
@@ -187,7 +214,22 @@ onBeforeUnmount(() => {
     <div v-if="loading" class="wb-viewer-status">正在读取文件…</div>
     <div v-else-if="error" class="wb-viewer-status wb-viewer-error">{{ error }}</div>
     <template v-else-if="payload">
-      <PdfViewer v-if="payload.type === 'pdf'" :data="payload.data" :activation-token="activationToken" :project-id="projectId" :file-path="file.path || payload.path || ''" @quote="quotePdfSelection" />
+      <div v-if="payload.type === 'dir'" class="wb-dir-view">
+        <header class="wb-dir-head">
+          <span class="wb-dir-title" :title="payload.path">{{ payload.name }}</span>
+          <span class="wb-dir-count">{{ payload.entries.length }} 项</span>
+        </header>
+        <p v-if="!payload.entries.length" class="wb-dir-empty">这个文件夹是空的</p>
+        <div v-else class="wb-dir-list" role="list">
+          <button v-for="entry in payload.entries" :key="entry.path" type="button" class="wb-dir-row" role="listitem" :title="entry.path" @click="openDirEntry(entry)">
+            <span class="wb-dir-icon" :class="{ folder: entry.isDirectory }" aria-hidden="true">{{ dirEntryKind(entry) }}</span>
+            <span class="wb-dir-name">{{ entry.name }}</span>
+            <span class="wb-dir-meta">{{ entry.isDirectory ? '—' : fileSize(Number(entry.size) || 0) }}</span>
+            <span class="wb-dir-meta">{{ entry.modifiedAt ? dateTime(entry.modifiedAt) : '—' }}</span>
+          </button>
+        </div>
+      </div>
+      <PdfViewer v-else-if="payload.type === 'pdf'" :data="payload.data" :activation-token="activationToken" :project-id="projectId" :file-path="file.path || payload.path || ''" @quote="quotePdfSelection" />
       <DocxViewer v-else-if="payload.type === 'docx'" :data="payload.data" :name="payload.name" :project-id="projectId" :file="file" :read-only="Boolean(payload.legacy)" />
       <XlsxViewer v-else-if="payload.type === 'xlsx'" :data="payload.data" :name="payload.name" :project-id="projectId" :file="file" />
       <PptxViewer v-else-if="payload.type === 'pptx'" :data="payload.data" :name="payload.name" :project-id="projectId" :file="file" />
@@ -223,6 +265,18 @@ onBeforeUnmount(() => {
 .wb-image img { display: block; max-width: 100%; max-height: 100%; object-fit: contain; box-shadow: 0 2px 9px rgba(45, 48, 42, .12); }
 .wb-text { height: 100%; overflow: auto; background: #fcfcf9; }
 .wb-text pre { margin: 0; padding: 12px 14px; color: #3d4e44; font: 11px/1.7 var(--bm-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; }
+.wb-dir-view { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bm-bg-card); }
+.wb-dir-head { display: flex; align-items: baseline; gap: 8px; flex: none; padding: 10px 14px 8px; border-bottom: 1px solid var(--bm-border-subtle); }
+.wb-dir-title { min-width: 0; overflow: hidden; color: var(--bm-text-primary); font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.wb-dir-count { flex: none; color: var(--bm-text-muted); font-size: 11px; }
+.wb-dir-empty { margin: 24px 0; color: var(--bm-text-muted); font-size: 12px; text-align: center; }
+.wb-dir-list { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 6px 10px; }
+.wb-dir-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) 76px 118px; align-items: center; gap: 8px; width: 100%; padding: 5px 8px; border: 0; border-radius: 5px; background: transparent; text-align: left; }
+.wb-dir-row:hover, .wb-dir-row:focus-visible { background: var(--bm-bg-hover); }
+.wb-dir-icon { display: grid; place-items: center; width: 30px; height: 18px; border-radius: 3px; background: var(--bm-bg-hover); color: var(--bm-text-secondary); font: 650 7px/1 var(--bm-font-data); letter-spacing: .02em; }
+.wb-dir-icon.folder { background: color-mix(in srgb, #b7791f 14%, var(--bm-bg-card)); color: #8a5a12; }
+.wb-dir-name { min-width: 0; overflow: hidden; color: var(--bm-text-primary); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
+.wb-dir-meta { overflow: hidden; color: var(--bm-text-muted); font: 10.5px var(--bm-font-data); text-overflow: ellipsis; white-space: nowrap; }
 .wb-unsupported { display: grid; justify-items: center; align-content: center; gap: 5px; height: 100%; color: var(--bm-text-secondary); text-align: center; font-size: 12px; }
 .wb-unsupported strong { color: var(--bm-text-primary); font-size: 15px; }
 .wb-quote-notice { position: fixed; left: 50%; bottom: 28px; z-index: 1301; transform: translateX(-50%); padding: 8px 14px; border-radius: 999px; background: color-mix(in srgb, var(--bm-text-primary) 88%, transparent); color: #fff; font: 12px var(--bm-font-ui); box-shadow: 0 8px 22px rgb(0 0 0 / .18); }

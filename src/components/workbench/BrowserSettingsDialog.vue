@@ -194,7 +194,7 @@ defineExpose({ show, hide })
             </div>
           </div>
           <div v-else-if="profileRestricted" class="bs-restricted">
-            <p><strong>无法直接读取 Chrome 配置目录</strong><br>macOS 不允许其他应用直接访问 Chrome 数据，重新构建过的 App 也需要重新授权。请使用下方「手动选择」，选中后即可导入收藏夹，不需要额外权限。</p>
+            <p>在 Chrome 中按 ⌘+Option+B 打开书签管理器，点击右上角「三点」→「导出书签」，保存为 .html 文件。</p>
           </div>
           <template v-else>
             <p v-if="!profiles.length" class="bs-empty">没有找到 Chrome 配置。请确认已安装 Google Chrome 并至少创建过一个配置文件。</p>
@@ -220,7 +220,7 @@ defineExpose({ show, hide })
           </template>
           <div v-if="!profiles.length || profileRestricted" class="bs-manual">
             <button type="button" class="bm-btn bm-btn-primary" :disabled="picking" @click="pickBookmarks">{{ picking ? '选择中…' : '选择 Bookmarks 或书签 HTML' }}</button>
-            <p class="bs-hint">如何导出：Chrome 打开「书签管理器（⌘⌥B）→ 右上角 ⋮ → 导出书签」，保存为 HTML 后在这里选择即可；也可以直接选择 Chrome 配置目录里的 Bookmarks 文件。整个导入不需要完全磁盘访问权限。</p>
+            <p class="bs-hint">选择刚才导出的 .html 文件（或 Chrome 配置目录里的 Bookmarks 文件）即可导入。</p>
           </div>
           <div v-else class="bs-manual is-secondary">
             <button type="button" class="bm-btn bm-btn-ghost" :disabled="picking" @click="pickBookmarks">{{ picking ? '选择中…' : '手动选择 Bookmarks 或书签 HTML' }}</button>
