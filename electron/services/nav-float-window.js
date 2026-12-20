@@ -1,11 +1,13 @@
-const { BrowserWindow, ipcMain } = require('electron')
+const { BrowserWindow, ipcMain, screen } = require('electron')
 const fs = require('node:fs')
 const path = require('node:path')
 
 const MARGIN = 4
 const DEFAULT_WIDTH = 68
 const DEFAULT_HEIGHT = 58
-const CHANNELS = ['nav-float:resize', 'nav-float:dragMove', 'nav-float:dragEnd', 'nav-float:click', 'nav-float:contextmenu']
+// focusable: false 的透明子窗口在 macOS 上收不到 mousemove，CSS :hover 不会随光标更新；
+// 菜单打开期间改由主进程轮询屏幕光标位置，把命中的菜单项序号发给子窗口高亮。
+const HOVER_POLL_MS = 30
 
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value))
 
@@ -15,6 +17,10 @@ class NavFloatWindow {
   constructor({ mainWindow, userDataDir, htmlPath, preloadPath }) {
     this.menuOpen = false
     this.menuSize = null
+    this.menuItems = []
+    this.menuOrigin = { x: 0, y: 0 }
+    this.hoverIndex = -2
+    this.hoverTimer = null
     this.buttonBounds = null
     this.mainWindow = mainWindow
     this.file = path.join(userDataDir, 'nav-float.json')
@@ -115,40 +121,102 @@ class NavFloatWindow {
     for (const [channel, handler] of Object.entries(this.handlers)) ipcMain.on(channel, handler)
   }
 
-  // 右键菜单渲染在同一透明子窗口里（DOM 菜单，样式与原来的 .bp-cmenu 一致），
-  // 菜单打开时子窗口临时改成菜单大小并移到按钮旁，关闭后恢复按钮大小。
+  // 右键菜单渲染在同一透明子窗口里（DOM 菜单，样式与原来的 .bp-cmenu 一致）。
+  // 菜单打开时按钮保持可见：窗口临时扩大到「按钮 + 菜单」的并集，再把各自的偏移发给子窗口。
   openMenu(size) {
     const win = this.win
     const main = this.mainWindow
     if (!win || win.isDestroyed() || !main || main.isDestroyed() || !this.loaded) return
-    const width = Math.max(80, Math.round(Number(size?.width) || 160))
-    const height = Math.max(24, Math.round(Number(size?.height) || 72))
-    const bounds = win.getBounds()
-    if (!this.menuOpen) this.buttonBounds = { ...bounds }
+    const menuWidth = Math.max(80, Math.round(Number(size?.width) || 128))
+    const menuHeight = Math.max(24, Math.round(Number(size?.height) || 40))
+    if (!this.menuOpen) this.buttonBounds = { ...win.getBounds() }
+    const button = this.buttonBounds
+    if (!button) return
     const content = main.getContentBounds()
-    const anchor = this.buttonBounds || bounds
-    const pad = 8
-    const shadow = 16
-    let x = Math.round(anchor.x + anchor.width - 14 - shadow)
-    let y = Math.round(anchor.y + anchor.height - 4 - shadow)
-    if (x + width > content.x + content.width - pad) x = Math.round(anchor.x + anchor.width - width + shadow + 6)
-    if (y + height > content.y + content.height - pad) y = Math.round(anchor.y - height + 4 + shadow)
-    x = Math.round(clamp(x, content.x + pad, Math.max(content.x + pad, content.x + content.width - width - pad)))
-    y = Math.round(clamp(y, content.y + pad, Math.max(content.y + pad, content.y + content.height - height - pad)))
+    const pad = 20
+    const inset = 10
+    const vis = { x: button.x + inset, y: button.y + inset, w: button.width - inset * 2, h: button.height - inset * 2 }
+    let menuX = vis.x + vis.w - 14
+    let menuY = vis.y + vis.h - 6
+    menuX = Math.round(clamp(menuX, content.x + pad, Math.max(content.x + pad, content.x + content.width - menuWidth - pad)))
+    menuY = Math.round(clamp(menuY, content.y + pad, Math.max(content.y + pad, content.y + content.height - menuHeight - pad)))
+    const left = Math.round(Math.min(vis.x, menuX) - pad)
+    const top = Math.round(Math.min(vis.y, menuY) - pad)
+    const right = Math.round(Math.max(vis.x + vis.w, menuX + menuWidth) + pad)
+    const bottom = Math.round(Math.max(vis.y + vis.h, menuY + menuHeight) + pad)
+    const width = right - left
+    const height = bottom - top
     this.menuOpen = true
     this.menuSize = { width, height }
-    win.setBounds({ x, y, width, height })
+    this.menuOrigin = { x: Math.round(menuX - left), y: Math.round(menuY - top) }
+    this.menuItems = Array.isArray(size?.items)
+      ? size.items.map(item => ({
+        x: Number(item?.x) || 0,
+        y: Number(item?.y) || 0,
+        w: Number(item?.w) || 0,
+        h: Number(item?.h) || 0
+      }))
+      : []
+    this.hoverIndex = -2
+    win.setBounds({ x: left, y: top, width, height })
+    win.webContents.send('nav-float:menuLayout', {
+      open: true,
+      width,
+      height,
+      button: { x: Math.round(vis.x - left), y: Math.round(vis.y - top) },
+      menu: this.menuOrigin
+    })
+    this.startHoverTracking()
+  }
+
+  startHoverTracking() {
+    if (this.hoverTimer) return
+    this.hoverTimer = setInterval(() => this.pollHover(), HOVER_POLL_MS)
+  }
+
+  stopHoverTracking() {
+    if (!this.hoverTimer) return
+    clearInterval(this.hoverTimer)
+    this.hoverTimer = null
+  }
+
+  pollHover() {
+    const win = this.win
+    if (!this.menuOpen || !win || win.isDestroyed()) {
+      this.stopHoverTracking()
+      return
+    }
+    const point = screen.getCursorScreenPoint()
+    const bounds = win.getBounds()
+    const x = point.x - bounds.x - this.menuOrigin.x
+    const y = point.y - bounds.y - this.menuOrigin.y
+    let index = -1
+    for (let i = 0; i < this.menuItems.length; i++) {
+      const item = this.menuItems[i]
+      if (x >= item.x && x < item.x + item.w && y >= item.y && y < item.y + item.h) {
+        index = i
+        break
+      }
+    }
+    if (index === this.hoverIndex) return
+    this.hoverIndex = index
+    if (this.loaded) win.webContents.send('nav-float:hover', { index })
   }
 
   closeMenu() {
     if (!this.menuOpen) return
     this.menuOpen = false
     this.menuSize = null
-    this.buttonBounds = null
+    this.menuItems = []
+    this.hoverIndex = -2
+    this.stopHoverTracking()
     const win = this.win
+    const button = this.buttonBounds
+    this.buttonBounds = null
     if (win && !win.isDestroyed()) {
-      if (this.loaded) win.webContents.send('nav-float:menuMode', { open: false })
-      this.layout()
+      if (this.loaded) win.webContents.send('nav-float:menuLayout', { open: false })
+      if (button) win.setBounds(button)
+      else this.layout()
     }
   }
 
@@ -237,9 +305,9 @@ class NavFloatWindow {
 
   show() {
     if (!this.state.visible) return
-    if (this.menuOpen) this.closeMenu()
     const win = this.ensureWindow()
     if (!win || !this.loaded) return
+    if (this.menuOpen) return
     this.layout()
     if (!win.isVisible()) win.showInactive()
   }
@@ -255,17 +323,18 @@ class NavFloatWindow {
     if (typeof patch.title === 'string') next.title = patch.title
     if (Array.isArray(patch.menu)) next.menu = patch.menu
     this.state = next
-    if (this.menuOpen && this.loaded && this.win && !this.win.isDestroyed()) this.win.webContents.send('nav-float:menuMode', { open: true })
     if (next.visible) {
       if (!this.win || this.win.isDestroyed()) this.ensureWindow()
       if (this.loaded) this.show()
     } else if (this.win && !this.win.isDestroyed() && this.win.isVisible()) {
+      this.closeMenu()
       this.win.hide()
     }
     this.pushState()
   }
 
   destroy() {
+    this.stopHoverTracking()
     const main = this.mainWindow
     if (main && !main.isDestroyed()) {
       main.removeListener('resize', this.layoutListener)

@@ -216,7 +216,7 @@ watch(navbarOpen, open => {
   document.body.classList.toggle('bp-navbar-open', open)
   window.dispatchEvent(new CustomEvent('bp:navbar', { detail: { open } }))
 }, { immediate: true })
-// 浮动按钮右键菜单由主进程用原生 Menu 弹出（DOM 菜单会被原生网页视图盖住）。
+// 浮动按钮右键菜单在独立透明子窗口内用 DOM 渲染（普通 DOM 菜单会被原生网页视图盖住，原生 Menu 样式又对不上）。
 const navFloatMenuModel = computed(() => {
   const items = [{ action: 'home', label: '项目概况' }]
   for (const item of navFloatRecent.value) items.push({ action: 'recent', label: item.projectName, projectId: item.projectId, section: item.section || 'assets' })

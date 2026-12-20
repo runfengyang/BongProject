@@ -5,6 +5,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <style>
   html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
+  #wrap { position: absolute; left: 0; top: 0; }
   body { -webkit-user-select: none; user-select: none; }
   #wrap { display: inline-flex; padding: 10px; }
   .bp-nav-float { position: relative; display: inline-flex; align-items: center; gap: 7px; height: 38px; padding: 0 10px; border: 1px solid #c3c3bd; border-radius: 11px; background: linear-gradient(180deg, #f0f0ed, #e6e6e2 48%, #dddddb); color: #3f3f3a; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', 'Helvetica Neue', Arial, sans-serif; font-size: 14px; box-shadow: 0 1px 2px rgba(35, 33, 27, .13), 0 4px 12px -5px rgba(35, 33, 27, .30), inset 0 1px 0 rgba(255, 255, 255, .72); backdrop-filter: blur(14px) saturate(1.1); -webkit-backdrop-filter: blur(14px) saturate(1.1); cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease; }
@@ -44,20 +45,22 @@
     --bm-bg-card: #ffffff;
     --bm-bg-hover: #efedea;
   }
-  #menu { position: fixed; left: 16px; top: 16px; z-index: 10; }
+  #menu { position: fixed; left: 0; top: 0; z-index: 10; }
   #menu[hidden] { display: none !important; }
-  .bp-overview-menu { padding: 5px; border: 1px solid rgb(0 0 0 / .08); border-radius: 10px; background: rgb(250 250 252 / .97); box-shadow: 0 12px 32px rgb(0 0 0 / .18), 0 1px 3px rgb(0 0 0 / .08); animation: bp-overview-menu-in 120ms cubic-bezier(.22, 1, .36, 1); }
+  .bp-overview-menu { padding: 5px; border: 1px solid rgb(0 0 0 / .08); border-radius: 10px; background: rgb(250 250 252 / .97); }
   .bp-overview-menu-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 9px; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-primary); font-size: 12px; font-family: var(--bm-font-ui); line-height: 1.35; text-align: left; cursor: default; }
   .bp-overview-menu-item svg { width: 14px; height: 14px; flex: none; color: var(--bm-text-tertiary); }
   .bp-overview-menu-item:hover { background: var(--bm-bg-hover); }
   .bp-overview-menu-divider { height: 1px; margin: 4px 7px; background: rgb(0 0 0 / .08); }
   @keyframes bp-overview-menu-in { from { opacity: 0; transform: scale(.97) translateY(-3px); } to { opacity: 1; transform: none; } }
-  .bp-cmenu { width: max-content; max-width: min(300px, calc(100vw - 16px)); min-width: 172px; padding: 4px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 7%, transparent); border-radius: 14px; background: color-mix(in srgb, var(--bm-bg-card) 93%, transparent); color: var(--bm-text-primary); font-family: var(--bm-font-ui); box-shadow: 0 0 0 .5px rgb(0 0 0 / .04), 0 2px 8px rgb(0 0 0 / .05), 0 14px 34px rgb(0 0 0 / .13), 0 34px 68px -26px rgb(0 0 0 / .2); animation: bp-cmenu-in 140ms cubic-bezier(.22, 1, .36, 1); transform-origin: top left; }
+  .bp-cmenu { width: max-content; max-width: 300px; min-width: 172px; padding: 4px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 7%, transparent); border-radius: 14px; background: color-mix(in srgb, var(--bm-bg-card) 96%, transparent); color: var(--bm-text-primary); font-family: var(--bm-font-ui); box-shadow: 0 1px 3px rgb(0 0 0 / .10), 0 4px 12px -2px rgb(0 0 0 / .16); }
   @keyframes bp-cmenu-in { from { opacity: 0; transform: scale(.96) translateY(-2px); } to { opacity: 1; transform: none; } }
   .bp-cmenu .bp-overview-menu-item,
   .bp-cmenu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 29px; padding: 3px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-primary); font-family: var(--bm-font-ui); font-size: 13px; font-weight: 400; line-height: 1.35; letter-spacing: -.004em; text-align: left; white-space: nowrap; cursor: default; }
   .bp-cmenu .bp-overview-menu-item:hover,
-  .bp-cmenu button:hover { background: color-mix(in srgb, var(--bm-text-primary) 6%, transparent); }
+  .bp-cmenu .bp-overview-menu-item.is-hover,
+  .bp-cmenu button:hover,
+  .bp-cmenu button.is-hover { background: color-mix(in srgb, var(--bm-text-primary) 8%, transparent); }
   .bp-cmenu .bp-overview-menu-item > svg,
   .bp-cmenu button > svg { width: 15px; height: 15px; flex: none; color: color-mix(in srgb, var(--bm-text-primary) 48%, transparent); stroke-width: 1.7; }
   .bp-cmenu .bp-overview-menu-divider { display: block; height: 1px; margin: 3px 5px; border: 0; background: color-mix(in srgb, var(--bm-text-primary) 9%, transparent); }
@@ -70,7 +73,6 @@
   .bp-nav-float-menu-meta.is-running { color: #2e6e8e; }
   .bp-nav-float-menu-meta.is-error { color: #b13f37; }
   .bp-nav-float-menu-meta.is-done { color: #1b5aa5; }
-  body.menu-mode #wrap { display: none; }
 </style>
 </head>
 <body>
@@ -151,6 +153,12 @@
   const HOME_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4" width="7" height="7" rx="1.6"/><rect x="13.5" y="4" width="7" height="7" rx="1.6"/><rect x="3.5" y="13" width="7" height="7" rx="1.6"/><rect x="13.5" y="13" width="7" height="7" rx="1.6"/></svg>'
   let currentState = {}
   let menuMode = false
+  let hoverIndex = -1
+
+  function applyHover() {
+    const buttons = menuEl.querySelectorAll('button')
+    buttons.forEach((button, index) => button.classList.toggle('is-hover', index === hoverIndex))
+  }
 
   function renderMenu(state) {
     const items = Array.isArray(state.menu) ? state.menu : []
@@ -191,24 +199,38 @@
       })
       menuEl.appendChild(button)
     }
+    applyHover()
+  }
+
+  let measureFrame = 0
+  function measureAndOpenMenu() {
+    if (!menuMode) return
+    cancelAnimationFrame(measureFrame)
+    measureFrame = requestAnimationFrame(() => {
+      if (!menuMode) return
+      const rect = menuEl.getBoundingClientRect()
+      const items = [...menuEl.querySelectorAll('button')].map(button => {
+        const item = button.getBoundingClientRect()
+        return { x: item.left - rect.left, y: item.top - rect.top, w: item.width, h: item.height }
+      })
+      api.menuOpen({ width: Math.ceil(rect.width), height: Math.ceil(rect.height), items })
+    })
   }
 
   function enterMenu() {
-    if (!menuMode) {
-      menuMode = true
-      document.body.classList.add('menu-mode')
-      menuEl.hidden = false
-      renderMenu(currentState)
-    }
-    requestAnimationFrame(() => {
-      const rect = menuEl.getBoundingClientRect()
-      api.menuOpen({ width: Math.ceil(rect.width) + 32, height: Math.ceil(rect.height) + 32 })
-    })
+    menuMode = true
+    menuEl.hidden = false
+    renderMenu(currentState)
+    measureAndOpenMenu()
   }
 
   function leaveMenu() {
     menuMode = false
-    document.body.classList.remove('menu-mode')
+    hoverIndex = -1
+    wrap.style.left = '0px'
+    wrap.style.top = '0px'
+    menuEl.style.left = '0px'
+    menuEl.style.top = '0px'
     menuEl.hidden = true
     menuEl.textContent = ''
     lastWidth = 0
@@ -218,7 +240,22 @@
 
   api.onMenuMode(payload => {
     if (payload.open) enterMenu()
-    else leaveMenu()
+  })
+
+  api.onHover?.(payload => {
+    hoverIndex = Number.isInteger(payload.index) ? payload.index : -1
+    applyHover()
+  })
+
+  api.onMenuLayout(payload => {
+    if (!payload.open) { leaveMenu(); return }
+    menuMode = true
+    wrap.style.left = `${Math.round(Number(payload.button?.x) || 0) - 10}px`
+    wrap.style.top = `${Math.round(Number(payload.button?.y) || 0) - 10}px`
+    menuEl.style.left = `${Math.round(Number(payload.menu?.x) || 0)}px`
+    menuEl.style.top = `${Math.round(Number(payload.menu?.y) || 0)}px`
+    menuEl.hidden = false
+    renderMenu(currentState)
   })
 
   const baseApplyState = applyState
@@ -227,10 +264,7 @@
     baseApplyState(state)
     if (menuMode) {
       renderMenu(state)
-      requestAnimationFrame(() => {
-        const rect = menuEl.getBoundingClientRect()
-        api.menuOpen({ width: Math.ceil(rect.width) + 32, height: Math.ceil(rect.height) + 32 })
-      })
+      measureAndOpenMenu()
     }
   }
   api.onState(applyState)

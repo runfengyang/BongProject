@@ -17,5 +17,15 @@ contextBridge.exposeInMainWorld('navFloat', {
     const listener = (_event, payload) => callback(payload || {})
     ipcRenderer.on('nav-float:menuMode', listener)
     return () => ipcRenderer.removeListener('nav-float:menuMode', listener)
+  },
+  onMenuLayout: callback => {
+    const listener = (_event, payload) => callback(payload || {})
+    ipcRenderer.on('nav-float:menuLayout', listener)
+    return () => ipcRenderer.removeListener('nav-float:menuLayout', listener)
+  },
+  onHover: callback => {
+    const listener = (_event, payload) => callback(payload || {})
+    ipcRenderer.on('nav-float:hover', listener)
+    return () => ipcRenderer.removeListener('nav-float:hover', listener)
   }
 })
