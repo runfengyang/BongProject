@@ -15,6 +15,8 @@ BongProject is a local-first Electron + Vue 3 (Vite, Pinia, better-sqlite3) work
 
 Keep the installed personal app and the release artifact separate. Never replace `/Applications/BongProject.app` with the release zip unless intentionally testing the public build; the personal app is built from the same source with the full feature set and included runtimes.
 
+Important: `npm run build:release:mac` leaves `dist/` compiled with `VITE_BONGPROJECT_OPENCODE_ONLY=1` (OpenCode-only renderer). Before building the personal `--mac dir` app after a release build, always re-run plain `npm run build:vite` (without the env flag); otherwise the "personal" app ships the release renderer (no Kimi UI / mode switch). Check `dist/renderer/assets/index-*.js` contains `KimiSettingsDialog-` in its `__vite__mapDeps` list to confirm a personal renderer build.
+
 ### How the release gate works
 
 - Renderer: `src/utils/release-mode.js` exports `OPENCODE_ONLY = import.meta.env.VITE_BONGPROJECT_OPENCODE_ONLY === '1'`. Vite inlines this at build time. It is used in:
