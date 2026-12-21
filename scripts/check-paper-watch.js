@@ -58,6 +58,25 @@ function call(cmd, args = {}) {
   assert.equal(restored.result.find(item => item.code === 'JASA').enabled, true)
   const missing = await call('set_journal_enabled', { code: 'NOPE', enabled: true })
   assert.match(missing.error, /未找到期刊/)
+  const batchOff = await call('set_journals_enabled', { codes: ['JASA', 'AOS', 'JECO', 'JBES'], enabled: false })
+  for (const code of ['JASA', 'AOS', 'JECO', 'JBES']) {
+    assert.equal(batchOff.result.find(item => item.code === code).enabled, false, code)
+  }
+  assert.equal(batchOff.result.find(item => item.code === 'JF').enabled, true)
+  const batchStats = await call('library_stats')
+  assert.deepEqual(
+    batchStats.result.by_journal
+      .filter(item => item.field === 'Econometrics' && item.enabled)
+      .map(item => item.code)
+      .sort(),
+    ['ECOTH', 'JAE'],
+  )
+  const batchOn = await call('set_journals_enabled', { codes: ['JASA', 'AOS', 'JECO', 'JBES'], enabled: true })
+  for (const code of ['JASA', 'AOS', 'JECO', 'JBES']) {
+    assert.equal(batchOn.result.find(item => item.code === code).enabled, true, code)
+  }
+  const emptyBatch = await call('set_journals_enabled', { codes: [], enabled: true })
+  assert.match(emptyBatch.error, /没有指定期刊/)
   const unknown = await call('does_not_exist')
   assert.match(unknown.error, /未知命令/)
   console.log('paper watch check passed')

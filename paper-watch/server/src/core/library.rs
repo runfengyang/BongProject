@@ -205,13 +205,24 @@ fn enabled_journal_table(conn: &Connection) -> Result<Vec<(String, String, Strin
 }
 
 pub fn set_journal_enabled(conn: &Connection, code: &str, enabled: bool) -> Result<()> {
-    let changed = conn.execute(
-        "UPDATE journals SET enabled = ? WHERE code = ?",
-        params![enabled as i64, code],
-    )?;
-    if changed == 0 {
-        bail!("未找到期刊 {code}");
+    set_journals_enabled(conn, &[code.to_string()], enabled)
+}
+
+pub fn set_journals_enabled(conn: &Connection, codes: &[String], enabled: bool) -> Result<()> {
+    if codes.is_empty() {
+        bail!("没有指定期刊");
     }
+    let tx = conn.unchecked_transaction()?;
+    for code in codes {
+        let changed = tx.execute(
+            "UPDATE journals SET enabled = ? WHERE code = ?",
+            params![enabled as i64, code],
+        )?;
+        if changed == 0 {
+            bail!("未找到期刊 {code}");
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 

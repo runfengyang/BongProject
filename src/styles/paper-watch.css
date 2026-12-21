@@ -1187,6 +1187,15 @@
 .pw-res-save {
   flex: none;
   margin-top: -1px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+
+.pw-res:hover .pw-res-save,
+.pw-res:focus-within .pw-res-save {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .pw-res-sub {
@@ -2605,6 +2614,16 @@ textarea.pw-inp {
 }
 
 /* ── modal ─────────────────────────────────────────────── */
+.pw-modal-tx-enter-active,
+.pw-modal-tx-leave-active {
+  transition: opacity 0.14s ease;
+}
+
+.pw-modal-tx-enter-from,
+.pw-modal-tx-leave-to {
+  opacity: 0;
+}
+
 .pw-modal-layer {
   position: fixed;
   inset: 0;
@@ -2737,6 +2756,11 @@ textarea.pw-inp {
   font-size: 11.5px;
   color: var(--pw-ink-5);
   font-variant-numeric: tabular-nums;
+}
+
+.pw-jm-group-btn {
+  margin-left: 4px;
+  font-size: 12px;
 }
 
 .pw-jm-list {

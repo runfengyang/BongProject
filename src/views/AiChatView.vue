@@ -3428,9 +3428,9 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat-row.active .bp-chat-card { color: var(--bm-text-primary); }
 .bp-chat-card strong { min-width: 0; overflow: hidden; color: #1d1d1f; font-size: 14.5px; font-weight: 600; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
 .bp-chat-row.active strong { color: var(--bm-text-primary); font-weight: 650; }
-.bp-chat-pin { display: inline-flex; align-items: center; margin-right: 4px; color: var(--bm-text-secondary); vertical-align: -3.5px; }
+.bp-chat-pin { display: inline-flex; align-items: center; margin-right: 4px; color: var(--bm-text-secondary); vertical-align: -4.2px; }
 .bp-chat-row.active .bp-chat-pin { color: var(--bm-text-primary); }
-.bp-chat-pin svg { width: 14px; height: 14px; display: block; }
+.bp-chat-pin svg { width: 16.8px; height: 16.8px; display: block; }
 .bp-chat-emoji { display: inline-block; width: 17px; height: 17px; margin-right: 5px; vertical-align: -3px; object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; }
 .bp-chat-head-emoji { display: inline-block; width: 18px; height: 18px; margin-right: 6px; vertical-align: -3.5px; object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; }
 .bp-chat-quick-emoji { width: 15px; height: 15px; flex: none; object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; }

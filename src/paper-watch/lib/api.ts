@@ -63,6 +63,8 @@ export const api = {
   journalOverview: () => invoke<JournalOverview[]>('journal_overview'),
   setJournalEnabled: (code: string, enabled: boolean) =>
     invoke<JournalOverview[]>('set_journal_enabled', { code, enabled }),
+  setJournalsEnabled: (codes: string[], enabled: boolean) =>
+    invoke<JournalOverview[]>('set_journals_enabled', { codes, enabled }),
   listLibrary: (filter: LibraryFilter) => invoke<LibraryPage>('list_library', { filter }),
   getLibraryPaper: (id: string) => invoke<LibraryDetail | null>('get_library_paper', { id }),
   listLibraryAuthors: (filter: { query?: string; page?: number; page_size?: number }) =>
