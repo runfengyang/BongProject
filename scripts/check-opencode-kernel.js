@@ -181,6 +181,11 @@ async function main() {
     assert.equal(tool.outcome, 'completed')
     assert.ok(String(tool.output || '').includes('mock-hello'))
     assert.ok(items.some(item => item.type === 'assistant_message' && item.text.includes('Mock answer done.')))
+    const liveTextIds = new Set(events
+      .filter(event => event.sessionId === session.id && (event.frame.type === 'item.started' || event.frame.type === 'item.ended') && event.frame.item?.type === 'assistant_message')
+      .map(event => event.frame.item.item_id))
+    const historyTextIds = items.filter(item => item.type === 'assistant_message').map(item => item.item_id)
+    assert.ok(historyTextIds.length > 0 && historyTextIds.every(id => liveTextIds.has(id)), `history assistant item ids should match live item ids (${historyTextIds.join(',')} vs ${[...liveTextIds].join(',')})`)
 
     const sync = await service.getSessionSync(session.id)
     assert.ok(sync.messages.some(message => message.role === 'assistant' && message.content.includes('Mock answer done.')))

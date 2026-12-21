@@ -2539,23 +2539,28 @@ class OpenCodeKernelService {
         const turn = ensureTurn(message)
         const created = Number(message.time?.created) || turn.started_at || Date.now()
         const content = Array.isArray(message.content) ? message.content : []
-        content.forEach((part, index) => {
+        // 实时事件里的 item_id 用同类型序号（text/reasoning 各自从 0 计数），历史转换必须用同一套编号，
+        // 否则订阅中途刷新时同一段话会以 index 编号和 ordinal 编号各出现一次（重复语句）。
+        const typeOrdinals = { text: 0, reasoning: 0 }
+        content.forEach(part => {
           if (!part) return
           if (part.type === 'text') {
+            const ordinal = typeOrdinals.text++
             if (!String(part.text || '').trim()) return
             turn.items.push({
-              item_id: `${message.id}:text:${index}`,
+              item_id: `${message.id}:text:${ordinal}`,
               type: 'assistant_message',
               text: String(part.text || ''),
               created_at: created,
               step_index: 0
             })
           } else if (part.type === 'reasoning') {
+            const ordinal = typeOrdinals.reasoning++
             if (!String(part.text || '').trim()) return
             const start = Number(part.time?.created) || created
             const end = Number(part.time?.completed) || Number(message.time?.completed) || 0
             turn.items.push({
-              item_id: `${message.id}:reasoning:${index}`,
+              item_id: `${message.id}:reasoning:${ordinal}`,
               type: 'reasoning',
               text: String(part.text || ''),
               started_at: start,
