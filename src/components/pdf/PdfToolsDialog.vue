@@ -124,9 +124,8 @@ defineExpose({ open, close: requestClose })
 </template>
 
 <style scoped>
-.pdf-darkline { position: fixed; inset: 0; width: 100vw; max-width: none; height: 100vh; max-height: none; margin: 0; padding: 0; border: 0; border-radius: 0; box-shadow: none; transform: none; animation: none; overflow: hidden; }
+.pdf-darkline { width: min(1280px, calc(100vw - 28px)); max-width: none; height: min(860px, calc(100vh - 28px)); max-height: calc(100vh - 28px); padding: 0; border-radius: var(--bm-radius-md); overflow: hidden; }
 .pdf-darkline::before { display: none; }
-.pdf-darkline::backdrop { background: transparent; }
 .pdf-darkline-shell { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--bm-bg-card); }
 .pdf-darkline-body { position: relative; flex: 1; min-height: 0; background: #e9e9e4; }
 .pdf-darkline-host { position: absolute; inset: 0; }

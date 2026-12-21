@@ -6,11 +6,13 @@ import Drawer from '../components/Drawer.vue'
 import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import Icon from '../components/Icon.vue'
+import Modal from '../components/Modal.vue'
 import Pagination from '../components/Pagination.vue'
 import SaveToProjectDialog from '../components/SaveToProjectDialog.vue'
 import Seg from '../components/Seg.vue'
 import { api } from '../lib/api'
 import type {
+  JournalOverview,
   LibraryDetail,
   LibraryProgress,
   LibraryRow,
@@ -69,11 +71,20 @@ const progress = ref<LibraryProgress | null>(null)
 const unlisteners: UnlistenFn[] = []
 const searchInputRef = ref<HTMLInputElement | null>(null)
 
+const journalManagerOpen = ref(false)
+const journalOverview = ref<JournalOverview[]>([])
+const journalOverviewLoading = ref(false)
+const journalSaving = ref('')
+
+const JOURNAL_FIELD_ORDER = ['Finance', 'Economics', 'Statistics', 'Econometrics', 'Accounting', 'Management', 'Finance & Management', 'Extended']
+
 const currentYear = new Date().getFullYear()
+
+const activeJournals = computed(() => (stats.value?.by_journal || []).filter(item => item.enabled !== false))
 
 const fields = computed(() => {
   const totals = new Map<string, number>()
-  for (const item of stats.value?.by_journal || []) {
+  for (const item of activeJournals.value) {
     if (!item.field) continue
     totals.set(item.field, (totals.get(item.field) || 0) + item.count)
   }
@@ -91,12 +102,35 @@ const fieldItems = computed(() => [
 ])
 
 const journals = computed(() => {
-  const list = [...(stats.value?.by_journal || [])].filter(item => item.count > 0)
+  const list = activeJournals.value.filter(item => item.count > 0)
   if (journalSort.value === 'az') return list.sort((a, b) => a.name.localeCompare(b.name))
   return list.sort((a, b) => b.count - a.count)
 })
 
-const facetTotal = computed(() => (stats.value?.by_journal || []).reduce((sum, item) => sum + item.count, 0))
+const facetTotal = computed(() => activeJournals.value.reduce((sum, item) => sum + item.count, 0))
+
+const journalGroups = computed(() => {
+  const groups = new Map<string, JournalOverview[]>()
+  for (const item of journalOverview.value) {
+    const key = item.field || 'Extended'
+    if (!groups.has(key)) groups.set(key, [])
+    groups.get(key)!.push(item)
+  }
+  const fields = [...groups.keys()].sort((a, b) => {
+    const orderA = JOURNAL_FIELD_ORDER.indexOf(a)
+    const orderB = JOURNAL_FIELD_ORDER.indexOf(b)
+    if (orderA === -1 && orderB === -1) return a.localeCompare(b)
+    if (orderA === -1) return 1
+    if (orderB === -1) return -1
+    return orderA - orderB
+  })
+  return fields.map(field => {
+    const items = [...groups.get(field)!].sort(
+      (a, b) => Number(b.core) - Number(a.core) || a.name.localeCompare(b.name),
+    )
+    return { field, items, enabledCount: items.filter(item => item.enabled).length }
+  })
+})
 const journalFieldMap = computed(() => {
   const map = new Map<string, string>()
   for (const item of stats.value?.by_journal || []) {
@@ -185,6 +219,39 @@ async function loadStats() {
     stats.value = await api.libraryStats()
   } catch (caught) {
     error.value = String(caught)
+  }
+}
+
+async function loadJournalOverview() {
+  journalOverviewLoading.value = true
+  try {
+    journalOverview.value = await api.journalOverview()
+  } catch (caught) {
+    store.notify(String(caught), 'error')
+  } finally {
+    journalOverviewLoading.value = false
+  }
+}
+
+function openJournalManager() {
+  journalManagerOpen.value = true
+  loadJournalOverview()
+}
+
+async function toggleJournal(item: JournalOverview) {
+  if (journalSaving.value) return
+  journalSaving.value = item.code
+  try {
+    journalOverview.value = await api.setJournalEnabled(item.code, !item.enabled)
+    if (item.enabled && journal.value === item.code) {
+      journal.value = ''
+      syncRouteQuery()
+    }
+    await Promise.all([loadStats(), load(1)])
+  } catch (caught) {
+    store.notify(String(caught), 'error')
+  } finally {
+    journalSaving.value = ''
   }
 }
 
@@ -497,7 +564,7 @@ onUnmounted(() => {
         <i :style="syncPct === null ? {} : { width: `${syncPct}%` }" />
       </span>
       <span v-if="progress?.total" class="pw-mono" style="font-size: 12px; color: var(--pw-ink-5)">
-        {{ progress.done || 0 }} / {{ progress.total }} 页
+        {{ progress.done || 0 }} / {{ progress.total }} {{ progress.phase === 'crossref' ? '本' : '页' }}
       </span>
     </div>
 
@@ -508,15 +575,18 @@ onUnmounted(() => {
         <div class="pw-facet-block">
           <div class="pw-facet-head">
             <h3>期刊</h3>
-            <Seg
-              v-model="journalSort"
-              :items="[
-                { value: 'count', label: '数量' },
-                { value: 'az', label: 'A–Z' },
-              ]"
-              size="xs"
-              aria-label="期刊排序"
-            />
+            <div class="pw-facet-tools">
+              <button type="button" class="pw-text-btn" @click="openJournalManager">管理</button>
+              <Seg
+                v-model="journalSort"
+                :items="[
+                  { value: 'count', label: '数量' },
+                  { value: 'az', label: 'A–Z' },
+                ]"
+                size="xs"
+                aria-label="期刊排序"
+              />
+            </div>
           </div>
           <button
             type="button"
@@ -757,6 +827,36 @@ onUnmounted(() => {
         </div>
       </template>
     </Drawer>
+
+    <Modal :open="journalManagerOpen" title="期刊管理" wide @close="journalManagerOpen = false">
+      <p class="pw-jm-hint">停用的期刊不出现在检索结果、领域/期刊计数和 MCP 检索中，同步也会跳过；已有论文保留，重新启用即可恢复。</p>
+      <div v-if="journalOverviewLoading && !journalOverview.length" class="pw-loading-line">正在读取期刊…</div>
+      <div v-else class="pw-jm-groups">
+        <section v-for="group in journalGroups" :key="group.field" class="pw-jm-group">
+          <header class="pw-jm-group-head">
+            <i class="pw-jm-dot" :style="{ background: fieldTone(group.field).color }" />
+            <h4>{{ FIELD_LABELS[group.field] || group.field }}</h4>
+            <span class="pw-jm-group-n">{{ group.enabledCount }}/{{ group.items.length }}</span>
+          </header>
+          <div class="pw-jm-list">
+            <div v-for="item in group.items" :key="item.code" class="pw-jm-row" :class="{ off: !item.enabled }">
+              <span class="pw-jm-code">{{ item.code }}</span>
+              <span class="pw-jm-name" :title="item.name">{{ item.name }}</span>
+              <span class="pw-jm-meta">{{ formatCount(item.library_count) }} 篇</span>
+              <button
+                type="button"
+                class="pw-tgl"
+                :class="{ on: item.enabled }"
+                :aria-pressed="item.enabled"
+                :aria-label="`${item.enabled ? '停用' : '启用'} ${item.name}`"
+                :disabled="journalSaving === item.code"
+                @click="toggleJournal(item)"
+              />
+            </div>
+          </div>
+        </section>
+      </div>
+    </Modal>
 
     <SaveToProjectDialog
       :open="saveDialogOpen"

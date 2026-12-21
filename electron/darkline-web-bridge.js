@@ -30,8 +30,8 @@
     const style = document.createElement('style')
     style.id = 'bong-chrome-style'
     style.textContent = `
-      #bong-sidebar-mask { position: fixed; left: 0; top: 44px; width: 46px; height: 48px; z-index: 2147483647; background: #fafaf9; }
-      @media (prefers-color-scheme: dark) { #bong-sidebar-mask { background: #0a0a0a; } }
+      #bong-sidebar-mask { position: fixed; left: 8px; top: 52px; width: 36px; height: 39px; z-index: 2147483647; background: #ffffff; }
+      @media (prefers-color-scheme: dark) { #bong-sidebar-mask { background: #161616; } }
     `
     document.head.append(style)
     const mask = document.createElement('div')
@@ -67,6 +67,14 @@
   }
   if (document.readyState === 'loading') window.addEventListener('DOMContentLoaded', () => { installMask(); guardOpen() }, { once: true })
   else { installMask(); guardOpen() }
+
+  // Esc 关闭编辑器（当前文件窗口的快捷键，与 Darkline 的弹窗取消一致：先关工具/弹窗，再关窗口）。
+  window.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey) return
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    try { Promise.resolve(api.close()).catch(() => {}) } catch { /* ignore */ }
+  }, true)
 
   const toBytes = async chunk => {
     if (chunk == null) return new Uint8Array(0)

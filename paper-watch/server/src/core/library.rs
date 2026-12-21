@@ -1,5 +1,5 @@
 use crate::core::db::{get_meta, set_meta, Db};
-use crate::core::journals::journal_field;
+use crate::core::journals::{journal_field, journal_issn};
 use crate::core::text::{name_key, now_iso, title_key};
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -192,6 +192,27 @@ fn journal_table(conn: &Connection) -> Result<Vec<(String, String, String)>> {
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
+}
+
+fn enabled_journal_table(conn: &Connection) -> Result<Vec<(String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT code, name, field FROM journals WHERE code != 'Unspecified' AND enabled = 1 ORDER BY core DESC, name",
+    )?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub fn set_journal_enabled(conn: &Connection, code: &str, enabled: bool) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE journals SET enabled = ? WHERE code = ?",
+        params![enabled as i64, code],
+    )?;
+    if changed == 0 {
+        bail!("未找到期刊 {code}");
+    }
+    Ok(())
 }
 
 fn journal_code_map(conn: &Connection) -> Result<HashMap<String, (String, String)>> {
@@ -418,13 +439,23 @@ pub fn sync(
 ) -> Result<LibrarySyncSummary> {
     let started = Instant::now();
     let mut conn = db.open()?;
-    let table = journal_table(&conn)?;
+    let table = enabled_journal_table(&conn)?;
     if table.is_empty() {
-        bail!("期刊表为空");
+        bail!("期刊表为空或已全部停用");
     }
+    let phds_journals: Vec<(String, String, String)> = table
+        .iter()
+        .filter(|(code, _, _)| journal_issn(code).is_empty())
+        .cloned()
+        .collect();
+    let crossref_journals: Vec<(String, String, String)> = table
+        .iter()
+        .filter(|(code, _, _)| !journal_issn(code).is_empty())
+        .cloned()
+        .collect();
     let mut wanted = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for (_code, name, _field) in &table {
+    for (_code, name, _field) in &phds_journals {
         let phds_name = phds_journal_name(name);
         if seen.insert(phds_name.clone()) {
             wanted.push(phds_name);
@@ -432,26 +463,30 @@ pub fn sync(
     }
 
     let http = client()?;
-    progress(LibraryProgress {
-        phase: "probe".into(),
-        done: 0,
-        total: 0,
-        current: "连接 phds.io".into(),
-    });
-    let first = search(&http, &wanted, 1)?;
-    let unmatched = first.unmatched_journals.clone().unwrap_or_default();
-    if !unmatched.is_empty() {
-        wanted.retain(|name| !unmatched.iter().any(|item| item.eq_ignore_ascii_case(name)));
-    }
-    let first = if unmatched.is_empty() { first } else { search(&http, &wanted, 1)? };
-    let total = first.total;
-    let pages = if first.pages > 0 {
-        first.pages
-    } else {
-        (total + PER_PAGE - 1) / PER_PAGE
-    };
-    if pages == 0 {
-        bail!("phds.io 没有返回任何论文");
+    let mut unmatched: Vec<String> = Vec::new();
+    let mut pages = 0i64;
+    let mut first_total = 0i64;
+    if !wanted.is_empty() {
+        progress(LibraryProgress {
+            phase: "probe".into(),
+            done: 0,
+            total: 0,
+            current: "连接 phds.io".into(),
+        });
+        let mut first = search(&http, &wanted, 1)?;
+        unmatched = first.unmatched_journals.clone().unwrap_or_default();
+        if !unmatched.is_empty() {
+            wanted.retain(|name| !unmatched.iter().any(|item| item.eq_ignore_ascii_case(name)));
+            if !wanted.is_empty() {
+                first = search(&http, &wanted, 1)?;
+            }
+        }
+        first_total = first.total;
+        pages = if first.pages > 0 {
+            first.pages
+        } else {
+            (first.total + PER_PAGE - 1) / PER_PAGE
+        };
     }
 
     // Ascending order keeps page boundaries stable, so a cancelled full sync can
@@ -461,7 +496,7 @@ pub fn sync(
     let saved_page: i64 = get_meta(&conn, "library_sync_page")?
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    let resume = if saved_signature.as_deref() == Some(signature.as_str()) {
+    let resume = if !wanted.is_empty() && saved_signature.as_deref() == Some(signature.as_str()) {
         saved_page.clamp(0, pages)
     } else {
         0
@@ -477,7 +512,7 @@ pub fn sync(
         let stamp = now_iso();
         conn.execute(
             "INSERT INTO sync_runs (mode, started_at, status, sources) VALUES ('library', ?, 'running', ?)",
-            params![stamp, wanted.len() as i64],
+            params![stamp, (wanted.len() + crossref_journals.len()) as i64],
         )?;
         conn.last_insert_rowid()
     };
@@ -487,7 +522,7 @@ pub fn sync(
     let mut cancelled = false;
     let mut error_text = String::new();
     let stamp = now_iso();
-    if start_page <= end_page {
+    if !wanted.is_empty() && start_page <= end_page {
         for page in start_page..=end_page {
             if cancel.load(Ordering::SeqCst) {
                 cancelled = true;
@@ -514,7 +549,93 @@ pub fn sync(
         }
     }
 
-    let author_count = if upserted > 0 || cancelled || !error_text.is_empty() {
+    let mut crossref_completed = 0usize;
+    let mut crossref_total = 0i64;
+    let mut crossref_error = String::new();
+    if !cancelled && !crossref_journals.is_empty() {
+        let journal_count = crossref_journals.len();
+        for (index, (code, name, _field)) in crossref_journals.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
+            let issn = journal_issn(code);
+            if issn.is_empty() {
+                continue;
+            }
+            let meta_key = format!("crossref_synced_{code}");
+            let from_date = get_meta(&conn, &meta_key)?
+                .and_then(|value| chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d").ok())
+                .map(|date| (date - chrono::Duration::days(7)).format("%Y-%m-%d").to_string());
+            let mut cursor = "*".to_string();
+            let mut journal_upserted = 0i64;
+            let mut journal_total = 0i64;
+            let mut journal_ok = true;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    break;
+                }
+                let envelope = match crossref_page(&http, issn, &cursor, from_date.as_deref()) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        journal_ok = false;
+                        crossref_error = format!("{name}：{error:#}");
+                        break;
+                    }
+                };
+                journal_total = envelope.message.total_results;
+                if envelope.message.items.is_empty() {
+                    break;
+                }
+                let papers: Vec<PhdsPaper> = envelope
+                    .message
+                    .items
+                    .iter()
+                    .filter_map(|item| crossref_paper(item, name))
+                    .collect();
+                let count = upsert_page(&mut conn, &papers, &codes, &stamp)? as i64;
+                upserted += count;
+                journal_upserted += count;
+                progress(LibraryProgress {
+                    phase: "crossref".into(),
+                    done: index as i64,
+                    total: journal_count as i64,
+                    current: format!(
+                        "CrossRef {}/{} · {name} · 本次 {journal_upserted} 篇",
+                        index + 1,
+                        journal_count
+                    ),
+                });
+                let next = envelope.message.next_cursor.unwrap_or_default();
+                if next.is_empty() || next == cursor {
+                    break;
+                }
+                cursor = next;
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            if journal_ok && !cancelled {
+                let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                set_meta(&conn, &meta_key, &today)?;
+                crossref_total += journal_total;
+                crossref_completed += 1;
+                progress(LibraryProgress {
+                    phase: "crossref".into(),
+                    done: (index + 1) as i64,
+                    total: journal_count as i64,
+                    current: format!("CrossRef {}/{} · {name} · 完成", index + 1, journal_count),
+                });
+            } else if !journal_ok {
+                break;
+            }
+        }
+    }
+
+    let author_count = if upserted > 0
+        || cancelled
+        || !error_text.is_empty()
+        || !crossref_error.is_empty()
+    {
         rebuild_authors(&conn)?
     } else {
         let existing: i64 =
@@ -527,13 +648,28 @@ pub fn sync(
     };
     let library_total: i64 =
         conn.query_row("SELECT COUNT(*) FROM library_papers", [], |row| row.get(0))?;
-    let finished = !cancelled && error_text.is_empty() && end_page >= pages;
+    let finished = !cancelled
+        && error_text.is_empty()
+        && crossref_error.is_empty()
+        && end_page >= pages
+        && crossref_completed == crossref_journals.len();
     if finished {
         set_meta(&conn, "library_synced_at", &now_iso())?;
         set_meta(&conn, "library_total", &library_total.to_string())?;
         set_meta(&conn, "library_sync_page", &pages.to_string())?;
     }
-    let status = if cancelled { "cancelled" } else if !error_text.is_empty() { "error" } else { "ok" };
+    let combined_error = [error_text.clone(), crossref_error.clone()]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join("；");
+    let status = if cancelled {
+        "cancelled"
+    } else if !combined_error.is_empty() {
+        "error"
+    } else {
+        "ok"
+    };
     conn.execute(
         "UPDATE sync_runs SET finished_at = ?, status = ?, fetched = ?, failed = 0,
          new_papers = ?, error = ?, report_json = ? WHERE id = ?",
@@ -542,8 +678,16 @@ pub fn sync(
             status,
             upserted,
             upserted,
-            error_text,
-            json!({ "authors": author_count, "journals": wanted.len(), "skipped": unmatched, "start_page": start_page, "end_page": end_page }).to_string(),
+            combined_error,
+            json!({
+                "authors": author_count,
+                "journals": wanted.len() + crossref_journals.len(),
+                "skipped": unmatched,
+                "crossref_journals": crossref_completed,
+                "start_page": start_page,
+                "end_page": end_page
+            })
+            .to_string(),
             run_id
         ],
     )?;
@@ -551,9 +695,9 @@ pub fn sync(
     let elapsed_secs = started.elapsed().as_secs() as i64;
     let mut message = format!(
         "顶刊库：本次 {upserted} 篇，库内 {library_total} 篇 / {} 本期刊 / {author_count} 位作者",
-        wanted.len()
+        wanted.len() + crossref_journals.len()
     );
-    if !finished && !cancelled && error_text.is_empty() {
+    if !finished && !cancelled && combined_error.is_empty() {
         message.push_str(&format!("（已到页数上限，下次从第 {} 页继续）", end_page + 1));
     }
     if !unmatched.is_empty() {
@@ -562,16 +706,197 @@ pub fn sync(
     if cancelled {
         message.push_str("（已取消，保留已同步部分）");
     }
-    if !error_text.is_empty() {
-        message.push_str(&format!("；中断：{error_text}"));
+    if !combined_error.is_empty() {
+        message.push_str(&format!("；中断：{combined_error}"));
     }
     Ok(LibrarySyncSummary {
-        total,
+        total: first_total + crossref_total,
         upserted,
-        journals: wanted.len() as i64,
+        journals: (wanted.len() + crossref_journals.len()) as i64,
         skipped: unmatched,
         message,
         elapsed_secs,
+    })
+}
+
+const CROSSREF_MAILTO: &str = "rrwatch@example.com";
+
+#[derive(Debug, Deserialize)]
+struct CrossrefMessage {
+    #[serde(default, rename = "total-results")]
+    total_results: i64,
+    #[serde(default, rename = "next-cursor")]
+    next_cursor: Option<String>,
+    #[serde(default)]
+    items: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CrossrefEnvelope {
+    message: CrossrefMessage,
+}
+
+fn crossref_page(
+    client: &reqwest::blocking::Client,
+    issn: &str,
+    cursor: &str,
+    from_date: Option<&str>,
+) -> Result<CrossrefEnvelope> {
+    let mut filter = String::from("type:journal-article");
+    if let Some(date) = from_date {
+        filter.push_str(&format!(",from-pub-date:{date}"));
+    }
+    let url = format!("https://api.crossref.org/journals/{issn}/works");
+    let mut attempt = 0u32;
+    let body = loop {
+        let response = client
+            .get(&url)
+            .query(&[
+                ("filter", filter.as_str()),
+                ("rows", "500"),
+                ("cursor", cursor),
+                (
+                    "select",
+                    "DOI,title,author,issued,published,volume,issue,page,abstract,type",
+                ),
+                ("mailto", CROSSREF_MAILTO),
+            ])
+            .send();
+        match response {
+            Ok(response) => {
+                let status = response.status();
+                if (status.is_server_error() || status.as_u16() == 429) && attempt < 4 {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(800 * attempt as u64));
+                    continue;
+                }
+                if !status.is_success() {
+                    let text = response.text().unwrap_or_default();
+                    bail!(
+                        "crossref {}: {}",
+                        status,
+                        text.chars().take(200).collect::<String>()
+                    );
+                }
+                break response.text().context("read crossref response")?;
+            }
+            Err(error) if attempt < 4 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(800 * attempt as u64));
+                let _ = error;
+            }
+            Err(error) => return Err(error).context("call crossref works API (after retries)"),
+        }
+    };
+    serde_json::from_str(&body).context("parse crossref payload")
+}
+
+fn strip_markup(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn crossref_year(item: &Value) -> Option<i64> {
+    for field in ["issued", "published", "published-print", "published-online"] {
+        if let Some(year) = item
+            .get(field)
+            .and_then(|value| value.get("date-parts"))
+            .and_then(Value::as_array)
+            .and_then(|parts| parts.first())
+            .and_then(Value::as_array)
+            .and_then(|first| first.first())
+            .and_then(Value::as_i64)
+        {
+            return Some(year);
+        }
+    }
+    None
+}
+
+fn crossref_paper(item: &Value, journal_name: &str) -> Option<PhdsPaper> {
+    let doi = item
+        .get("DOI")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if doi.is_empty() {
+        return None;
+    }
+    let title = item
+        .get("title")
+        .and_then(Value::as_array)
+        .and_then(|titles| titles.first())
+        .and_then(Value::as_str)
+        .map(strip_markup)
+        .unwrap_or_default();
+    if title.is_empty() {
+        return None;
+    }
+    let authors = item
+        .get("author")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|author| {
+                    let given = author.get("given").and_then(Value::as_str).map(str::to_string);
+                    let family = author.get("family").and_then(Value::as_str).map(str::to_string);
+                    let orcid = author
+                        .get("ORCID")
+                        .and_then(Value::as_str)
+                        .map(|value| {
+                            value
+                                .trim_start_matches("https://orcid.org/")
+                                .trim_start_matches("http://orcid.org/")
+                                .to_string()
+                        });
+                    if given.is_none() && family.is_none() {
+                        return None;
+                    }
+                    Some(PhdsAuthor { given, family, orcid })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let field = |name: &str| item.get(name).and_then(Value::as_str).map(str::to_string);
+    let abstract_text = item
+        .get("abstract")
+        .and_then(Value::as_str)
+        .map(strip_markup)
+        .filter(|value| !value.is_empty());
+    Some(PhdsPaper {
+        id: format!("doi:{}", doi.to_lowercase()),
+        title: Some(title),
+        authors,
+        journal: Some(journal_name.to_string()),
+        year: crossref_year(item),
+        volume: field("volume"),
+        issue: field("issue"),
+        pages: field("page"),
+        doi: Some(doi.clone()),
+        abstract_text,
+        open_access: false,
+        url: Some(format!("https://doi.org/{doi}")),
+        bibtex_url: None,
+        kind: field("type"),
     })
 }
 
@@ -619,6 +944,7 @@ pub struct LibraryJournalCount {
     pub code: String,
     pub name: String,
     pub field: String,
+    pub enabled: bool,
     pub count: i64,
 }
 
@@ -865,6 +1191,7 @@ fn where_clause(filter: &LibraryFilter, fts_active: bool) -> (String, Vec<Box<dy
         sql.push_str(" AND c.journal_code = ?");
         args.push(Box::new(journal.clone()));
     }
+    sql.push_str(" AND c.journal_code NOT IN (SELECT code FROM journals WHERE enabled = 0)");
     if let Some(field) = filter.field.as_ref().filter(|value| !value.is_empty() && *value != "all") {
         sql.push_str(" AND c.field = ?");
         args.push(Box::new(field.clone()));
@@ -1059,14 +1386,14 @@ pub fn stats(conn: &Connection) -> Result<LibraryStats> {
     let synced_at = get_meta(conn, "library_synced_at")?.unwrap_or_default();
 
     let mut stmt = conn.prepare(
-        "SELECT j.code, j.name,
+        "SELECT j.code, j.name, j.enabled,
            (SELECT COUNT(*) FROM library_papers lp WHERE lp.journal_code = j.code) +
            (SELECT COUNT(*) FROM papers p
              WHERE p.upstream_present = 1 AND p.journal = j.code
                AND NOT EXISTS (SELECT 1 FROM library_papers l2
                  WHERE l2.title_key = p.title_key AND l2.journal_code = p.journal))
          FROM journals j WHERE j.code != 'Unspecified'
-         ORDER BY 3 DESC, j.name",
+         ORDER BY 4 DESC, j.name",
     )?;
     let by_journal = stmt
         .query_map([], |row| {
@@ -1075,7 +1402,8 @@ pub fn stats(conn: &Connection) -> Result<LibraryStats> {
                 field: journal_field(&code),
                 code,
                 name: row.get(1)?,
-                count: row.get(2)?,
+                enabled: row.get::<_, i64>(2)? != 0,
+                count: row.get(3)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1320,6 +1648,7 @@ pub struct JournalOverview {
     pub name: String,
     pub field: String,
     pub core: bool,
+    pub enabled: bool,
     pub library_count: i64,
     pub rr_count: i64,
     pub first_year: Option<i64>,
@@ -1328,7 +1657,7 @@ pub struct JournalOverview {
 
 pub fn journal_overview(conn: &Connection) -> Result<Vec<JournalOverview>> {
     let mut stmt = conn.prepare(
-        "SELECT j.code, j.name, j.field, j.core,
+        "SELECT j.code, j.name, j.field, j.core, j.enabled,
            (SELECT COUNT(*) FROM library_papers lp WHERE lp.journal_code = j.code),
            (SELECT COUNT(DISTINCT p.canonical_key) FROM papers p WHERE p.journal = j.code AND p.upstream_present = 1),
            (SELECT MIN(lp.year) FROM library_papers lp WHERE lp.journal_code = j.code),
@@ -1343,10 +1672,11 @@ pub fn journal_overview(conn: &Connection) -> Result<Vec<JournalOverview>> {
                 name: row.get(1)?,
                 field: row.get(2)?,
                 core: row.get::<_, i64>(3)? != 0,
-                library_count: row.get(4)?,
-                rr_count: row.get(5)?,
-                first_year: row.get(6)?,
-                last_year: row.get(7)?,
+                enabled: row.get::<_, i64>(4)? != 0,
+                library_count: row.get(5)?,
+                rr_count: row.get(6)?,
+                first_year: row.get(7)?,
+                last_year: row.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

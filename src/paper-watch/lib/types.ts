@@ -388,6 +388,7 @@ export interface LibraryJournalCount {
   code: string
   name: string
   field: string
+  enabled: boolean
   count: number
 }
 
@@ -476,6 +477,7 @@ export interface JournalOverview {
   name: string
   field: string
   core: boolean
+  enabled: boolean
   library_count: number
   rr_count: number
   first_year: number | null

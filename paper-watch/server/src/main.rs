@@ -494,6 +494,13 @@ async fn dispatch(state: &Arc<AppState>, cmd: &str, args: Value) -> Result<Value
             let conn = state.db.open().map_err(err)?;
             to_value(library::journal_overview(&conn).map_err(err)?)
         }
+        "set_journal_enabled" => {
+            let code: String = arg(&args, "code")?;
+            let enabled: bool = arg(&args, "enabled")?;
+            let conn = state.db.open().map_err(err)?;
+            library::set_journal_enabled(&conn, &code, enabled).map_err(err)?;
+            to_value(library::journal_overview(&conn).map_err(err)?)
+        }
         "get_library_author" => {
             let key: String = arg(&args, "key")?;
             let conn = state.db.open().map_err(err)?;

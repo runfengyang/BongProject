@@ -162,6 +162,9 @@ async function main() {
       return /sample\.pdf/.test(value) ? value : ''
     })
     assert.match(titleAfter, /sample\.pdf/, '拖入其他文件不应替换当前文档')
+    await session.contents.executeJavaScript(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`)
+    const closedByEsc = await waitFor(async () => !service.session, 5000)
+    assert.equal(closedByEsc, true, 'Esc 应关闭编辑器')
   } finally {
     service.dispose()
     if (!window.isDestroyed()) window.destroy()

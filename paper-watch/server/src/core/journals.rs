@@ -8,32 +8,54 @@ pub struct JournalDef {
     pub name: &'static str,
     pub field: &'static str,
     pub aliases: &'static [&'static str],
+    /// Non-empty = synced from CrossRef by ISSN; empty = synced from phds.io.
+    pub issn: &'static str,
 }
 
 pub static CORE_JOURNALS: &[JournalDef] = &[
-    JournalDef { code: "JF", name: "Journal of Finance", field: "Finance", aliases: &["The Journal of Finance", "Journal of Finance (JF)"] },
-    JournalDef { code: "JFE", name: "Journal of Financial Economics", field: "Finance", aliases: &[] },
-    JournalDef { code: "RFS", name: "Review of Financial Studies", field: "Finance", aliases: &["The Review of Financial Studies"] },
-    JournalDef { code: "RF", name: "Review of Finance", field: "Finance", aliases: &[] },
-    JournalDef { code: "JFQA", name: "Journal of Financial and Quantitative Analysis", field: "Finance", aliases: &[] },
-    JournalDef { code: "MS", name: "Management Science", field: "Finance & Management", aliases: &[] },
-    JournalDef { code: "AER", name: "American Economic Review", field: "Economics", aliases: &["The American Economic Review"] },
-    JournalDef { code: "ECTA", name: "Econometrica", field: "Economics", aliases: &[] },
-    JournalDef { code: "JPE", name: "Journal of Political Economy", field: "Economics", aliases: &[] },
-    JournalDef { code: "QJE", name: "Quarterly Journal of Economics", field: "Economics", aliases: &["The Quarterly Journal of Economics"] },
-    JournalDef { code: "RESTUD", name: "Review of Economic Studies", field: "Economics", aliases: &["The Review of Economic Studies", "ReStud", "Review of Economic Studies (RESTUD)"] },
-    JournalDef { code: "TAR", name: "The Accounting Review", field: "Accounting", aliases: &["Accounting Review"] },
-    JournalDef { code: "JAR", name: "Journal of Accounting Research", field: "Accounting", aliases: &[] },
-    JournalDef { code: "JAE", name: "Journal of Accounting and Economics", field: "Accounting", aliases: &[] },
-    JournalDef { code: "CAR", name: "Contemporary Accounting Research", field: "Accounting", aliases: &[] },
-    JournalDef { code: "AOS", name: "Accounting, Organizations and Society", field: "Accounting", aliases: &["Accounting Organizations and Society"] },
-    JournalDef { code: "RAST", name: "Review of Accounting Studies", field: "Accounting", aliases: &[] },
-    JournalDef { code: "AMJ", name: "Academy of Management Journal", field: "Management", aliases: &[] },
-    JournalDef { code: "AMR", name: "Academy of Management Review", field: "Management", aliases: &[] },
-    JournalDef { code: "ASQ", name: "Administrative Science Quarterly", field: "Management", aliases: &[] },
-    JournalDef { code: "OS", name: "Organization Science", field: "Management", aliases: &[] },
-    JournalDef { code: "SMJ", name: "Strategic Management Journal", field: "Management", aliases: &[] },
+    JournalDef { code: "JF", name: "Journal of Finance", field: "Finance", aliases: &["The Journal of Finance", "Journal of Finance (JF)"], issn: "" },
+    JournalDef { code: "JFE", name: "Journal of Financial Economics", field: "Finance", aliases: &[], issn: "" },
+    JournalDef { code: "RFS", name: "Review of Financial Studies", field: "Finance", aliases: &["The Review of Financial Studies"], issn: "" },
+    JournalDef { code: "RF", name: "Review of Finance", field: "Finance", aliases: &[], issn: "" },
+    JournalDef { code: "JFQA", name: "Journal of Financial and Quantitative Analysis", field: "Finance", aliases: &[], issn: "" },
+    JournalDef { code: "MS", name: "Management Science", field: "Finance & Management", aliases: &[], issn: "" },
+    JournalDef { code: "AER", name: "American Economic Review", field: "Economics", aliases: &["The American Economic Review"], issn: "" },
+    JournalDef { code: "ECTA", name: "Econometrica", field: "Economics", aliases: &[], issn: "" },
+    JournalDef { code: "JPE", name: "Journal of Political Economy", field: "Economics", aliases: &[], issn: "" },
+    JournalDef { code: "QJE", name: "Quarterly Journal of Economics", field: "Economics", aliases: &["The Quarterly Journal of Economics"], issn: "" },
+    JournalDef { code: "RESTUD", name: "Review of Economic Studies", field: "Economics", aliases: &["The Review of Economic Studies", "ReStud", "Review of Economic Studies (RESTUD)"], issn: "" },
+    JournalDef { code: "TAR", name: "The Accounting Review", field: "Accounting", aliases: &["Accounting Review"], issn: "" },
+    JournalDef { code: "JAR", name: "Journal of Accounting Research", field: "Accounting", aliases: &[], issn: "" },
+    JournalDef { code: "JOAE", name: "Journal of Accounting and Economics", field: "Accounting", aliases: &[], issn: "" },
+    JournalDef { code: "CAR", name: "Contemporary Accounting Research", field: "Accounting", aliases: &[], issn: "" },
+    JournalDef { code: "AOSTAT", name: "Accounting, Organizations and Society", field: "Accounting", aliases: &["Accounting Organizations and Society"], issn: "" },
+    JournalDef { code: "RAST", name: "Review of Accounting Studies", field: "Accounting", aliases: &[], issn: "" },
+    JournalDef { code: "AMJ", name: "Academy of Management Journal", field: "Management", aliases: &[], issn: "" },
+    JournalDef { code: "AMR", name: "Academy of Management Review", field: "Management", aliases: &[], issn: "" },
+    JournalDef { code: "ASQ", name: "Administrative Science Quarterly", field: "Management", aliases: &[], issn: "" },
+    JournalDef { code: "OS", name: "Organization Science", field: "Management", aliases: &[], issn: "" },
+    JournalDef { code: "SMJ", name: "Strategic Management Journal", field: "Management", aliases: &[], issn: "" },
+    JournalDef { code: "JASA", name: "Journal of the American Statistical Association", field: "Statistics", aliases: &["JASA", "Journal of the American Statistical Association (JASA)"], issn: "0162-1459" },
+    JournalDef { code: "AOS", name: "Annals of Statistics", field: "Statistics", aliases: &["The Annals of Statistics", "AoS"], issn: "0090-5364" },
+    JournalDef { code: "BIOMK", name: "Biometrika", field: "Statistics", aliases: &[], issn: "0006-3444" },
+    JournalDef { code: "JRSSB", name: "Journal of the Royal Statistical Society: Series B", field: "Statistics", aliases: &["Journal of the Royal Statistical Society Series B: Statistical Methodology", "Journal of the Royal Statistical Society. Series B, Statistical methodology", "Journal of the Royal Statistical Society. Series B (Statistical Methodology)", "The Journal of the Royal Statistical Society. Series B, Statistical methodology", "JRSS-B"], issn: "1369-7412" },
+    JournalDef { code: "BIOM", name: "Biometrics", field: "Statistics", aliases: &[], issn: "0006-341X" },
+    JournalDef { code: "SINICA", name: "Statistica Sinica", field: "Statistics", aliases: &[], issn: "1017-0405" },
+    JournalDef { code: "SJS", name: "Scandinavian Journal of Statistics", field: "Statistics", aliases: &[], issn: "0303-6898" },
+    JournalDef { code: "BERNOULLI", name: "Bernoulli", field: "Statistics", aliases: &[], issn: "1350-7265" },
+    JournalDef { code: "JECO", name: "Journal of Econometrics", field: "Econometrics", aliases: &[], issn: "0304-4076" },
+    JournalDef { code: "JBES", name: "Journal of Business & Economic Statistics", field: "Econometrics", aliases: &["Journal of Business and Economic Statistics", "JBES"], issn: "0735-0015" },
+    JournalDef { code: "JAE", name: "Journal of Applied Econometrics", field: "Econometrics", aliases: &[], issn: "0883-7252" },
+    JournalDef { code: "ECOTH", name: "Econometric Theory", field: "Econometrics", aliases: &[], issn: "0266-4666" },
 ];
+
+pub fn journal_issn(code: &str) -> &'static str {
+    CORE_JOURNALS
+        .iter()
+        .find(|def| def.code.eq_ignore_ascii_case(code))
+        .map(|def| def.issn)
+        .unwrap_or("")
+}
 
 fn normalized_label(value: &str) -> String {
     value
@@ -248,6 +270,28 @@ mod tests {
     }
 
     #[test]
+    fn maps_statistics_and_econometrics_journals() {
+        assert_eq!(canonical_code("Journal of the American Statistical Association"), "JASA");
+        assert_eq!(canonical_code("Annals of Statistics"), "AOS");
+        assert_eq!(canonical_code("Biometrika"), "BIOMK");
+        assert_eq!(canonical_code("Journal of the Royal Statistical Society: Series B"), "JRSSB");
+        assert_eq!(canonical_code("Biometrics"), "BIOM");
+        assert_eq!(canonical_code("Statistica Sinica"), "SINICA");
+        assert_eq!(canonical_code("Scandinavian Journal of Statistics"), "SJS");
+        assert_eq!(canonical_code("Bernoulli"), "BERNOULLI");
+        assert_eq!(canonical_code("Journal of Econometrics"), "JECO");
+        assert_eq!(canonical_code("Journal of Business & Economic Statistics"), "JBES");
+        assert_eq!(canonical_code("Journal of Applied Econometrics"), "JAE");
+        assert_eq!(canonical_code("Econometric Theory"), "ECOTH");
+        assert_eq!(canonical_code("Journal of Accounting and Economics"), "JOAE");
+        assert_eq!(canonical_code("Accounting, Organizations and Society"), "AOSTAT");
+        assert_eq!(journal_issn("JASA"), "0162-1459");
+        assert_eq!(journal_issn("JF"), "");
+        assert_eq!(journal_field("JASA"), "Statistics");
+        assert_eq!(journal_field("JECO"), "Econometrics");
+    }
+
+    #[test]
     fn matcher_finds_all_core_journals() {
         let matcher = JournalMatcher::core();
         let cases = [
@@ -256,7 +300,8 @@ mod tests {
             ("R&R at The Quarterly Journal of Economics", "QJE"),
             ("revise and resubmit - Review of Economic Studies", "RESTUD"),
             ("R&R at Contemporary Accounting Research", "CAR"),
-            ("R&R, Accounting, Organizations and Society", "AOS"),
+            ("R&R, Accounting, Organizations and Society", "AOSTAT"),
+            ("R&R at Journal of Applied Econometrics", "JAE"),
             ("R&R at Academy of Management Journal", "AMJ"),
             ("R&R at Organization Science", "OS"),
             ("R&R at Strategic Management Journal", "SMJ"),

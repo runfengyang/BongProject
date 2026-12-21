@@ -61,6 +61,8 @@ export const api = {
   rejectCandidate: (id: number, note: string) => invoke<ActionResult>('reject_candidate', { id, note }),
   libraryStats: () => invoke<LibraryStats>('library_stats'),
   journalOverview: () => invoke<JournalOverview[]>('journal_overview'),
+  setJournalEnabled: (code: string, enabled: boolean) =>
+    invoke<JournalOverview[]>('set_journal_enabled', { code, enabled }),
   listLibrary: (filter: LibraryFilter) => invoke<LibraryPage>('list_library', { filter }),
   getLibraryPaper: (id: string) => invoke<LibraryDetail | null>('get_library_paper', { id }),
   listLibraryAuthors: (filter: { query?: string; page?: number; page_size?: number }) =>

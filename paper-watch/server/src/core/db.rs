@@ -2,7 +2,7 @@ use crate::core::journals::{journal_field, journal_name, CORE_JOURNALS};
 use crate::core::authors;
 use crate::core::settings::{self, Settings};
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone)]
@@ -51,6 +51,7 @@ impl Db {
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         crate::core::library::ensure_search_index(&conn)?;
+        migrate_journal_codes(&conn)?;
         seed_journals(&conn)?;
         if get_meta(&conn, "initial_events_cleaned")?.is_none() {
             conn.execute(
@@ -135,10 +136,36 @@ fn seed_journals(conn: &Connection) -> Result<()> {
         let aliases = serde_json::to_string(def.aliases)?;
         conn.execute(
             "INSERT INTO journals (code, name, field, core, aliases_json) VALUES (?, ?, ?, 1, ?)
-             ON CONFLICT(code) DO UPDATE SET name = excluded.name, field = excluded.field, core = 1",
+             ON CONFLICT(code) DO UPDATE SET name = excluded.name, field = excluded.field, core = 1, aliases_json = excluded.aliases_json",
             (def.code, def.name, def.field, aliases),
         )?;
     }
+    Ok(())
+}
+
+/// JAE/AOS now belong to Journal of Applied Econometrics / Annals of Statistics.
+/// Move the old Accounting journals (and every reference to them) to JOAE/AOSTAT once.
+fn migrate_journal_codes(conn: &Connection) -> Result<()> {
+    if get_meta(conn, "journal_code_migration_202612")?.is_some() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (old, new_code, legacy_name) in [
+        ("JAE", "JOAE", "Journal of Accounting and Economics"),
+        ("AOS", "AOSTAT", "Accounting, Organizations and Society"),
+    ] {
+        let current: Option<String> = tx
+            .query_row("SELECT name FROM journals WHERE code = ?", [old], |row| row.get(0))
+            .optional()?;
+        if current.as_deref() == Some(legacy_name) {
+            tx.execute("UPDATE journals SET code = ? WHERE code = ?", params![new_code, old])?;
+            tx.execute("UPDATE library_papers SET journal_code = ? WHERE journal_code = ?", params![new_code, old])?;
+            tx.execute("UPDATE papers SET journal = ? WHERE journal = ?", params![new_code, old])?;
+            tx.execute("UPDATE review_queue SET journal = ? WHERE journal = ?", params![new_code, old])?;
+        }
+    }
+    set_meta(&tx, "journal_code_migration_202612", "1")?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -198,6 +225,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         ("review_queue", "machine_reason", "ALTER TABLE review_queue ADD COLUMN machine_reason TEXT NOT NULL DEFAULT ''"),
         ("library_papers", "pdf_path", "ALTER TABLE library_papers ADD COLUMN pdf_path TEXT NOT NULL DEFAULT ''"),
         ("library_papers", "authors_text", "ALTER TABLE library_papers ADD COLUMN authors_text TEXT NOT NULL DEFAULT ''"),
+        ("journals", "enabled", "ALTER TABLE journals ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"),
     ];
     for (table, column, ddl) in columns {
         if !column_exists(conn, table, column)? {
@@ -223,7 +251,8 @@ CREATE TABLE IF NOT EXISTS journals (
   name TEXT NOT NULL,
   field TEXT NOT NULL,
   core INTEGER NOT NULL DEFAULT 0,
-  aliases_json TEXT NOT NULL DEFAULT '[]'
+  aliases_json TEXT NOT NULL DEFAULT '[]',
+  enabled INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS papers (

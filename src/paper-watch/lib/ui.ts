@@ -129,6 +129,8 @@ export const EVENT_META: Record<string, { label: string; tone: ChipTone }> = {
 export const FIELD_LABELS: Record<string, string> = {
   Finance: 'Finance',
   Economics: 'Economics',
+  Statistics: 'Statistics',
+  Econometrics: 'Econometrics',
   Accounting: 'Accounting',
   Management: 'Management',
   'Finance & Management': 'Finance & Mgmt',
@@ -145,6 +147,8 @@ export interface FieldTone {
 export const FIELD_TONES: Record<string, FieldTone> = {
   Finance: { color: '#7d9f8d', soft: '#eaf1ed', ink: '#4d6b5b' },
   Economics: { color: '#7a8fab', soft: '#ebeff4', ink: '#4b5f7a' },
+  Statistics: { color: '#6f9c98', soft: '#e9f2f1', ink: '#436b67' },
+  Econometrics: { color: '#9a7f92', soft: '#f2ecf0', ink: '#654f5d' },
   Accounting: { color: '#a58f61', soft: '#f3eee2', ink: '#6b5933' },
   Management: { color: '#b08a79', soft: '#f3ebe7', ink: '#775344' },
   'Finance & Management': { color: '#91829c', soft: '#efecf2', ink: '#5c4f66' },
