@@ -8,6 +8,9 @@ const props = defineProps({ open: { type: Boolean, default: false } })
 const emit = defineEmits(['close'])
 const store = useKimiLiveStore()
 const settings = window.electronAPI?.opencode || null
+const learning = window.electronAPI?.learning || null
+const learningInfo = ref(null)
+const learningBusy = ref(false)
 
 const tabs = [
   { id: 'kernel', label: '内核' },
@@ -279,9 +282,59 @@ onBeforeUnmount(() => {
 })
 
 watch(tab, value => {
-  if (value === 'skills') store.loadSkills?.(store.sessionId || '').catch(() => {})
+  if (value === 'skills') {
+    store.loadSkills?.(store.sessionId || '').catch(() => {})
+    loadLearning()
+  }
   if (value === 'models') store.loadModels?.().catch(() => {})
 })
+
+async function loadLearning() {
+  if (!learning?.info) return
+  learningInfo.value = await learning.info().catch(() => null)
+}
+
+async function toggleLearning() {
+  if (!learning?.setEnabled || !learningInfo.value || learningBusy.value) return
+  learningBusy.value = true
+  error.value = ''
+  try {
+    learningInfo.value = await learning.setEnabled(!learningInfo.value.enabled)
+  } catch (failure) {
+    error.value = errorMessage(failure)
+  } finally {
+    learningBusy.value = false
+  }
+}
+
+async function removeLearnedSkill(name) {
+  if (!learning?.deleteSkill || learningBusy.value) return
+  learningBusy.value = true
+  error.value = ''
+  try {
+    await learning.deleteSkill(name)
+    await loadLearning()
+  } catch (failure) {
+    error.value = errorMessage(failure)
+  } finally {
+    learningBusy.value = false
+  }
+}
+
+async function clearLearningMemory(kind) {
+  if (!learning?.clearMemory || learningBusy.value) return
+  learningBusy.value = true
+  error.value = ''
+  try {
+    await learning.clearMemory(kind)
+    await loadLearning()
+  } catch (failure) {
+    error.value = errorMessage(failure)
+  } finally {
+    learningBusy.value = false
+  }
+}
+
 
 async function checkUpdate() {
   if (!settings || busy.value) return
@@ -911,6 +964,41 @@ async function restartKernel() {
               <button type="button" class="bm-btn" @click="refreshSkills">重新读取当前会话技能</button>
             </div>
           </div>
+
+          <div class="bp-kimi-settings-group">
+            <div class="bp-kimi-settings-row">
+              <span>自动学习（回合后复盘）</span>
+              <label class="bp-oc-learning-toggle">
+                <input type="checkbox" :checked="Boolean(learningInfo?.enabled)" :disabled="learningBusy || !learning" @change="toggleLearning">
+                <span>{{ learningInfo?.enabled ? '已开启' : '已关闭' }}</span>
+              </label>
+            </div>
+            <p class="bp-kimi-settings-note">每累计几轮对话（或多次工具调用）后，后台会起一个只读的隐藏会话复盘这次对话，把可复用的经验写成技能、把长期偏好写进记忆；之后新建的对话会自动带上这些记忆。复盘会话只能写用户技能目录下的 skill/ 子目录。</p>
+            <div v-if="learningInfo" class="bp-kimi-settings-row">
+              <span>今日复盘</span>
+              <strong>{{ learningInfo.todayCount }} / {{ learningInfo.config.maxPerDay }}</strong>
+            </div>
+            <div v-if="learningInfo?.recent?.length" class="bp-kimi-settings-row">
+              <span>最近一次复盘</span>
+              <strong class="bp-oc-learning-summary" :title="learningInfo.recent[0].summary">{{ learningInfo.recent[0].summary || (learningInfo.recent[0].ok ? '已完成' : '未完成') }}</strong>
+            </div>
+            <div v-if="learningInfo && (learningInfo.memory?.user || learningInfo.memory?.memory)" class="bp-oc-learning-block">
+              <div class="bp-oc-learning-head">
+                <span>已记住的偏好与记忆</span>
+                <button type="button" class="bm-btn" :disabled="learningBusy" @click="clearLearningMemory('all')">清空记忆</button>
+              </div>
+              <pre v-if="learningInfo.memory.user" class="bp-oc-learning-pre">{{ learningInfo.memory.user }}</pre>
+              <pre v-if="learningInfo.memory.memory" class="bp-oc-learning-pre">{{ learningInfo.memory.memory }}</pre>
+            </div>
+            <div v-if="learningInfo?.learned?.length" class="bp-oc-learning-block">
+              <div class="bp-oc-learning-head"><span>AI 学到的技能（{{ learningInfo.learned.length }}）</span></div>
+              <div v-for="item in learningInfo.learned" :key="item.dir" class="bp-oc-cred-row">
+                <span :title="item.description">{{ item.name }}<small v-if="item.description"> · {{ item.description }}</small></span>
+                <button type="button" class="bm-btn" :disabled="learningBusy" @click="removeLearnedSkill(item.dir)">删除</button>
+              </div>
+            </div>
+            <p v-else-if="learningInfo" class="bp-kimi-settings-note">还没有学到新技能，持续使用后会自动出现在这里。</p>
+          </div>
         </template>
 
         <VoiceSettingsPanel v-else-if="tab === 'voice'" />
@@ -951,6 +1039,14 @@ async function restartKernel() {
 .bp-oc-divider { display: flex; align-items: center; gap: 8px; color: var(--bm-text-muted); font-size: 10.5px; }
 .bp-oc-divider::before, .bp-oc-divider::after { content: ''; height: 1px; flex: 1; background: var(--bm-border-subtle); }
 .bp-oc-cred-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+.bp-oc-cred-row small { color: var(--bm-text-muted); font-weight: 400; }
+.bp-oc-learning-toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--bm-text-secondary); font-size: 11.5px; cursor: pointer; }
+.bp-oc-learning-toggle input { width: 14px; height: 14px; margin: 0; accent-color: var(--bm-accent-blue); }
+.bp-oc-learning-summary { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.bp-oc-learning-block { display: flex; flex-direction: column; gap: 6px; }
+.bp-oc-learning-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--bm-text-secondary); font-size: 11.5px; }
+.bp-oc-learning-head .bm-btn { height: 24px; padding: 0 9px; font-size: 11px; }
+.bp-oc-learning-pre { margin: 0; padding: 8px 10px; max-height: 120px; overflow: auto; white-space: pre-wrap; word-break: break-word; border-radius: 8px; background: color-mix(in srgb, var(--bm-bg-card) 90%, var(--bm-text-primary) 5%); color: var(--bm-text-secondary); font: 11px/1.5 var(--bm-font-data, ui-monospace, monospace); }
 .bp-oc-skill-source { display: flex; flex-direction: column; gap: 2px; padding: 5px 7px; border-radius: 6px; background: var(--bm-bg-sidebar); font-size: 10.5px; }
 .bp-oc-skill-source span { color: var(--bm-text-secondary); }
 .bp-oc-skill-source code { overflow: hidden; color: var(--bm-text-muted); font: 10px var(--bm-font-mono, ui-monospace, monospace); text-overflow: ellipsis; white-space: nowrap; }

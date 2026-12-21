@@ -1,6 +1,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const Database = require('better-sqlite3')
+const assetQuery = require('../shared/asset-query.mjs')
 
 const PROJECT_STATUSES = ['探索中', '未开始', '进行中', '已暂停', '已完成']
 const FILE_KINDS = ['paper', 'data', 'code', 'output', 'other']
@@ -329,6 +330,7 @@ class DatabaseService {
         indexed_at INTEGER NOT NULL,
         parser_version INTEGER NOT NULL DEFAULT 0,
         custom_title TEXT NOT NULL DEFAULT '',
+        emoji TEXT NOT NULL DEFAULT '',
         is_pinned INTEGER NOT NULL DEFAULT 0,
         is_archived INTEGER NOT NULL DEFAULT 0
       );
@@ -478,6 +480,7 @@ class DatabaseService {
       ['agent_name', "TEXT NOT NULL DEFAULT ''"],
       ['parser_version', 'INTEGER NOT NULL DEFAULT 0'],
       ['custom_title', "TEXT NOT NULL DEFAULT ''"],
+      ['emoji', "TEXT NOT NULL DEFAULT ''"],
       ['is_pinned', 'INTEGER NOT NULL DEFAULT 0'],
       ['is_archived', 'INTEGER NOT NULL DEFAULT 0']
     ]) {
@@ -487,8 +490,10 @@ class DatabaseService {
     if (!chatMessageColumns.has('metadata_json')) this.db.exec("ALTER TABLE chat_messages ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'")
     const assetColumns = new Set(this.db.prepare('PRAGMA table_info(assets)').all().map(column => column.name))
     if (!assetColumns.has('cloud_only')) this.db.exec('ALTER TABLE assets ADD COLUMN cloud_only INTEGER NOT NULL DEFAULT 0')
+    if (!assetColumns.has('pinyin')) this.db.exec('ALTER TABLE assets ADD COLUMN pinyin TEXT')
     const folderColumns = new Set(this.db.prepare('PRAGMA table_info(folders)').all().map(column => column.name))
     if (!folderColumns.has('modified_at')) this.db.exec('ALTER TABLE folders ADD COLUMN modified_at INTEGER NOT NULL DEFAULT 0')
+    if (!folderColumns.has('pinyin')) this.db.exec('ALTER TABLE folders ADD COLUMN pinyin TEXT')
     const workbenchColumns = new Set(this.db.prepare('PRAGMA table_info(project_workspaces)').all().map(column => column.name))
     for (const [name, definition] of [
       ['active_key', "TEXT NOT NULL DEFAULT ''"],
@@ -883,6 +888,84 @@ class DatabaseService {
     return sliceQueryRows(rows, options)
   }
 
+  // Whole-project search with the shared query engine: SQL narrows candidates (terms, wildcards,
+  // pinyin column, ext/type/size/dm/folder filters), then JS ranks by match class and frecency.
+  searchAssetsAdvanced(projectId, parsed, options = {}) {
+    if (!parsed || parsed.empty) return { rows: [], total: 0 }
+    const clauses = []
+    const params = []
+    const escapeLike = value => String(value).replace(/[\\%_]/g, ch => `\\${ch}`)
+    for (const term of parsed.terms) {
+      if (term.wildcard) {
+        const pattern = escapeLike(term.text).replace(/\*/g, '%').replace(/\?/g, '_')
+        clauses.push("(lower(a.name) LIKE ? ESCAPE '\\' OR lower(a.path) LIKE ? ESCAPE '\\')")
+        params.push(pattern, pattern)
+      } else if (term.exact) {
+        clauses.push("(a.name LIKE ? ESCAPE '\\' OR a.name LIKE ? ESCAPE '\\')")
+        params.push(term.text, `${escapeLike(term.text)}.%`)
+      } else {
+        const pattern = `%${escapeLike(term.text)}%`
+        clauses.push("(a.name LIKE ? ESCAPE '\\' OR a.path LIKE ? ESCAPE '\\' OR a.pinyin LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\')")
+        params.push(pattern, pattern, pattern, pattern)
+      }
+    }
+    const filters = parsed.filters
+    if (filters.types.length) {
+      const exts = [...new Set(filters.types.flatMap(type => assetQuery.TYPE_EXTENSIONS[type] || []))]
+      if (!exts.length) return { rows: [], total: 0 }
+      clauses.push(`(${exts.map(() => "lower(a.name) LIKE ? ESCAPE '\\'").join(' OR ')})`)
+      for (const ext of exts) params.push(`%.${escapeLike(ext)}`)
+    }
+    if (filters.exts.length) {
+      clauses.push(`(${filters.exts.map(() => "lower(a.name) LIKE ? ESCAPE '\\'").join(' OR ')})`)
+      for (const ext of filters.exts) params.push(`%.${escapeLike(ext)}`)
+    }
+    if (filters.size) {
+      clauses.push('a.size >= ? AND a.size <= ?')
+      params.push(filters.size[0], filters.size[1])
+    }
+    if (filters.dm) {
+      clauses.push('a.modified_at >= ? AND a.modified_at <= ?')
+      params.push(filters.dm[0], filters.dm[1])
+    }
+    for (const folder of filters.folders) {
+      clauses.push("lower(a.path) LIKE ? ESCAPE '\\'")
+      params.push(`%/${escapeLike(folder)}/%`)
+    }
+    if (filters.scope === 'folder') return { rows: [], total: 0 }
+    const where = clauses.length ? `AND ${clauses.join(' AND ')}` : ''
+    const files = this.db.prepare(`SELECT a.*, s.name AS source_name, ${ASSET_STATE} AS state
+      FROM assets a JOIN sources s ON s.id = a.source_id
+      WHERE s.project_id = ? AND (a.present = 1 OR s.kind = 'file') ${where}
+      ORDER BY a.path COLLATE NOCASE, a.id`).all(validId(projectId), ...params)
+    const rows = files.map(file => ({ type: 'file', key: `a:${file.id}`, name: file.name, file }))
+    const engine = parsed.terms.length
+      ? assetQuery.rankAssetRows(rows, parsed, { includePath: true, frecency: options.frecency })
+      : assetQuery.sortRows(rows, { sortKeys: options.sortKeys, sortKey: options.sortKey, sortDirection: options.sortDirection, foldersFirst: false })
+    const total = engine.length
+    const limit = Number.isFinite(options.limit) && options.limit > 0 ? Math.min(total, Math.floor(options.limit)) : total
+    return { rows: engine.slice(0, limit), total }
+  }
+
+  // One-time background migration for databases created before the pinyin column existed.
+  // Processes at most `limit` rows per call so the caller can yield to the event loop.
+  backfillAssetPinyin(limit = 2000) {
+    let changed = 0
+    try {
+      for (const table of ['assets', 'folders']) {
+        if (changed >= limit) break
+        const batch = this.db.prepare(`SELECT id, name FROM ${table} WHERE pinyin IS NULL LIMIT ?`).all(limit - changed)
+        if (!batch.length) continue
+        const update = this.db.prepare(`UPDATE ${table} SET pinyin = @pinyin WHERE id = @id`)
+        this.db.transaction(() => {
+          for (const row of batch) update.run({ id: row.id, pinyin: assetQuery.pinyinSearchText(row.name) })
+        })()
+        changed += batch.length
+      }
+    } catch { /* migration is best-effort */ }
+    return changed
+  }
+
   getAsset(projectId, assetId) {
     return this.db.prepare(`SELECT a.*, s.name AS source_name, ${ASSET_STATE} AS state
       FROM assets a JOIN sources s ON s.id = a.source_id
@@ -1034,4 +1117,4 @@ class DatabaseService {
   }
 }
 
-module.exports = { DatabaseService, validId }
+module.exports = { DatabaseService, validId, assetTypeLabel }

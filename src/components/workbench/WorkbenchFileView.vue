@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import PdfViewer from './PdfViewer.vue'
 import CodeViewer from './CodeViewer.vue'
 import DocxViewer from './DocxViewer.vue'
@@ -9,6 +9,7 @@ import SheetViewer from './SheetViewer.vue'
 import { QUOTE_CHAT_EVENT, buildQuoteMessage, lineRangeFromText } from '../../utils/quote-to-chat.mjs'
 import { useWorkbenchStore } from '../../stores/workbench-store'
 import { dateTime, fileSize } from '../../stores/project-store'
+import { onLiveChange } from '../../utils/live-sync.mjs'
 
 const props = defineProps({ projectId: { type: Number, required: true }, file: { type: Object, required: true }, paneKey: { type: String, default: 'main' }, reloadToken: { type: Number, default: 0 }, activationToken: { type: Number, default: 0 } })
 const store = useWorkbenchStore()
@@ -17,29 +18,34 @@ const loading = ref(true)
 const htmlSource = ref(false)
 const error = ref('')
 const payload = ref(null)
+const htmlRevision = ref(0)
 let token = 0
 
 const imageUrl = computed(() => payload.value?.type === 'image' ? `data:${payload.value.mime};base64,${payload.value.data}` : '')
 const CODE_EXTENSIONS = new Set(['.py', '.r', '.do', '.ado', '.m', '.jl', '.c', '.cpp', '.h', '.rs', '.js', '.mjs', '.ts', '.tsx', '.jsx', '.sql', '.sh', '.zsh'])
 const isCode = computed(() => payload.value?.type === 'text' && CODE_EXTENSIONS.has(String(payload.value.ext || '').toLowerCase()))
 
-async function load() {
+async function load({ silent = false } = {}) {
   const current = ++token
-  loading.value = true
-  error.value = ''
-  payload.value = null
-  htmlSource.value = false
+  if (!silent) {
+    loading.value = true
+    error.value = ''
+    payload.value = null
+    htmlSource.value = false
+  }
   try {
     const result = await window.electronAPI.readWorkbenchFile(props.projectId, { type: props.file.type, assetId: props.file.assetId, itemId: props.file.itemId, attachmentId: props.file.attachmentId, path: props.file.path })
     if (current !== token) return
+    if (silent) htmlRevision.value += 1
     payload.value = result
+    error.value = ''
   } catch (failure) {
     if (current === token) error.value = String(failure?.message || failure).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
   } finally {
     if (current === token) loading.value = false
   }
 }
-watch(() => [props.file.key, props.reloadToken], load, { immediate: true })
+watch(() => [props.file.key, props.reloadToken], () => load(), { immediate: true })
 
 const viewRoot = ref(null)
 const resolvedPath = ref('')
@@ -57,6 +63,74 @@ watch(() => [props.file?.key, props.file?.type], async () => {
     if (current === pathToken && resolved?.path) resolvedPath.value = resolved.path
   } catch { /* 来源暂不可用时退回文件名 */ }
 }, { immediate: true })
+
+const viewActive = ref(true)
+const staleRefresh = ref(false)
+let watchId = ''
+let watchToken = 0
+let selfSaveUntil = 0
+let offPathChanged = null
+let offLiveAsset = null
+let offLiveLiterature = null
+let offSelfSave = null
+
+function releasePathWatcher() {
+  const id = watchId
+  watchId = ''
+  if (id && window.electronAPI?.unwatchWorkbenchPath) Promise.resolve(window.electronAPI.unwatchWorkbenchPath(id)).catch(() => {})
+}
+async function syncPathWatcher() {
+  const current = ++watchToken
+  releasePathWatcher()
+  const target = resolvedPath.value
+  if (!target || !window.electronAPI?.watchWorkbenchPath) return
+  const kind = props.file?.type === 'dir' ? 'dir' : 'file'
+  try {
+    const result = await window.electronAPI.watchWorkbenchPath(target, kind)
+    if (current !== watchToken) {
+      if (result?.id && window.electronAPI?.unwatchWorkbenchPath) Promise.resolve(window.electronAPI.unwatchWorkbenchPath(result.id)).catch(() => {})
+      return
+    }
+    watchId = result?.id || ''
+  } catch { /* 文件监听不可用时继续支持手动刷新 */ }
+}
+function reloadAfterChange() {
+  if (viewActive.value) load({ silent: true })
+  else staleRefresh.value = true
+}
+function onWorkbenchPathChanged(payload) {
+  if (!payload || !watchId || payload.id !== watchId) return
+  if (Date.now() < selfSaveUntil) return
+  reloadAfterChange()
+}
+function onWorkbenchFileSaved(event) {
+  const detail = event?.detail || {}
+  if (Number(detail.projectId) !== props.projectId) return
+  if (detail.fileKey && detail.fileKey !== props.file.key) return
+  if (detail.paneKey === props.paneKey) { selfSaveUntil = Date.now() + 3000; return }
+  if (detail.pending) return
+  refreshWorkbenchRef()
+}
+function onOwnLiveChange(entity) {
+  if (Date.now() < selfSaveUntil) return
+  if (entity === 'assets' && props.file?.type === 'asset') refreshWorkbenchRef()
+  if (entity === 'literature' && props.file?.type === 'literature') refreshWorkbenchRef()
+}
+let refreshLiveTimer = null
+function refreshWorkbenchRef() {
+  clearTimeout(refreshLiveTimer)
+  refreshLiveTimer = setTimeout(async () => {
+    refreshLiveTimer = null
+    const file = props.file
+    if (!file || !['asset', 'literature'].includes(file.type)) return
+    try {
+      const resolved = await window.electronAPI.resolveWorkbenchFile(props.projectId, { type: file.type, assetId: file.assetId, itemId: file.itemId, attachmentId: file.attachmentId })
+      if (resolved?.path && resolved.path !== resolvedPath.value) resolvedPath.value = resolved.path
+    } catch { /* 读取时会显示具体错误 */ }
+    reloadAfterChange()
+  }, 60)
+}
+watch([resolvedPath, () => props.file?.type], () => { syncPathWatcher() }, { immediate: true })
 
 async function openDirEntry(entry) {
   if (!entry) return
@@ -194,13 +268,43 @@ onMounted(() => {
   viewRoot.value?.addEventListener('scroll', hideQuoteMenu, true)
   document.addEventListener('pointerdown', onDocumentPointerDown)
   document.addEventListener('keydown', onQuoteKeydown)
+  offPathChanged = window.electronAPI?.onWorkbenchPathChanged?.(onWorkbenchPathChanged) || null
+  offSelfSave = window.electronAPI ? onSelfSaveEvent() : null
+  offLiveAsset = onLiveChange(props.projectId, 'assets', () => onOwnLiveChange('assets'))
+  offLiveLiterature = onLiveChange(props.projectId, 'literature', () => onOwnLiveChange('literature'))
 })
-onDeactivated(hideQuoteMenu)
+function onSelfSaveEvent() {
+  window.addEventListener('bp:workbench-file-saved', onWorkbenchFileSaved)
+  return () => window.removeEventListener('bp:workbench-file-saved', onWorkbenchFileSaved)
+}
+onActivated(() => {
+  viewActive.value = true
+  if (staleRefresh.value) {
+    staleRefresh.value = false
+    if (!loading.value) load({ silent: true })
+  }
+})
+onDeactivated(() => {
+  viewActive.value = false
+  hideQuoteMenu()
+})
 onBeforeUnmount(() => {
   viewRoot.value?.removeEventListener('contextmenu', onQuoteContextMenu)
   viewRoot.value?.removeEventListener('scroll', hideQuoteMenu, true)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   document.removeEventListener('keydown', onQuoteKeydown)
+  offPathChanged?.()
+  offPathChanged = null
+  offSelfSave?.()
+  offSelfSave = null
+  offLiveAsset?.()
+  offLiveAsset = null
+  offLiveLiterature?.()
+  offLiveLiterature = null
+  watchToken += 1
+  clearTimeout(refreshLiveTimer)
+  refreshLiveTimer = null
+  releasePathWatcher()
   clearTimeout(quoteNoticeTimer)
   quoteNoticeTimer = null
   quoteNotice.value = ''
@@ -230,13 +334,13 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <PdfViewer v-else-if="payload.type === 'pdf'" :data="payload.data" :activation-token="activationToken" :project-id="projectId" :file-path="file.path || payload.path || ''" @quote="quotePdfSelection" />
-      <DocxViewer v-else-if="payload.type === 'docx'" :data="payload.data" :name="payload.name" :project-id="projectId" :file="file" :read-only="Boolean(payload.legacy)" />
-      <XlsxViewer v-else-if="payload.type === 'xlsx'" :data="payload.data" :name="payload.name" :project-id="projectId" :file="file" />
-      <PptxViewer v-else-if="payload.type === 'pptx'" :data="payload.data" :name="payload.name" :project-id="projectId" :file="file" />
+      <DocxViewer v-else-if="payload.type === 'docx'" :data="payload.data" :name="payload.name" :project-id="projectId" :file="file" :pane-key="paneKey" :file-key="file.key" :read-only="Boolean(payload.legacy)" />
+      <XlsxViewer v-else-if="payload.type === 'xlsx'" :data="payload.data" :name="payload.name" :project-id="projectId" :file="file" :pane-key="paneKey" :file-key="file.key" />
+      <PptxViewer v-else-if="payload.type === 'pptx'" :data="payload.data" :name="payload.name" :project-id="projectId" :file="file" :pane-key="paneKey" :file-key="file.key" />
       <SheetViewer v-else-if="payload.type === 'sheet'" :data="payload.data" :name="payload.name" />
       <div v-else-if="payload.type === 'image'" class="wb-image"><img :src="imageUrl" :alt="payload.name"></div>
       <div v-else-if="payload.type === 'html'" class="wb-html">
-        <iframe v-if="!htmlSource" :src="payload.url" class="wb-html-frame" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads" title="网页预览"></iframe>
+        <iframe v-if="!htmlSource" :key="htmlRevision" :src="payload.url" class="wb-html-frame" sandbox="allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads" title="网页预览"></iframe>
         <div v-else class="wb-text"><pre>{{ payload.text }}</pre></div>
         <button type="button" class="wb-html-toggle" @click="htmlSource = !htmlSource">{{ htmlSource ? '预览' : '源码' }}</button>
       </div>

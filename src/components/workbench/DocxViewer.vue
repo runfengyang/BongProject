@@ -8,6 +8,8 @@ const props = defineProps({
   name: { type: String, default: '文档.docx' },
   projectId: { type: Number, required: true },
   file: { type: Object, required: true },
+  paneKey: { type: String, default: 'main' },
+  fileKey: { type: String, default: '' },
   readOnly: { type: Boolean, default: false }
 })
 
@@ -17,7 +19,7 @@ const error = ref('')
 let mounted = false
 let token = 0
 
-const storage = useOfficeStorage(props.projectId, props.file, props.name)
+const storage = useOfficeStorage(props.projectId, props.file, props.name, { paneKey: props.paneKey, fileKey: props.fileKey })
 
 async function loadDocument() {
   const current = ++token

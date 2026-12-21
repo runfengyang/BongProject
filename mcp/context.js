@@ -74,7 +74,8 @@ function createServices(config = resolveConfig()) {
   const literature = new LiteratureService(database, config.userData)
   const bongmaster = new BongMasterService(config.bongmasterPath)
   const localNotes = new LocalNotesService(database.db)
-  const chats = new ChatService(database, { dataDir: config.userData })
+  const kimiKernelEnabled = require('../package.json').kimiKernel === true
+  const chats = new ChatService(database, { dataDir: config.userData, excludeKimiUsage: !kimiKernelEnabled, skipKimiScan: !kimiKernelEnabled })
   const pdfEngine = new PdfEngineService({ binary: config.pdfEngineBinary })
   const paperWatch = new PaperWatchService({ databasePath: config.dbPath })
 

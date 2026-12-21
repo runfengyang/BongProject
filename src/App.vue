@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import ProjectTabs from './components/ProjectTabs.vue'
 import UndoToast from './components/UndoToast.vue'
 import UpdateButton from './components/UpdateButton.vue'
+import PdfToolsDialog from './components/pdf/PdfToolsDialog.vue'
 import { useProjectStore } from './stores/project-store'
 import { useTabsStore } from './stores/tab-store'
 import { useKimiLiveStore } from './stores/kimi-live-store'
@@ -29,6 +30,11 @@ let unsubscribeToggleNavbar = null
 let unsubscribeNavFloatClick = null
 let unsubscribeNavFloatMenu = null
 let unsubscribeNavFloatAction = null
+let unsubscribeDataTransfer = null
+let unsubscribePdfEditor = null
+const externalPdfEditor = ref(null)
+const externalPdfEditorRef = ref(null)
+const dataTransfer = ref(null)
 const navFloatAccent = computed(() => projectColor(route.name === 'Project' ? Number(route.params.id) : 0))
 function avoidMenuOverWebview(pos, width, height) {
   const web = nativeWebviewRect.value
@@ -451,6 +457,11 @@ watch(() => route.fullPath, () => {
   closeRailMenu()
   if (navbarKeyboard) closeNavbar()
 })
+function openExternalPdfEditor(payload) {
+  if (!payload?.projectId || !payload?.ref || externalPdfEditor.value) return
+  externalPdfEditor.value = { projectId: Number(payload.projectId), ref: payload.ref, name: payload.name || 'PDF' }
+  nextTick(() => nextTick(() => { externalPdfEditorRef.value?.open?.() }))
+}
 onMounted(() => {
   window.addEventListener('dragover', preventFileDrop)
   window.addEventListener('drop', preventFileDrop)
@@ -476,6 +487,11 @@ onMounted(() => {
     } else if (payload.action === 'status') {
       if (payload.projectId) router.push({ name: 'Project', params: { id: payload.projectId, section: 'chat' }, query: payload.sessionId ? { session: payload.sessionId } : {} }).catch(() => {})
     }
+  }) || null
+  unsubscribePdfEditor = window.electronAPI?.onOpenPdfEditor?.(openExternalPdfEditor) || null
+  unsubscribeDataTransfer = window.electronAPI?.onDataTransferProgress?.(payload => {
+    if (payload.done) dataTransfer.value = null
+    else dataTransfer.value = { action: payload.action === 'import' ? '导入' : '导出', message: payload.message || '正在处理…' }
   }) || null
   unsubscribeTitlebarHover = window.electronAPI?.onTitlebarHover?.(payload => {
     if (isOverview.value) return
@@ -521,6 +537,8 @@ onUnmounted(() => {
   unsubscribeNavFloatClick?.()
   unsubscribeNavFloatMenu?.()
   unsubscribeNavFloatAction?.()
+  unsubscribeDataTransfer?.()
+  unsubscribePdfEditor?.()
   window.electronAPI?.updateNavFloat?.({ visible: false })
   document.removeEventListener('pointerdown', onNavbarBlankPointerDown)
   clearNavbarTimer()
@@ -574,5 +592,16 @@ onUnmounted(() => {
   </main>
   <main v-else class="bp-main"><div class="bp-panel bp-empty"><h1>请在 BongProject 桌面应用打开</h1><p>本地目录和文件需要通过桌面应用选择。</p></div></main>
   <div v-if="desktop" class="bp-update-anchor"><UpdateButton /></div>
+  <PdfToolsDialog v-if="externalPdfEditor" ref="externalPdfEditorRef" :project-id="externalPdfEditor.projectId" :file-ref="externalPdfEditor.ref" :name="externalPdfEditor.name" @closed="externalPdfEditor = null" />
   <UndoToast />
+  <div v-if="dataTransfer" class="bp-data-transfer" role="status" aria-live="polite">
+    <span class="bp-data-transfer-spinner" aria-hidden="true"></span>
+    <span>{{ dataTransfer.action }}：{{ dataTransfer.message }}</span>
+  </div>
 </template>
+
+<style scoped>
+.bp-data-transfer { position: fixed; z-index: 1300; left: 50%; bottom: 28px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100vw - 48px)); padding: 10px 16px; border: 1px solid var(--bm-border-default); border-radius: 999px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md); color: var(--bm-text-primary); font-size: 13px; }
+.bp-data-transfer-spinner { width: 14px; height: 14px; flex: none; border: 2px solid color-mix(in srgb, var(--bm-text-muted) 35%, transparent); border-top-color: var(--bm-accent-blue); border-radius: 50%; animation: bp-data-transfer-spin .8s linear infinite; }
+@keyframes bp-data-transfer-spin { to { transform: rotate(360deg); } }
+</style>

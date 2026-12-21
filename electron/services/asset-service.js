@@ -5,6 +5,9 @@ const { execFile } = require('node:child_process')
 const { promisify } = require('node:util')
 const { fileURLToPath } = require('node:url')
 const { validId } = require('./database-service')
+const { pinyinSearchText } = require('../shared/asset-query.mjs')
+
+const FOLDER_SIZE_CACHE_LIMIT = 500
 
 const KINDS = {
   paper: /\.(pdf|md|txt|docx?|rtf|tex|pages|odt)$/i,
@@ -50,7 +53,7 @@ async function inspectRoot(candidate, kind, device) {
 
 function fileRow(root, candidate, stat) {
   const name = path.basename(candidate)
-  return { path: path.relative(root, candidate) || '.', name, kind: Object.keys(KINDS).find(kind => KINDS[kind].test(name)) || 'other', size: stat.size, modified_at: Math.trunc(stat.mtimeMs), cloud_only: stat.size > 0 && stat.blocks === 0 ? 1 : 0 }
+  return { path: path.relative(root, candidate) || '.', name, kind: Object.keys(KINDS).find(kind => KINDS[kind].test(name)) || 'other', size: stat.size, modified_at: Math.trunc(stat.mtimeMs), cloud_only: stat.size > 0 && stat.blocks === 0 ? 1 : 0, pinyin: pinyinSearchText(name) }
 }
 
 async function scan(root, kind, device, signal, baseRoot = root) {
@@ -113,6 +116,50 @@ async function scan(root, kind, device, signal, baseRoot = root) {
   return { rows, folders, issue, device: scanDevice }
 }
 
+// Walks a folder on disk and sums file sizes (adapted from Arke's dirsize.rs): links are not
+// followed, unreadable subfolders mark the result partial instead of failing, and the walk
+// checks for cancellation once per batch. Skips what the scanner skips: hidden names and
+// SKIP_FOLDER (node_modules / __pycache__ / bundles).
+async function walkFolderSize(root, signal) {
+  const out = { bytes: 0, files: 0, folders: 0, partial: false }
+  const stack = [root]
+  const BATCH = 32
+  while (stack.length) {
+    if (signal?.aborted) return null
+    const dir = stack.pop()
+    let entries
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true })
+    } catch (error) {
+      if (dir === root && !out.files && !out.folders) throw error
+      out.partial = true
+      continue
+    }
+    const files = []
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue
+      if (entry.isDirectory()) {
+        if (!SKIP_FOLDER.test(entry.name)) {
+          out.folders += 1
+          stack.push(path.join(dir, entry.name))
+        }
+      } else if (entry.isFile()) {
+        files.push(path.join(dir, entry.name))
+      }
+    }
+    for (let index = 0; index < files.length; index += BATCH) {
+      if (signal?.aborted) return null
+      await Promise.all(files.slice(index, index + BATCH).map(async candidate => {
+        try {
+          const info = await fs.lstat(candidate)
+          if (info.isFile()) { out.bytes += info.size; out.files += 1 }
+        } catch { out.partial = true }
+      }))
+    }
+  }
+  return out
+}
+
 class AssetService {
   constructor(database, options = {}) {
     this.database = database
@@ -121,6 +168,9 @@ class AssetService {
     this.scanTasks = new Map()
     this.dirTasks = new Map()
     this.lastAutoRecovery = new Map()
+    this.folderSizes = new Map()
+    this.sizeTasks = new Map()
+    this.sizeControllers = new Map()
     this.onSourceScan = typeof options.onSourceScan === 'function' ? options.onSourceScan : null
   }
 
@@ -455,20 +505,20 @@ class AssetService {
         } catch { /* vanished while scanning */ }
       }))
     }
-    const upsertFile = this.db.prepare(`INSERT INTO assets (source_id, path, name, kind, size, modified_at, seen_at, present, cloud_only)
-      VALUES (@sourceId, @path, @name, @kind, @size, @modified_at, @now, 1, @cloud_only)
+    const upsertFile = this.db.prepare(`INSERT INTO assets (source_id, path, name, kind, size, modified_at, seen_at, present, cloud_only, pinyin)
+      VALUES (@sourceId, @path, @name, @kind, @size, @modified_at, @now, 1, @cloud_only, @pinyin)
       ON CONFLICT (source_id, path) DO UPDATE SET name = excluded.name, kind = excluded.kind, size = excluded.size,
-      modified_at = excluded.modified_at, seen_at = excluded.seen_at, present = 1, cloud_only = excluded.cloud_only`)
-    const upsertFolder = this.db.prepare(`INSERT INTO folders (source_id, path, name, modified_at, seen_at, present)
-      VALUES (@sourceId, @path, @name, @modified_at, @now, 1)
+      modified_at = excluded.modified_at, seen_at = excluded.seen_at, present = 1, cloud_only = excluded.cloud_only, pinyin = excluded.pinyin`)
+    const upsertFolder = this.db.prepare(`INSERT INTO folders (source_id, path, name, modified_at, seen_at, present, pinyin)
+      VALUES (@sourceId, @path, @name, @modified_at, @now, 1, @pinyin)
       ON CONFLICT (source_id, path) DO UPDATE SET name = excluded.name,
       modified_at = CASE WHEN excluded.modified_at > 0 THEN excluded.modified_at ELSE folders.modified_at END,
-      seen_at = excluded.seen_at, present = 1`)
+      seen_at = excluded.seen_at, present = 1, pinyin = excluded.pinyin`)
     this.db.transaction(() => {
       for (const row of rows) upsertFile.run({ ...row, sourceId: source.id, now })
-      for (const item of folders) upsertFolder.run({ ...item, modified_at: item.modified_at || 0, sourceId: source.id, now })
+      for (const item of folders) upsertFolder.run({ ...item, pinyin: pinyinSearchText(item.name), modified_at: item.modified_at || 0, sourceId: source.id, now })
       if (relative) {
-        upsertFolder.run({ sourceId: source.id, path: relative, name: path.basename(folder), modified_at: 0, now })
+        upsertFolder.run({ sourceId: source.id, path: relative, name: path.basename(folder), pinyin: pinyinSearchText(path.basename(folder)), modified_at: 0, now })
       }
       // 只标记当前文件夹这一层里已不存在的旧条目；根目录走覆盖索引拿 id，子目录走 path 范围索引。
       const seenFiles = new Set(rows.map(row => row.path))
@@ -497,10 +547,10 @@ class AssetService {
 
   async saveScan(source, { rows, folders = [], issue, device }) {
     const now = Date.now()
-    const upsert = this.db.prepare(`INSERT INTO assets (source_id, path, name, kind, size, modified_at, seen_at, present, cloud_only)
-      VALUES (@sourceId, @path, @name, @kind, @size, @modified_at, @now, 1, @cloud_only)
+    const upsert = this.db.prepare(`INSERT INTO assets (source_id, path, name, kind, size, modified_at, seen_at, present, cloud_only, pinyin)
+      VALUES (@sourceId, @path, @name, @kind, @size, @modified_at, @now, 1, @cloud_only, @pinyin)
       ON CONFLICT (source_id, path) DO UPDATE SET name = excluded.name, kind = excluded.kind, size = excluded.size,
-      modified_at = excluded.modified_at, seen_at = excluded.seen_at, present = 1, cloud_only = excluded.cloud_only`)
+      modified_at = excluded.modified_at, seen_at = excluded.seen_at, present = 1, cloud_only = excluded.cloud_only, pinyin = excluded.pinyin`)
     const current = this.db.prepare('SELECT path FROM sources WHERE id = ?').get(source.id)
     if (current?.path !== source.path) return
     // ponytail: batches + setImmediate yield keep a large reconnect scan from freezing the UI; raise 400 if large NAS trees still stutter.
@@ -527,13 +577,13 @@ class AssetService {
   upsertFolders(source, folders) {
     if (!folders.length) return
     const now = Date.now()
-    const upsert = this.db.prepare(`INSERT INTO folders (source_id, path, name, modified_at, seen_at, present)
-      VALUES (@sourceId, @path, @name, @modified_at, @now, 1)
+    const upsert = this.db.prepare(`INSERT INTO folders (source_id, path, name, modified_at, seen_at, present, pinyin)
+      VALUES (@sourceId, @path, @name, @modified_at, @now, 1, @pinyin)
       ON CONFLICT (source_id, path) DO UPDATE SET name = excluded.name,
       modified_at = CASE WHEN excluded.modified_at > 0 THEN excluded.modified_at ELSE folders.modified_at END,
-      seen_at = excluded.seen_at, present = 1`)
+      seen_at = excluded.seen_at, present = 1, pinyin = excluded.pinyin`)
     this.db.transaction(() => {
-      for (const folder of folders) upsert.run({ ...folder, modified_at: folder.modified_at || 0, sourceId: source.id, now })
+      for (const folder of folders) upsert.run({ ...folder, pinyin: pinyinSearchText(folder.name), modified_at: folder.modified_at || 0, sourceId: source.id, now })
     })()
   }
 
@@ -604,12 +654,12 @@ class AssetService {
   upsertRows(source, rows) {
     if (!rows.length) return
     const now = Date.now()
-    const upsert = this.db.prepare(`INSERT INTO assets (source_id, path, name, kind, size, modified_at, seen_at, present, cloud_only)
-      VALUES (@sourceId, @path, @name, @kind, @size, @modified_at, @now, 1, @cloud_only)
+    const upsert = this.db.prepare(`INSERT INTO assets (source_id, path, name, kind, size, modified_at, seen_at, present, cloud_only, pinyin)
+      VALUES (@sourceId, @path, @name, @kind, @size, @modified_at, @now, 1, @cloud_only, @pinyin)
       ON CONFLICT (source_id, path) DO UPDATE SET name = excluded.name, kind = excluded.kind, size = excluded.size,
-      modified_at = excluded.modified_at, seen_at = excluded.seen_at, present = 1, cloud_only = excluded.cloud_only`)
+      modified_at = excluded.modified_at, seen_at = excluded.seen_at, present = 1, cloud_only = excluded.cloud_only, pinyin = excluded.pinyin`)
     this.db.transaction(() => {
-      for (const row of rows) upsert.run({ ...row, sourceId: source.id, now })
+      for (const row of rows) upsert.run({ ...row, pinyin: row.pinyin ?? pinyinSearchText(row.name), sourceId: source.id, now })
       this.db.prepare('UPDATE sources SET checked_at = ? WHERE id = ?').run(now, source.id)
     })()
   }
@@ -902,6 +952,73 @@ class AssetService {
       if (error.code === 'ENOENT') this.db.prepare('UPDATE assets SET present = 0 WHERE id = ?').run(file.id)
       throw new Error('找不到可访问的原件，请检查目录或刷新索引')
     }
+  }
+
+  resolveFolderForSize(projectId, sourceId, relativePath = '') {
+    const source = this.source(projectId, sourceId)
+    if (source.kind !== 'directory') throw new Error('这个来源不是文件夹')
+    const relative = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    const folder = relative ? path.resolve(source.path, relative) : source.path
+    if (folder !== source.path && !folder.startsWith(source.path + path.sep)) throw new Error('文件夹不在来源内')
+    return { source, relative, folder }
+  }
+
+  rememberFolderSize(folder, signature, result) {
+    this.folderSizes.delete(folder)
+    this.folderSizes.set(folder, { signature, result })
+    while (this.folderSizes.size > FOLDER_SIZE_CACHE_LIMIT) {
+      const oldest = this.folderSizes.keys().next().value
+      this.folderSizes.delete(oldest)
+    }
+  }
+
+  async measureFolder(folder) {
+    let stat
+    try { stat = await fs.lstat(folder) } catch { throw new Error('文件夹不存在') }
+    if (!stat.isDirectory()) throw new Error('这不是一个文件夹')
+    const signature = `${stat.mtimeMs}:${stat.size}:${stat.ino}`
+    const cached = this.folderSizes.get(folder)
+    if (cached && cached.signature === signature) {
+      this.folderSizes.delete(folder)
+      this.folderSizes.set(folder, cached)
+      return { ...cached.result, cached: true }
+    }
+    const running = this.sizeTasks.get(folder)
+    if (running) return running
+    const controller = new AbortController()
+    this.sizeControllers.set(folder, controller)
+    const job = (async () => {
+      const result = await walkFolderSize(folder, controller.signal)
+      if (!result) throw Object.assign(new Error('已取消计算'), { cancelled: true })
+      try {
+        const after = await fs.lstat(folder)
+        if (after.mtimeMs === stat.mtimeMs) this.rememberFolderSize(folder, signature, result)
+      } catch { /* moved while measuring: skip cache */ }
+      return { ...result, cached: false }
+    })().finally(() => {
+      if (this.sizeTasks.get(folder) === job) this.sizeTasks.delete(folder)
+      if (this.sizeControllers.get(folder) === controller) this.sizeControllers.delete(folder)
+    })
+    this.sizeTasks.set(folder, job)
+    return job
+  }
+
+  async folderSize(projectId, sourceId, relativePath = '') {
+    const { source, relative, folder } = this.resolveFolderForSize(projectId, sourceId, relativePath)
+    return { ...(await this.measureFolder(folder)), sourceId: source.id, path: relative }
+  }
+
+  async localFolderSize(target) {
+    const folder = path.resolve(String(target || ''))
+    return { ...(await this.measureFolder(folder)), path: folder }
+  }
+
+  cancelFolderSizes(projectId, sourceId, relativePath = '') {
+    try {
+      const { folder } = this.resolveFolderForSize(projectId, sourceId, relativePath)
+      this.sizeControllers.get(folder)?.abort()
+    } catch { /* invalid target: nothing to cancel */ }
+    return true
   }
 }
 

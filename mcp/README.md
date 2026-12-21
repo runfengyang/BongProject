@@ -2,7 +2,7 @@
 
 BongProject 的本地 MCP Server，直接复用应用现有数据库和服务层，覆盖项目、来源、资产、工作台、文献、便签、对话和 PDF/OCR。
 
-- **61 个工具**
+- **62 个工具**
 - **8 个资源模板**
 - **2 个提示词**
 - **stdio 传输**，适配 Kimi Code、Claude Desktop、Cursor 等 MCP 客户端
@@ -95,7 +95,9 @@ BONG_PDF_OCR_MODELS
 | 文献 | `literature_collections` `literature_list` `literature_get` `literature_save` `literature_delete` `literature_restore` `literature_import_bib` `literature_import_pdf` `literature_attach` `literature_resolve_attachment` |
 | 便签 | `note_list` `note_get` `note_save` `note_delete` `note_restore` `note_categories` |
 | 对话 | `chat_scan` `chat_list` `chat_get` `chat_update` `chat_resolve_file` |
-| PDF/OCR | `pdf_status` `pdf_query` `pdf_edit` `pdf_convert` `pdf_merge` `pdf_ocr` `pdf_ocr_text` |
+| PDF/OCR | `pdf_status` `pdf_query` `pdf_edit` `pdf_open_editor` `pdf_convert` `pdf_merge` `pdf_ocr` `pdf_ocr_text` |
+
+`pdf_open_editor` 接收 `projectId` 和 PDF 文件引用（`ref`），通过 BongProject 桌面应用的本地桥接在窗口内嵌的 Darkline 编辑器中打开该 PDF，AI 在后台调用后会弹出应用内编辑界面，由用户交互编辑并保存（保存时询问覆盖原文件或另存为副本）。应用未运行时返回错误，不会排队。
 
 `open_external` 接收 `url` 和可选 `projectId`。HTTP(S) 链接优先进入指定项目或当前项目的工作台，返回 `target: "workbench"`；应用未运行、没有当前项目或本机桥接不可用时回退到 Google Chrome／系统默认浏览器，返回 `target: "external"`。请求不会排队，`mailto:` 始终交给系统。网页标签和收藏按项目隔离，Cookie/缓存使用工作台自己的共享浏览器会话，不读取系统 Chrome 配置。
 

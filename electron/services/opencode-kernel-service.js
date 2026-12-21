@@ -250,6 +250,19 @@ function sideChatPermissions() {
   ]
 }
 
+// 学习复盘会话：只读 + 仅允许写工作目录（profile 的 config/opencode）下的 skill/。
+// OpenCode 的 edit 规则 resource 是相对 cwd 的路径，绝对路径不生效。
+function learningPermissions() {
+  return [
+    { action: '*', resource: '*', effect: 'deny' },
+    { action: 'read', resource: '*', effect: 'allow' },
+    { action: 'glob', resource: '*', effect: 'allow' },
+    { action: 'grep', resource: '*', effect: 'allow' },
+    { action: 'skill', resource: '*', effect: 'allow' },
+    { action: 'edit', resource: 'skill/**', effect: 'allow' }
+  ]
+}
+
 function bytesToDataUrl(name, mediaType, buffer) {
   const type = mediaTypeOf(name, mediaType)
   return `data:${type};base64,${buffer.toString('base64')}`
@@ -2952,6 +2965,30 @@ class OpenCodeKernelService {
     this.setPermissionMode(String(data.id), 'auto')
     this.permissionSynced.add(String(data.id))
     return { agent_id: String(data.id), session_id: String(data.id) }
+  }
+
+  async startLearningSession(input = {}) {
+    const cwd = normalizeRoot(input.directory || this.home)
+    const body = {
+      location: { directory: cwd },
+      metadata: { bongproject: { side: true, learning: true } }
+    }
+    if (input.model) {
+      const ref = parseModelRef(input.model)
+      if (ref) {
+        body.model = { providerID: ref.providerID, id: ref.id }
+        if (input.thinking) body.model.variant = String(input.thinking)
+      }
+    } else {
+      const chosen = await this.pickDefaultModel().catch(() => null)
+      if (chosen) body.model = chosen
+    }
+    body.permissions = learningPermissions()
+    const data = await this.apiData('POST', '/api/session', { body, timeout: 30000 })
+    if (!data?.id) throw new OpenCodeApiError('OpenCode 没有返回学习会话')
+    const mapped = this.mapSession(data)
+    this.sessionCache.set(mapped.id, mapped)
+    return mapped
   }
 
   closeAgent(sessionId, agentId) {

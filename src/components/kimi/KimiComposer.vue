@@ -98,8 +98,9 @@ const sessionSynced = computed(() => {
   if (!expected) return false
   return props.session.source === store.kernelSource && expected === String(store.sessionId || '')
 })
-const writable = computed(() => connected.value && (props.draftMode ? sessionSynced.value : (sessionSynced.value && props.session?.agent_kind === 'main')))
+const writable = computed(() => !props.disabled && connected.value && (props.draftMode ? sessionSynced.value : (sessionSynced.value && props.session?.agent_kind === 'main')))
 const reason = computed(() => {
+  if (props.disabled) return '从备份导入的历史对话，仅可查看'
   if (!connected.value) return store.status?.connected ? `${kernelLabel.value} 需要配置` : (store.status?.error || `${kernelLabel.value} 本地服务未启动`)
   if (props.draftMode) return sessionSynced.value ? '' : '正在恢复新对话…'
   if (!props.session) return `先选择一条 ${kernelLabel.value} 对话`

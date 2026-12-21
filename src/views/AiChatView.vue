@@ -20,7 +20,7 @@ import { htmlToMarkdown } from '../utils/chat-copy.mjs'
 import { parseCommentSegments } from '../utils/chat-comment.mjs'
 import { QUOTE_CHAT_EVENT } from '../utils/quote-to-chat.mjs'
 import { splitSkillTokens } from '../utils/slash-skill.mjs'
-import { OPENCODE_ONLY } from '../utils/release-mode'
+import { CHAT_OPENCODE_ONLY } from '../utils/release-mode'
 import KimiStatusBadge from '../components/kimi/KimiStatusBadge.vue'
 import KimiComposer from '../components/kimi/KimiComposer.vue'
 import KimiInteractionCards from '../components/kimi/KimiInteractionCards.vue'
@@ -28,11 +28,13 @@ import KimiWorkingIndicator from '../components/kimi/KimiWorkingIndicator.vue'
 import KimiStatusText from '../components/kimi/KimiStatusText.vue'
 import KimiSideChat from '../components/kimi/KimiSideChat.vue'
 import KimiCommentChip from '../components/kimi/KimiCommentChip.vue'
+import ChatEmojiPicker from '../components/kimi/ChatEmojiPicker.vue'
+import { parseWechatEmoji, wechatEmojiSrc } from '../utils/wechat-emoji.mjs'
 import ChatTokenUsage from '../components/ChatTokenUsage.vue'
 import OpenCodeSettingsDialog from '../components/kimi/OpenCodeSettingsDialog.vue'
 import 'katex/dist/katex.min.css'
 
-const KimiSettingsDialog = OPENCODE_ONLY ? null : defineAsyncComponent(() => import('../components/kimi/KimiSettingsDialog.vue'))
+const KimiSettingsDialog = CHAT_OPENCODE_ONLY ? null : defineAsyncComponent(() => import('../components/kimi/KimiSettingsDialog.vue'))
 
 const props = defineProps({ projectId: { type: Number, required: true }, paneKey: { type: String, default: 'main' } })
 const api = window.electronAPI
@@ -64,6 +66,8 @@ const detailLoading = ref(false)
 const scanning = ref(false)
 const NOTICE_TTL = 9000
 const noticeText = ref('')
+const importedReadOnlyId = ref('')
+const importedReadOnly = computed(() => Boolean(selected.value?.id && selected.value.id === importedReadOnlyId.value))
 let noticeTimer = null
 // 顶部横幅只放瞬时提示：显示 N 秒后自动消失，新一轮开始或切换会话也会清空。
 // 真正需要用户处理的“本轮失败”走对话内的错误卡（errorCard），那里有继续/关闭。
@@ -89,7 +93,7 @@ const searchOpen = ref(false)
 const searchInput = ref(null)
 const CHAT_MODE_KEY = 'bong:chat:mode'
 function readChatMode(projectId) {
-  if (OPENCODE_ONLY) return 'opencode'
+  if (CHAT_OPENCODE_ONLY) return 'opencode'
   try {
     const scoped = localStorage.getItem(`${CHAT_MODE_KEY}:${projectId}`)
     if (scoped === 'opencode' || scoped === 'kimi') return scoped
@@ -1615,6 +1619,40 @@ function menuAllPinned() {
 function menuAllArchived() {
   return menuTargets().length > 0 && menuTargets().every(item => item.is_archived)
 }
+const emojiPicker = ref({ open: false, session: null, x: 8, y: 8 })
+const emojiSrcCache = new Map()
+function sessionEmojiSrc(session) {
+  const id = parseWechatEmoji(session?.emoji)
+  if (!id) return ''
+  if (!emojiSrcCache.has(id)) emojiSrcCache.set(id, wechatEmojiSrc(id))
+  return emojiSrcCache.get(id)
+}
+function openEmojiPicker(session) {
+  const rect = menuPopover.value?.getBoundingClientRect()
+  closeSessionMenu(false)
+  const width = 332
+  const height = Math.min(520, window.innerHeight - 16)
+  let x = rect ? rect.right + 8 : 16
+  if (x + width > window.innerWidth - 8) x = rect ? Math.max(8, rect.left - width - 8) : Math.max(8, window.innerWidth - width - 8)
+  const y = Math.max(8, Math.min(rect ? rect.top : 16, window.innerHeight - height - 8))
+  emojiPicker.value = { open: true, session, x: Math.round(x), y: Math.round(y) }
+}
+function closeEmojiPicker() {
+  emojiPicker.value = { open: false, session: null, x: 8, y: 8 }
+}
+function pickEmoji(value) {
+  const session = emojiPicker.value.session
+  closeEmojiPicker()
+  if (!session || !value) return
+  updateSessionsState([session], { emoji: value })
+}
+function removeEmoji() {
+  const session = emojiPicker.value.session
+  closeEmojiPicker()
+  if (!session) return
+  updateSessionsState([session], { emoji: '' })
+}
+
 async function openSessionMenu(session, event, trigger = null) {
   if (sessionMenu.value.visible && sessionMenu.value.session?.id === session.id) {
     closeSessionMenu()
@@ -1704,7 +1742,7 @@ function openKimiSettings(tab = 'account') {
 }
 
 async function applyChatMode(mode, options = {}) {
-  const next = OPENCODE_ONLY ? 'opencode' : (mode === 'opencode' ? 'opencode' : 'kimi')
+  const next = CHAT_OPENCODE_ONLY ? 'opencode' : (mode === 'opencode' ? 'opencode' : 'kimi')
   const openFirst = options.openFirst !== false
   const token = ++activeKernelSwitchToken
   composerRef.value?.flushDraft?.()
@@ -1743,7 +1781,7 @@ async function applyChatMode(mode, options = {}) {
 }
 
 async function setChatMode(mode) {
-  if (OPENCODE_ONLY) return
+  if (CHAT_OPENCODE_ONLY) return
   const next = mode === 'opencode' ? 'opencode' : 'kimi'
   if (chatMode.value === next) return
   await applyChatMode(next, { openFirst: true })
@@ -2001,16 +2039,33 @@ async function openSession(id, force = false, options = {}) {
     restoreThreadPosition(id, { bottom: openingRunning })
     if (session.source === activeSource.value && session.agent_kind === 'main' && session.source_session_id) {
       if (viewActive.value) kimi.clearProjectAlert(props.projectId)
-      if (kimi.status?.authenticated) {
+      let kernelSession = true
+      if (session.link_mode === 'imported') {
+        // 备份导入的历史会话：内核里存在才接管，否则按只读历史展示
+        kernelSession = await api.kimi.getSession(session.source_session_id).then(() => true).catch(() => false)
+        if (current !== sessionToken || project !== props.projectId || !viewActive.value) return
+      }
+      if (!kernelSession) {
+        importedReadOnlyId.value = id
+        await kimi.closeSession().catch(() => {})
+      } else if (kimi.status?.authenticated) {
+        importedReadOnlyId.value = ''
         try {
           await kimi.openSession(session.source_session_id, { hasHistory: Boolean(session.messages?.length) })
         } catch (failure) {
-          if (!silent) notice.value = errorMessage(failure)
+          if (session.link_mode === 'imported') {
+            importedReadOnlyId.value = id
+            await kimi.closeSession().catch(() => {})
+          } else if (!silent) {
+            notice.value = errorMessage(failure)
+          }
         }
       } else {
+        importedReadOnlyId.value = ''
         await kimi.closeSession()
       }
     } else {
+      importedReadOnlyId.value = session.link_mode === 'imported' ? id : ''
       await kimi.closeSession()
     }
     if (current !== sessionToken || project !== props.projectId || !viewActive.value) return
@@ -2748,6 +2803,7 @@ watch(() => props.projectId, async (id, previous) => {
   if (token !== projectToken) return
   scanChats(false)
 })
+watch(() => props.projectId, () => closeEmojiPicker())
 watch(() => kimi.status?.authenticated, authenticated => {
   if (!authenticated) return
   const session = selected.value
@@ -2789,7 +2845,7 @@ watch(transcriptRef, (element, previous) => {
         <template v-if="!searchOpen">
           <div class="bp-chat-rail-title">
             <h2 @contextmenu.prevent="openHeadMenu">{{ kernelLabel }}</h2>
-            <KimiStatusBadge v-if="!OPENCODE_ONLY && chatMode === 'kimi'" @login="openKimiSettings()" />
+            <KimiStatusBadge v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" @login="openKimiSettings()" />
           </div>
           <div class="bp-chat-rail-actions">
             <button type="button" class="bp-chat-search-toggle" :data-tooltip="`${kernelLabel} 设置`" :aria-label="`${kernelLabel} 设置`" @click="openKimiSettings()">
@@ -2801,10 +2857,10 @@ watch(transcriptRef, (element, previous) => {
             <button type="button" class="bp-chat-new-session" :disabled="!kimi.status?.authenticated" :data-tooltip="`新建 ${kernelLabel} 对话`" :aria-label="`新建 ${kernelLabel} 对话`" @click="beginDraft">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14"/></svg>
             </button>
-            <button v-if="!OPENCODE_ONLY && chatMode === 'kimi'" type="button" class="bp-chat-refresh" :class="{ spinning: scanning }" :disabled="scanning" data-tooltip="重新扫描对话" aria-label="重新扫描对话" @click="scanChats(true)">
+            <button v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" type="button" class="bp-chat-refresh" :class="{ spinning: scanning }" :disabled="scanning" data-tooltip="重新扫描对话" aria-label="重新扫描对话" @click="scanChats(true)">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg>
             </button>
-            <button v-if="!OPENCODE_ONLY" type="button" class="bp-chat-mode-toggle" :data-tooltip="chatMode === 'kimi' ? '切换到 OpenCode' : '切换到 Kimi 对话'" :aria-label="chatMode === 'kimi' ? '切换到 OpenCode' : '切换到 Kimi 对话'" @click="setChatMode(chatMode === 'kimi' ? 'opencode' : 'kimi')">
+            <button v-if="!CHAT_OPENCODE_ONLY" type="button" class="bp-chat-mode-toggle" :data-tooltip="chatMode === 'kimi' ? '切换到 OpenCode' : '切换到 Kimi 对话'" :aria-label="chatMode === 'kimi' ? '切换到 OpenCode' : '切换到 Kimi 对话'" @click="setChatMode(chatMode === 'kimi' ? 'opencode' : 'kimi')">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="7.2" y="3.6" width="9.6" height="16.8" rx="4.8"/><circle cx="12" cy="8" r="2.1" fill="currentColor" stroke="none"/></svg>
             </button>
           </div>
@@ -2819,10 +2875,12 @@ watch(transcriptRef, (element, previous) => {
         <button v-for="item in [{ id: 'active', label: '进行中' }, { id: 'done', label: '已完成' }]" :key="item.id" type="button" role="tab" :aria-selected="statusFilter === item.id" :class="{ active: statusFilter === item.id }" @click="setStatusFilter(item.id)">{{ item.label }}</button>
       </div>
       <div class="bp-chat-list" :class="{ 'has-multi-selection': selectedIds.length > 1, 'is-switching': listSwitch, 'from-left': listSwitchFrom === 'left' }">
-        <div v-for="group in groupedSessions" :key="group.id" class="bp-chat-group">
+        <template v-for="(group, groupIndex) in groupedSessions" :key="group.id">
+        <div v-if="groupIndex > 0 && !group.is_pinned && groupedSessions[groupIndex - 1].is_pinned" class="bp-chat-pin-sep" role="separator"><span>其他对话</span></div>
+        <div class="bp-chat-group">
           <div class="bp-chat-row" :class="{ active: group.id === selectedId, pinned: group.is_pinned, selected: selectedIds.includes(group.id) }">
             <button type="button" class="bp-chat-card" :aria-current="group.id === selectedId ? 'true' : undefined" @click="selectSessionRow(group, $event)" @contextmenu.prevent="contextSessionRow(group, $event, $event.currentTarget)">
-              <strong :title="group.title"><span v-if="group.is_pinned" class="bp-chat-pin">置顶</span>{{ group.title }}</strong>
+              <strong :title="group.title"><img v-if="sessionEmojiSrc(group)" class="bp-chat-emoji" :src="sessionEmojiSrc(group)" alt="" aria-hidden="true"><span v-if="group.is_pinned" class="bp-chat-pin" role="img" title="置顶" aria-label="置顶"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.1 15.05A7.3 7.3 0 1 1 9.9 18.26L5.2 20.2Z"/><circle cx="10.2" cy="11" r=".95" fill="currentColor" stroke="none"/><circle cx="14.6" cy="11" r=".95" fill="currentColor" stroke="none"/></svg></span>{{ group.title }}</strong>
               <span class="bp-chat-card-meta">
                 <time>{{ formatRelative(group.updated_at) }}</time>
                 <span v-if="liveState(group)?.key === 'running'" class="bp-chat-run-ring" title="运行中" aria-label="运行中"></span>
@@ -2838,7 +2896,7 @@ watch(transcriptRef, (element, previous) => {
           <div v-if="expandedParents[group.id] && group.children.length" class="bp-chat-children">
             <div v-for="child in group.children" :key="child.id" class="bp-chat-row is-sub" :class="{ active: child.id === selectedId, pinned: child.is_pinned, selected: selectedIds.includes(child.id) }">
               <button type="button" class="bp-chat-card is-sub" :aria-current="child.id === selectedId ? 'true' : undefined" @click="selectSessionRow(child, $event)" @contextmenu.prevent="contextSessionRow(child, $event, $event.currentTarget)">
-                <strong :title="child.title"><span v-if="child.is_pinned" class="bp-chat-pin">置顶</span>{{ child.title }}</strong>
+                <strong :title="child.title"><img v-if="sessionEmojiSrc(child)" class="bp-chat-emoji" :src="sessionEmojiSrc(child)" alt="" aria-hidden="true"><span v-if="child.is_pinned" class="bp-chat-pin" role="img" title="置顶" aria-label="置顶"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.1 15.05A7.3 7.3 0 1 1 9.9 18.26L5.2 20.2Z"/><circle cx="10.2" cy="11" r=".95" fill="currentColor" stroke="none"/><circle cx="14.6" cy="11" r=".95" fill="currentColor" stroke="none"/></svg></span>{{ child.title }}</strong>
                 <span class="bp-chat-card-meta">
                   <time>{{ formatRelative(child.updated_at) }}</time>
                   <span v-if="liveState(child)?.key === 'running'" class="bp-chat-run-ring" title="运行中" aria-label="运行中"></span>
@@ -2849,6 +2907,7 @@ watch(transcriptRef, (element, previous) => {
             </div>
           </div>
         </div>
+        </template>
         <div v-if="!groupedSessions.length" class="bp-chat-empty-list">
           <p v-if="loading">正在读取对话索引…</p>
           <p v-else-if="query">没有匹配的对话</p>
@@ -2875,10 +2934,11 @@ watch(transcriptRef, (element, previous) => {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         </button>
         <button v-if="railCollapsed" ref="quickSwitchTriggerRef" type="button" class="bp-chat-head-title" :class="{ active: quickSwitchOpen }" :title="draftMode ? kimi.draft.cwd : (selectedDescription || selected.title)" aria-haspopup="menu" :aria-expanded="quickSwitchOpen" aria-controls="bp-chat-quick-switch" @click.stop="toggleQuickSwitch">
+          <img v-if="!draftMode && sessionEmojiSrc(selected)" class="bp-chat-head-emoji" :src="sessionEmojiSrc(selected)" alt="" aria-hidden="true">
           <span>{{ draftMode ? '新对话' : selected.title }}</span>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </button>
-        <h2 v-else :title="draftMode ? kimi.draft.cwd : (selectedDescription || selected.title)">{{ draftMode ? '新对话' : selected.title }}</h2>
+        <h2 v-else :title="draftMode ? kimi.draft.cwd : (selectedDescription || selected.title)"><img v-if="!draftMode && sessionEmojiSrc(selected)" class="bp-chat-head-emoji" :src="sessionEmojiSrc(selected)" alt="" aria-hidden="true">{{ draftMode ? '新对话' : selected.title }}</h2>
         <button v-if="canChat && !draftMode" type="button" class="bp-chat-side-btn" :class="{ active: kimi.sideVisible, 'is-running': kimi.sideVisible && kimi.sideBusy }" :title="kimi.sideVisible ? (kimi.sideBusy ? '侧边聊天进行中 · 点击收起' : '关闭侧边聊天') : '打开侧边聊天'" @click="toggleSideChat">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h10a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3H8l-4 4V6Z"/><path d="M20 8v8a2 2 0 0 1-2 2h-3"/></svg>
           侧边聊天
@@ -2891,7 +2951,7 @@ watch(transcriptRef, (element, previous) => {
         <span>{{ notice }}</span>
         <button type="button" class="bp-chat-notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
       </div>
-      <nav v-if="!OPENCODE_ONLY && chatMode === 'kimi' && (selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息">
+      <nav v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi' && (selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息">
         <button v-for="mark in jumpMarks" :key="mark.seq" type="button" class="bp-chat-jump" :class="{ active: mark.seq === activeJumpSeq }" :aria-label="mark.label || '跳转到消息'" @click="jumpToSeq(mark.seq)">
           <span>{{ mark.label || '消息' }}</span>
         </button>
@@ -3112,22 +3172,29 @@ watch(transcriptRef, (element, previous) => {
         </button>
       </div>
       <KimiInteractionCards v-if="(selected || draftMode) && kimi.interactionList.length" :interactions="kimi.interactionList" @resolved="scheduleSettle(160)" />
-      <KimiComposer :key="chatMode" ref="composerRef" v-if="(selected || draftMode)" :project-id="projectId" :session="selected" :draft-mode="draftMode" :draft-owner="draftOwnerId" :pending-session-id="pendingSessionApiId" :roots="kimiRoots" @sent="onComposerSent" @error="onComposerError" @fork="forkCurrent" @login="openKimiSettings('account')" @expand="composerExpanded = $event" @preview-image="openImagePreview" />
+      <KimiComposer :key="chatMode" ref="composerRef" v-if="(selected || draftMode)" :project-id="projectId" :session="selected" :draft-mode="draftMode" :draft-owner="draftOwnerId" :pending-session-id="pendingSessionApiId" :roots="kimiRoots" :disabled="importedReadOnly" @sent="onComposerSent" @error="onComposerError" @fork="forkCurrent" @login="openKimiSettings('account')" @expand="composerExpanded = $event" @preview-image="openImagePreview" />
     </section>
 
     <KimiSideChat v-if="kimi.sideVisible" :project-id="projectId" @open-file="openDeliveredFile" @open-web="openWebPage" />
 
     <div v-if="quickSwitchOpen" id="bp-chat-quick-switch" ref="quickSwitchMenuRef" class="bp-chat-quick-switch" role="menu" aria-label="其他对话" :style="{ left: `${quickSwitchPos.x}px`, top: `${quickSwitchPos.y}px` }" @keydown="onQuickSwitchKeydown" @click.stop>
       <button v-for="item in quickSwitchSessions" :key="item.id" type="button" role="menuitem" class="bp-chat-quick-item" :title="item.title" @click="switchQuickSession(item)">
+        <img v-if="sessionEmojiSrc(item)" class="bp-chat-quick-emoji" :src="sessionEmojiSrc(item)" alt="" aria-hidden="true">
         <span class="bp-chat-quick-title">{{ item.title }}</span>
         <time class="bp-chat-quick-time">{{ formatRelative(item.updated_at) }}</time>
       </button>
       <p v-if="!quickSwitchSessions.length" class="bp-chat-quick-empty">没有其他对话</p>
     </div>
 
+    <ChatEmojiPicker v-if="emojiPicker.open" :x="emojiPicker.x" :y="emojiPicker.y" :current="emojiPicker.session?.emoji || ''" @pick="pickEmoji" @remove="removeEmoji" @close="closeEmojiPicker" />
+
     <div ref="menuPopover" popover="manual" class="bp-chat-menu bp-cmenu" role="menu" aria-label="对话操作" @keydown="onMenuKeydown">
       <template v-if="sessionMenu.session">
         <p v-if="menuTargetCount() > 1" class="bp-chat-menu-count">已选 {{ menuTargetCount() }} 个对话</p>
+        <button v-if="menuTargetCount() === 1" type="button" role="menuitem" :disabled="Boolean(mutatingId)" @click="openEmojiPicker(sessionMenu.session)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8.5"/><path d="M8.3 13.6c.9 1.3 2.1 2 3.7 2s2.8-.7 3.7-2"/><circle cx="9" cy="9.8" r=".9" fill="currentColor" stroke="none"/><circle cx="15" cy="9.8" r=".9" fill="currentColor" stroke="none"/></svg>
+          设置 Emoji…
+        </button>
         <button v-if="menuTargetCount() === 1" type="button" role="menuitem" :disabled="Boolean(mutatingId)" @click="openRename(sessionMenu.session)">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 20h4l10-10-4-4L4 16Z"/><path d="m13.5 6.5 4 4"/></svg>
           重命名
@@ -3166,7 +3233,7 @@ watch(transcriptRef, (element, previous) => {
     </div>
 
     <div v-if="headMenu.visible" class="bp-overview-menu bp-chat-head-menu bp-cmenu" :style="{ left: `${headMenu.x}px`, top: `${headMenu.y}px` }" role="menu" @click.stop @contextmenu.prevent>
-      <button v-if="!OPENCODE_ONLY && chatMode === 'kimi'" type="button" class="bp-overview-menu-item" role="menuitem" @click="openKimiWeb">
+      <button v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" type="button" class="bp-overview-menu-item" role="menuitem" @click="openKimiWeb">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>
         <span>打开 Kernel 界面</span>
       </button>
@@ -3278,7 +3345,7 @@ watch(transcriptRef, (element, previous) => {
       </div>
     </Teleport>
 
-    <component :is="KimiSettingsDialog" v-if="!OPENCODE_ONLY && chatMode === 'kimi'" :open="kimiSettingsOpen" :initial-tab="kimiSettingsTab" @close="kimiSettingsOpen = false" />
+    <component :is="KimiSettingsDialog" v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" :open="kimiSettingsOpen" :initial-tab="kimiSettingsTab" @close="kimiSettingsOpen = false" />
     <OpenCodeSettingsDialog v-else :open="kimiSettingsOpen" @close="kimiSettingsOpen = false" />
   </div>
 </template>
@@ -3361,7 +3428,14 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat-row.active .bp-chat-card { color: var(--bm-text-primary); }
 .bp-chat-card strong { min-width: 0; overflow: hidden; color: #1d1d1f; font-size: 14.5px; font-weight: 600; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
 .bp-chat-row.active strong { color: var(--bm-text-primary); font-weight: 650; }
-.bp-chat-pin { display: inline-block; margin-right: 5px; padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, var(--bm-text-primary) 8%, transparent); color: var(--bm-text-secondary); font-size: 9px; font-weight: 650; vertical-align: 1px; }
+.bp-chat-pin { display: inline-flex; align-items: center; margin-right: 4px; color: var(--bm-text-secondary); vertical-align: -3.5px; }
+.bp-chat-row.active .bp-chat-pin { color: var(--bm-text-primary); }
+.bp-chat-pin svg { width: 14px; height: 14px; display: block; }
+.bp-chat-emoji { display: inline-block; width: 17px; height: 17px; margin-right: 5px; vertical-align: -3px; object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; }
+.bp-chat-head-emoji { display: inline-block; width: 18px; height: 18px; margin-right: 6px; vertical-align: -3.5px; object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; }
+.bp-chat-quick-emoji { width: 15px; height: 15px; flex: none; object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; }
+.bp-chat-pin-sep { display: flex; align-items: center; gap: 8px; margin: 7px 7px 4px; color: var(--bm-text-muted); font-size: 10.5px; line-height: 1.3; }
+.bp-chat-pin-sep::before, .bp-chat-pin-sep::after { content: ''; height: 1px; flex: 1; background: var(--bm-border-subtle); }
 .bp-chat-card-meta { display: inline-flex; align-items: center; gap: 5px; min-width: 0; color: var(--bm-text-muted); font: 10.5px var(--bm-font-data); }
 .bp-chat-card-meta time { flex: none; }
 .bp-chat-card-meta:has(.bp-chat-run-ring) time { display: none; }

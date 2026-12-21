@@ -9,6 +9,7 @@ const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js')
 const { createServices } = require('../mcp/context')
 const { createMcpServer } = require('../mcp/server')
 const { listenForBrowserOpens } = require('../electron/services/browser-bridge-service')
+const { listenForPdfEditRequests } = require('../electron/services/pdf-edit-bridge-service')
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bong-mcp-'))
 const dbPath = path.join(tmp, 'database.db')
@@ -47,7 +48,7 @@ fs.writeFileSync(path.join(sourcePath, 'notes.md'), '# MCP source\n\nhello')
   const listed = await client.listTools()
   const names = new Set(listed.tools.map(tool => tool.name))
   assert.ok(names.size >= 40, `expected a broad tool set, got ${names.size}`)
-  for (const name of ['project_list', 'project_save', 'source_add', 'asset_list', 'literature_save', 'note_save', 'chat_get', 'pdf_edit', 'workbench_save', 'file_read', 'paper_search', 'paper_get', 'paper_library_stats', 'paper_save_to_project']) {
+  for (const name of ['project_list', 'project_save', 'source_add', 'asset_list', 'literature_save', 'note_save', 'chat_get', 'pdf_edit', 'pdf_open_editor', 'workbench_save', 'file_read', 'paper_search', 'paper_get', 'paper_library_stats', 'paper_save_to_project']) {
     assert.ok(names.has(name), `missing tool ${name}`)
   }
   const promptList = await client.listPrompts()
@@ -78,6 +79,24 @@ fs.writeFileSync(path.join(sourcePath, 'notes.md'), '# MCP source\n\nhello')
   const undone = await call('asset_undo', { projectId: project.id, token: renamed.undo.token })
   assert.equal(undone.relativePath, 'notes.md')
   assert.ok(fs.existsSync(path.join(sourcePath, 'notes.md')))
+
+  fs.writeFileSync(path.join(sourcePath, 'mcp-paper.pdf'), '%PDF-1.4\n%%EOF\n')
+  await call('source_refresh', { projectId: project.id })
+  const pdfAsset = (await call('asset_list', { projectId: project.id })).assets.find(file => file.name === 'mcp-paper.pdf')
+  assert.ok(pdfAsset, 'refreshed source should index mcp-paper.pdf')
+  const pdfRequests = []
+  const editBridge = await listenForPdfEditRequests(tmp, async input => { pdfRequests.push(input); return { delivered: true, name: 'mcp-paper.pdf' } })
+  try {
+    const opened = await call('pdf_open_editor', { projectId: project.id, ref: { type: 'asset', assetId: pdfAsset.id } })
+    assert.equal(opened.opened, true)
+    assert.equal(opened.editor, 'darkline-embedded')
+    assert.deepEqual(pdfRequests, [{ projectId: project.id, ref: { type: 'asset', assetId: pdfAsset.id } }])
+  } finally {
+    await editBridge.close()
+  }
+  const noEditor = await client.callTool({ name: 'pdf_open_editor', arguments: { projectId: project.id, ref: { type: 'asset', assetId: pdfAsset.id } } })
+  assert.equal(noEditor.isError, true)
+  assert.match(textValue(noEditor), /未运行|没有响应/)
 
   const literature = await call('literature_save', { projectId: project.id, title: 'MCP Paper', authors: 'Yang', year: 2026 })
   assert.equal(literature.title, 'MCP Paper')
@@ -148,7 +167,7 @@ fs.writeFileSync(path.join(sourcePath, 'notes.md'), '# MCP source\n\nhello')
   assert.match(textValue(invalidBrowserProject), /未找到该项目/)
 
   const overview = await call('project_overview', { projectId: project.id })
-  assert.equal(overview.counts.assets, 1)
+  assert.equal(overview.counts.assets, 2)
   assert.equal(overview.counts.literature, 3)
   assert.equal(overview.counts.notes, 1)
   assert.deepEqual(await call('chat_list', { projectId: project.id }), [])

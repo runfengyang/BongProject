@@ -162,16 +162,22 @@ function parseMetadata(value) {
 function normalizeSessionChanges(changes) {
   if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new Error('无效的对话修改')
   const keys = Object.keys(changes)
-  if (!keys.length || keys.some(key => !['title', 'is_pinned', 'is_archived'].includes(key))) throw new Error('无效的对话修改')
+  if (!keys.length || keys.some(key => !['title', 'emoji', 'is_pinned', 'is_archived'].includes(key))) throw new Error('无效的对话修改')
   let title = null
   if (keys.includes('title')) {
     title = typeof changes.title === 'string' ? changes.title.trim() : ''
     if (!title || title.length > MAX_TITLE_LENGTH || /[\x00-\x1F\x7F]/.test(title)) throw new Error(`请输入不超过 ${MAX_TITLE_LENGTH} 字的单行标题`)
   }
+  let emoji = null
+  if (keys.includes('emoji')) {
+    emoji = typeof changes.emoji === 'string' ? changes.emoji.trim() : ''
+    if (emoji.length > 32 || (emoji && !/^[a-z0-9:_-]+$/i.test(emoji))) throw new Error('无效的 Emoji')
+  }
   if (keys.includes('is_pinned') && typeof changes.is_pinned !== 'boolean') throw new Error('无效的置顶状态')
   if (keys.includes('is_archived') && typeof changes.is_archived !== 'boolean') throw new Error('无效的归档状态')
   return {
     title,
+    emoji,
     pinned: keys.includes('is_pinned') ? Number(changes.is_pinned) : null,
     archived: keys.includes('is_archived') ? Number(changes.is_archived) : null
   }
@@ -224,6 +230,8 @@ class ChatService {
     this.tokenMonitorKey = ''
     this.tokenMonitorArchiveKey = ''
     this.userDataDir = options.dataDir || ''
+    this.excludeKimiUsage = Boolean(options.excludeKimiUsage)
+    this.skipKimiScan = Boolean(options.skipKimiScan)
   }
 
   onIndexChange(callback) {
@@ -238,7 +246,7 @@ class ChatService {
   }
 
   startWatching() {
-    if (this.watchHandle) return
+    if (this.watchHandle || this.skipKimiScan) return
     try {
       this.watchHandle = fs.watch(this.kimiRoot, { recursive: true }, (_event, filename) => this.onWatchEvent(filename))
       this.watchHandle.on?.('error', () => { /* fall back to periodic scans */ })
@@ -340,7 +348,7 @@ class ChatService {
   }
 
   refreshProjectLinks() {
-    const sessions = this.db.prepare("SELECT id, cwd, source FROM chat_sessions WHERE link_mode != 'manual'").all()
+    const sessions = this.db.prepare("SELECT id, cwd, source FROM chat_sessions WHERE link_mode NOT IN ('manual', 'imported')").all()
     const update = this.db.prepare('UPDATE chat_sessions SET project_id = ?, link_mode = ? WHERE id = ?')
     const run = this.db.transaction(() => {
       for (const session of sessions) {
@@ -628,6 +636,11 @@ class ChatService {
   }
 
   async runScan(options = {}) {
+    if (this.skipKimiScan) {
+      this.refreshProjectLinks()
+      const sessions = this.db.prepare('SELECT count(*) AS value FROM chat_sessions').get().value
+      return { scanned: 0, updated: 0, sessions }
+    }
     const force = Boolean(options.force)
     const full = force || !this.scannedOnce
     this.scannedOnce = true
@@ -739,32 +752,36 @@ class ChatService {
 
   todayTokenTotal() {
     const day = usageDay(Date.now())
+    const excludeKimi = this.excludeKimiUsage ? " AND s.source != 'kimi'" : ''
+    const excludeKimiImported = this.excludeKimiUsage ? " AND i.source != 'kimi'" : ''
     const native = this.db.prepare(`
       SELECT COALESCE(SUM(u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens), 0) AS total
       FROM token_usage u JOIN chat_sessions s ON s.id = u.session_id
-      WHERE s.parser_version = ? AND s.project_id IS NOT NULL AND u.day = ?`).get(CHAT_PARSER_VERSION, day).total
+      WHERE s.parser_version = ? AND s.project_id IS NOT NULL AND u.day = ?${excludeKimi}`).get(CHAT_PARSER_VERSION, day).total
     const imported = this.db.prepare(`
       SELECT COALESCE(SUM(i.tokens), 0) AS total
       FROM token_usage_import i
       LEFT JOIN chat_sessions s ON s.source = i.source AND s.source_session_id = i.source_session_id AND s.agent_kind = 'main'
       WHERE i.project_id IS NOT NULL AND i.day = ?
-        AND (s.id IS NULL OR NOT EXISTS (SELECT 1 FROM token_usage u WHERE u.session_id = s.id))`).get(day).total
+        AND (s.id IS NULL OR NOT EXISTS (SELECT 1 FROM token_usage u WHERE u.session_id = s.id))${excludeKimiImported}`).get(day).total
     return Math.max(0, Number(native) || 0) + Math.max(0, Number(imported) || 0)
   }
 
   tokenUsage(projectId) {
+    const excludeKimi = this.excludeKimiUsage ? " AND s.source != 'kimi'" : ''
+    const excludeKimiImported = this.excludeKimiUsage ? " AND i.source != 'kimi'" : ''
     const native = this.db.prepare(`
       SELECT u.day AS day, u.model AS model,
         SUM(u.input_tokens) AS input, SUM(u.output_tokens) AS output,
         SUM(u.cache_read_tokens) AS cacheRead, SUM(u.cache_write_tokens) AS cacheWrite
       FROM token_usage u JOIN chat_sessions s ON s.id = u.session_id
-      WHERE s.project_id = ? AND s.parser_version = ?
+      WHERE s.project_id = ? AND s.parser_version = ?${excludeKimi}
       GROUP BY u.day, u.model`).all(projectId, CHAT_PARSER_VERSION)
     const imported = this.db.prepare(`
       SELECT i.day AS day, i.model AS model, SUM(i.tokens) AS tokens
       FROM token_usage_import i
       LEFT JOIN chat_sessions s ON s.source = i.source AND s.source_session_id = i.source_session_id AND s.agent_kind = 'main'
-      WHERE i.project_id = ? AND (s.id IS NULL OR NOT EXISTS (SELECT 1 FROM token_usage u WHERE u.session_id = s.id))
+      WHERE i.project_id = ? AND (s.id IS NULL OR NOT EXISTS (SELECT 1 FROM token_usage u WHERE u.session_id = s.id))${excludeKimiImported}
       GROUP BY i.day, i.model`).all(projectId)
     const models = new Map()
     const days = new Map()
@@ -796,7 +813,7 @@ class ChatService {
       SELECT 1 FROM chat_messages m WHERE m.session_id = chat_sessions.id AND m.role IN ('user', 'assistant')
         AND instr(lower(m.content), lower(@needle)) > 0
     ))` : ''
-    return this.db.prepare(`SELECT id, source, source_session_id, ${CHAT_TITLE} AS title, cwd, model, parent_id, agent_kind, agent_name,
+    return this.db.prepare(`SELECT id, source, source_session_id, ${CHAT_TITLE} AS title, emoji, cwd, model, parent_id, agent_kind, agent_name,
         started_at, updated_at, message_count, is_pinned, is_archived
       FROM chat_sessions WHERE project_id = @projectId AND parser_version = @parserVersion
         AND (source != 'kimi' OR agent_kind != 'main' OR COALESCE(NULLIF(custom_title, ''), title) != '') ${search}
@@ -805,7 +822,7 @@ class ChatService {
 
   recentSessions(limit = 6) {
     const count = Math.max(1, Math.min(12, Number(limit) || 6))
-    return this.db.prepare(`SELECT s.id, s.project_id, s.source, s.source_session_id, COALESCE(NULLIF(s.custom_title, ''), s.title) AS title,
+    return this.db.prepare(`SELECT s.id, s.project_id, s.source, s.source_session_id, COALESCE(NULLIF(s.custom_title, ''), s.title) AS title, s.emoji,
         COALESCE(s.updated_at, s.started_at, 0) AS updated_at, p.name AS project_name
       FROM chat_sessions s JOIN projects p ON p.id = s.project_id
       WHERE s.parser_version = @parserVersion AND COALESCE(s.is_archived, 0) = 0
@@ -857,7 +874,7 @@ class ChatService {
 
   pruneOpenCodeSessions(validSourceIds) {
     const valid = validSourceIds instanceof Set ? validSourceIds : new Set(validSourceIds || [])
-    const rows = this.db.prepare("SELECT id, source_session_id FROM chat_sessions WHERE source = 'opencode'").all()
+    const rows = this.db.prepare("SELECT id, source_session_id FROM chat_sessions WHERE source = 'opencode' AND link_mode NOT IN ('manual', 'imported')").all()
     let removed = 0
     for (const row of rows) {
       if (valid.has(String(row.source_session_id || ''))) continue
@@ -903,10 +920,11 @@ class ChatService {
     return this.db.transaction(() => {
       const updated = this.db.prepare(`UPDATE chat_sessions SET
           custom_title = COALESCE(@title, custom_title),
+          emoji = COALESCE(@emoji, emoji),
           is_pinned = COALESCE(@pinned, is_pinned),
           is_archived = COALESCE(@archived, is_archived)
         WHERE id = @id AND project_id = @projectId AND parser_version = @parserVersion
-        RETURNING id, ${CHAT_TITLE} AS title, is_pinned, is_archived`).get({
+        RETURNING id, ${CHAT_TITLE} AS title, emoji, is_pinned, is_archived`).get({
         id: String(sessionId), projectId, parserVersion: CHAT_PARSER_VERSION, ...values
       })
       if (!updated) throw new Error('没有找到这条对话')
@@ -988,14 +1006,15 @@ class ChatService {
       if (found !== ids.length) throw new Error('没有找到这些对话')
       const rows = this.db.prepare(`UPDATE chat_sessions SET
           custom_title = COALESCE(@title, custom_title),
+          emoji = COALESCE(@emoji, emoji),
           is_pinned = COALESCE(@pinned, is_pinned),
           is_archived = COALESCE(@archived, is_archived)
         WHERE project_id = @projectId AND parser_version = @parserVersion AND id IN (${placeholders})
-        RETURNING id, ${CHAT_TITLE} AS title, is_pinned, is_archived`).all(params)
+        RETURNING id, ${CHAT_TITLE} AS title, emoji, is_pinned, is_archived`).all(params)
       if (values.archived != null) this.cascadeArchive(projectId, ids, values.archived)
       return rows
     })()
   }
 }
 
-module.exports = { ChatService }
+module.exports = { ChatService, CHAT_PARSER_VERSION }

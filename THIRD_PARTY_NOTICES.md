@@ -44,7 +44,7 @@ directory at runtime.
 
 Upstream project: https://github.com/anomalyco/opencode
 License: MIT
-Bundled version: 2.6.4
+Bundled version: 2.6.6
 
 ## whisper.cpp
 
@@ -54,3 +54,36 @@ on first use and are not part of this repository.
 
 Upstream project: https://github.com/ggml-org/whisper.cpp
 License: MIT
+
+## Darkline
+
+The PDF editor opened from "编辑 PDF" is Darkline, bundled unmodified under
+`vendor/darkline/Darkline.app` (installed with `npm run fetch:darkline` from the
+official macOS release) and its official web build under `vendor/darkline-web`
+(installed with `npm run fetch:darkline-web`, including the WebAssembly OCR models).
+It is dual-licensed under MIT or Apache-2.0, at your option.
+
+Upstream project: https://github.com/anomalyco/darkline
+License: MIT OR Apache-2.0
+Bundled version: 1.3.1 (web build 1.3.1+2f11e759c7c3)
+
+## pinyin-pro (data)
+
+`electron/shared/pinyin-data.mjs` is a reading table generated from pinyin-pro 3.29.5
+(tone-less primary and polyphonic readings for CJK U+4E00..U+9FFF). Only the generated
+data is included; pinyin-pro itself is not bundled.
+
+Upstream project: https://github.com/zh-lx/pinyin-pro
+License: MIT
+Version: 3.29.5
+
+## Arke (design ideas)
+
+The asset query syntax, match-class ranking with frecency, multi-key sorting, folder-size
+walk, per-folder view memory, and folder watch batching under `electron/shared/asset-query.mjs`,
+`electron/services/frecency-service.js`, `electron/services/asset-watch-service.js` and
+`electron/services/asset-service.js` are adapted from the design of Arke
+(no source code copied).
+
+Upstream project: https://github.com/Koimsurai/Arke
+License: AGPL-3.0

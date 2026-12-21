@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { SpreadsheetEditor } from 'xlsx-vue-viewer'
 import { bytesFromBase64, cleanFileError, useOfficeStorage } from '../../composables/useOfficeFile'
 
@@ -7,13 +7,17 @@ const props = defineProps({
   data: { type: String, required: true },
   name: { type: String, default: '工作簿.xlsx' },
   projectId: { type: Number, required: true },
-  file: { type: Object, required: true }
+  file: { type: Object, required: true },
+  paneKey: { type: String, default: 'main' },
+  fileKey: { type: String, default: '' }
 })
 
 const loading = ref(true)
 const error = ref('')
 const content = computed(() => bytesFromBase64(props.data))
-const storage = useOfficeStorage(props.projectId, props.file, props.name)
+const storage = useOfficeStorage(props.projectId, props.file, props.name, { paneKey: props.paneKey, fileKey: props.fileKey })
+const editorKey = computed(() => `${props.data.length}:${props.data.slice(0, 48)}:${props.data.slice(-48)}`)
+watch(() => props.data, () => { loading.value = true; error.value = '' })
 
 function onReady() {
   loading.value = false
@@ -27,6 +31,7 @@ function onError(failure) {
 <template>
   <div class="wb-office">
     <SpreadsheetEditor
+      :key="editorKey"
       class="wb-office-editor"
       :bytes="content"
       :file-name="name"

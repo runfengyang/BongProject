@@ -17,6 +17,32 @@ function stepSpring(spring, dt, eps = 0.05, veps = 0.3, k = SPRING_K, c = SPRING
   return Math.abs(spring.x - spring.target) < eps && Math.abs(spring.v) < veps
 }
 
+function easeOutCubic(value) {
+  const t = clamp(value, 0, 1)
+  const inverted = 1 - t
+  return 1 - inverted * inverted * inverted
+}
+
+export function settleDuration(from, to) {
+  return clamp(100 + Math.abs(to - from) * 0.5, 110, 230)
+}
+
+/**
+ * Release tween: cubic Hermite from `from` to `to` in `dur` ms, starting with `v0` px/s
+ * and coming to rest on arrival. Replaces the spring settle so the drag ends in a fixed,
+ * short time instead of waiting for an exponential tail (~400ms) to cross a sub-pixel
+ * threshold, which read as a stall before the order committed.
+ */
+export function settleValue(from, to, v0, dur, t) {
+  const s = clamp(t / dur, 0, 1)
+  const span = Math.abs(to - from)
+  const maxV = span < 4 ? 0 : (span * 1.5 + 24) / (dur / 1000)
+  const v = clamp(v0, -maxV, maxV)
+  const s2 = s * s
+  const s3 = s2 * s
+  return (2 * s3 - 3 * s2 + 1) * from + (s3 - 2 * s2 + s) * (dur / 1000) * v + (3 * s2 - 2 * s3) * to
+}
+
 export function tabInsertionIndex(slots, index, center) {
   let ins = 0
   for (let i = 0; i < slots.length; i++) {
@@ -238,11 +264,22 @@ export function createFloatingTabDrag(container, options = {}) {
     if (!d) return
     drag = null
     const target = d.slots[d.ins]
+    const fromX = d.gx
+    const duration = settleDuration(fromX, target.left)
+    for (const spring of d.springs.values()) {
+      spring.from = spring.x
+      spring.to = spring.target
+    }
     settle = {
       ...d,
-      springX: { x: d.gx, v: d.vx, target: target.left },
-      springY: { x: d.gy, v: d.springY.v, target: target.top },
-      springP: d.springP
+      settleStart: performance.now(),
+      settleDur: duration,
+      fromX,
+      fromVX: d.vx,
+      fromY: d.gy,
+      toX: target.left,
+      toY: target.top,
+      fromP: clamp(d.springP.x, 0, 1)
     }
     ensureLoop()
   }
@@ -260,39 +297,39 @@ export function createFloatingTabDrag(container, options = {}) {
       const dt = clamp((now - lastT) / 1000, 0.001, 0.033)
       lastT = now
       let alive = false
-      const d = drag || settle
-      if (d) {
-        for (const [node, spring] of d.springs) {
+      if (drag) {
+        const cur = drag
+        for (const [node, spring] of cur.springs) {
           const done = stepSpring(spring, dt)
           node.style.transform = `translateX(${spring.x.toFixed(2)}px)`
           if (!done) alive = true
         }
-        if (drag) {
-          const cur = drag
-          if (now - cur.lastXTime > 70) cur.vx *= Math.pow(0.0001, dt)
-          stepSpring(cur.springY, dt)
-          cur.gy = cur.springY.x
-          const lift = cur.base.top - cur.gy
-          cur.springP.x = smoothstep(0.2, 3.5, lift)
-          cur.springP.v = 0
-          renderGhost(cur, clamp(cur.springP.x, 0, 1))
+        if (now - cur.lastXTime > 70) cur.vx *= Math.pow(0.0001, dt)
+        stepSpring(cur.springY, dt)
+        cur.gy = cur.springY.x
+        const lift = cur.base.top - cur.gy
+        cur.springP.x = smoothstep(0.2, 3.5, lift)
+        cur.springP.v = 0
+        renderGhost(cur, clamp(cur.springP.x, 0, 1))
+        alive = true
+      } else if (settle) {
+        const cur = settle
+        const t = now - cur.settleStart
+        const eased = easeOutCubic(t / cur.settleDur)
+        cur.gx = settleValue(cur.fromX, cur.toX, cur.fromVX, cur.settleDur, t)
+        cur.gy = cur.fromY + (cur.toY - cur.fromY) * eased
+        renderGhost(cur, clamp(cur.fromP * (1 - eased), 0, 1))
+        for (const [node, spring] of cur.springs) {
+          const x = spring.from + (spring.to - spring.from) * eased
+          node.style.transform = `translateX(${x.toFixed(2)}px)`
+        }
+        if (t >= cur.settleDur) {
+          cur.gx = cur.toX
+          cur.gy = cur.toY
+          renderGhost(cur, 0)
+          commitSettle()
+        } else {
           alive = true
-        } else if (settle) {
-          const cur = settle
-          const doneX = stepSpring(cur.springX, dt)
-          const doneY = stepSpring(cur.springY, dt)
-          cur.gx = cur.springX.x
-          cur.gy = cur.springY.x
-          cur.vx = cur.springX.v
-          cur.springP.target = 0
-          const doneP = stepSpring(cur.springP, dt, 0.003, 0.03, 700, 48)
-          renderGhost(cur, clamp(cur.springP.x, 0, 1))
-          const springsDone = [...cur.springs.values()].every(spring => Math.abs(spring.x - spring.target) < 0.05 && Math.abs(spring.v) < 0.4)
-          if (doneX && doneY && doneP && springsDone) {
-            commitSettle()
-          } else {
-            alive = true
-          }
         }
       }
       if (alive && (drag || settle)) raf = requestAnimationFrame(tick)

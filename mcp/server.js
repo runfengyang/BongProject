@@ -8,6 +8,7 @@ const { McpServer, ResourceTemplate } = require('@modelcontextprotocol/sdk/serve
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js')
 const { ocrPdf, ocrText } = require('../electron/services/pdf-ocr-service')
 const { normalizeExternalUrl, openExternalBrowser, requestBrowserOpen } = require('../electron/services/browser-bridge-service')
+const { requestPdfEdit } = require('../electron/services/pdf-edit-bridge-service')
 const { createServices, resolveConfig } = require('./context')
 
 if (process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1') {
@@ -690,6 +691,22 @@ function createMcpServer(context, options = {}) {
     assertOutput(file.path, target)
     await ensureParent(target)
     return { ...(await context.pdfEngine.request(method, { ...params, input: file.path, output: target })), output: target }
+  })
+  registerTool(server, 'pdf_open_editor', {
+    title: '在 BongProject 中打开 PDF 编辑器',
+    description: '在 BongProject 桌面窗口内嵌的 Darkline PDF 编辑器中打开项目的 PDF，供用户交互标注、改文字、整理页面、表单、签名并保存。这是应用内编辑器（AI 在后台调用后会在 BongProject 窗口弹出编辑界面），与无头的 pdf_edit 不同：它不直接改写文件，而是打开编辑器等待用户操作。',
+    inputSchema: { projectId, ref: fileRef },
+    annotations: write
+  }, async ({ projectId, ref }) => {
+    const file = await resolvePdf(context, projectId, ref)
+    const response = await requestPdfEdit(context.config.userData, { projectId, ref })
+    if (!response?.delivered) throw new Error(response?.error || 'BongProject 桌面窗口未运行或未响应，请先打开 BongProject 应用')
+    return {
+      opened: true,
+      editor: 'darkline-embedded',
+      name: response.name || file.name,
+      message: '已在 BongProject 窗口内打开内嵌的 Darkline PDF 编辑器（AI 在后台调用的是应用内编辑器），等待用户在窗口中编辑并保存。'
+    }
   })
   registerTool(server, 'pdf_convert', {
     title: '转换 PDF', description: '导出为 text、markdown、html、json、docx、xlsx、pptx 或 epub。', inputSchema: {

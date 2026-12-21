@@ -3,7 +3,8 @@ const { pathToFileURL, fileURLToPath } = require('node:url')
 const fs = require('node:fs')
 const { randomUUID } = require('node:crypto')
 const { app, BrowserWindow, Menu, Tray, Notification, ipcMain, dialog, shell, clipboard, nativeImage, systemPreferences, screen } = require('electron')
-const { DatabaseService } = require('./services/database-service')
+const { DatabaseService, assetTypeLabel } = require('./services/database-service')
+const { BackupService } = require('./services/backup-service')
 const { AssetService } = require('./services/asset-service')
 const { LiteratureService } = require('./services/literature-service')
 const { PdfMarkService } = require('./services/pdf-mark-service')
@@ -15,18 +16,26 @@ const { ChatService } = require('./services/chat-service')
 const { KimiLiveService } = require('./services/kimi-live-service')
 const { OpenCodeUpdater } = require('./services/opencode-updater')
 const { NavFloatWindow } = require('./services/nav-float-window')
+const { WorkbenchWatchService } = require('./services/workbench-watch-service')
 const { OpenCodeKernelService } = require('./services/opencode-kernel-service')
+const { LearningService } = require('./services/learning-service')
+const { FrecencyService } = require('./services/frecency-service')
+const { AssetWatchService } = require('./services/asset-watch-service')
+const assetQuery = require('./shared/asset-query.mjs')
 const { LocalTaskService } = require('./services/local-task-service')
 const { ActivityService } = require('./services/activity-service')
 const { QuotaService } = require('./services/quota-service')
 const { QuotaSettingsStore } = require('./services/quota-settings')
 const { PdfEngineService } = require('./services/pdf-engine-service')
+const { editPdf: editPdfWithDarkline, resolveBinary: resolveDarklineBinary, darklineRoot: resolveDarklineRoot } = require('./services/darkline-service')
+const { DarklineWebService } = require('./services/darkline-web-service')
 const { BrowserService } = require('./services/browser-service')
 const { BrowserSettingsService } = require('./services/browser-settings-service')
 const { ChromeImportService, browserConfig, mergeImportStates } = require('./services/chrome-import-service')
 const { PaperWatchService } = require('./services/paper-watch-service')
 const { editableContextMenuTemplate } = require('./services/edit-context-menu')
 const { listenForBrowserOpens, normalizeExternalUrl } = require('./services/browser-bridge-service')
+const { listenForPdfEditRequests } = require('./services/pdf-edit-bridge-service')
 const { ocrPdf, ocrText } = require('./services/pdf-ocr-service')
 const voice = require('./services/voice-service')
 const updateService = require('./services/update-service')
@@ -47,6 +56,7 @@ if (dataDir) {
 }
 let mainWindow
 let database
+let backupService
 let assetService
 let literatureService
 let pdfMarkService
@@ -58,14 +68,20 @@ let chatService
 let kimiLive
 let opencodeUpdater
 let opencodeKernel
+let learningService
+let assetFrecency
+let assetWatch
 let navFloat = null
-let chatKernelMode = 'kimi'
+const workbenchWatch = new WorkbenchWatchService()
+let chatKernelMode = 'opencode'
 let localTasks
 let activityService
 let quotaService
 let quotaSettings
 let browserService
+let darklineWebService
 let browserBridge
+let pdfEditBridge
 let browserSettings
 let browserImports = {}
 let paperWatch
@@ -354,12 +370,12 @@ function activeKernel() {
 function kernelForSession(sessionId) {
   const id = String(sessionId || '')
   if (id.startsWith('ses_') && opencodeKernel) return opencodeKernel
-  if (id.startsWith('session_') && kimiLive) return kimiLive
+  if (id.startsWith('session_') && kimiLive && !chatOpenCodeOnly()) return kimiLive
   return activeKernel()
 }
 
 function requireKimi() {
-  if (chatKernelMode !== 'kimi') throw new Error('OpenCode 模式下不支持该 Kimi 操作')
+  if (chatKernelMode !== 'kimi' || chatOpenCodeOnly()) throw new Error('OpenCode 模式下不支持该 Kimi 操作')
   return kimiLive
 }
 
@@ -373,8 +389,14 @@ function opencodeOnlyMode() {
   return process.env.BONGPROJECT_OPENCODE_ONLY === '1' || appPackage.releaseMode === 'opencode'
 }
 
+// Kimi 内核已停用（代码保留在 electron/services/kimi-live-service.js）；
+// 需要恢复时把 package.json 的 kimiKernel 改为 true 并重新打包。
+function chatOpenCodeOnly() {
+  return appPackage.kimiKernel !== true
+}
+
 function readChatKernelMode() {
-  if (opencodeOnlyMode()) return 'opencode'
+  if (opencodeOnlyMode() || chatOpenCodeOnly()) return 'opencode'
   try {
     const state = JSON.parse(fs.readFileSync(chatKernelStatePath(), 'utf8'))
     return state?.mode === 'opencode' ? 'opencode' : 'kimi'
@@ -396,7 +418,7 @@ async function syncArchiveToKernel(projectId, sessionIds, archived) {
     const apiId = row.source_session_id
     if (!apiId || apiId.includes(':')) continue
     const action = archived ? 'archiveSession' : 'restoreSession'
-    if (row.source === 'kimi' && kimiLive) await kimiLive[action](apiId)
+    if (row.source === 'kimi' && kimiLive && !chatOpenCodeOnly()) await kimiLive[action](apiId)
     else if (row.source === 'opencode' && opencodeKernel) await opencodeKernel[action](apiId)
   }
 }
@@ -665,9 +687,42 @@ function setupHandlers() {
   receive('asset:getDirectory', async (projectId, sourceId, path, options) => {
     const opts = options || {}
     if (opts.refresh) await assetService.refreshDirectory(projectId, sourceId, path || '').catch(() => {})
-    return database.getDirectory(projectId, sourceId, path, opts)
+    const multiSort = Array.isArray(opts.sortKeys) && opts.sortKeys.length > 0
+    if (!opts.query && !multiSort && !opts.foldersFirst) return database.getDirectory(projectId, sourceId, path, opts)
+    const full = database.getDirectory(projectId, sourceId, path, {})
+    let rows = full.rows || []
+    if (opts.query) rows = assetQuery.filterAssetRows(rows, assetQuery.parseAssetQuery(opts.query), { includePath: false })
+    rows = assetQuery.sortRows(rows, {
+      sortKeys: opts.sortKeys,
+      sortKey: opts.sortKey,
+      sortDirection: opts.sortDirection,
+      foldersFirst: opts.foldersFirst === true,
+      labelOf: assetTypeLabel
+    })
+    const total = rows.length
+    const limit = Number.isFinite(opts.limit) && opts.limit > 0 ? Math.min(total, Math.floor(opts.limit)) : total
+    return { sourceId: full.sourceId, path: full.path, exists: full.exists, rows: rows.slice(0, limit), total }
   })
-  receive('asset:search', (projectId, query, options) => database.searchAssets(projectId, query, options || {}))
+  receive('asset:search', (projectId, query, options) => {
+    const opts = options || {}
+    const parsed = assetQuery.parseAssetQuery(query)
+    if (parsed.empty) return { rows: [], total: 0 }
+    return database.searchAssetsAdvanced(projectId, parsed, { ...opts, frecency: assetFrecency?.snapshot() })
+  })
+  receive('asset:recordVisit', (target, isDir) => assetFrecency?.record(String(target || ''), Boolean(isDir)) || false)
+  receive('asset:folderSize', (projectId, sourceId, path) => assetService.folderSize(projectId, sourceId, path || ''))
+  receive('asset:localFolderSize', target => assetService.localFolderSize(target))
+  receive('asset:cancelFolderSize', (projectId, sourceId, path) => assetService.cancelFolderSizes(projectId, sourceId, path || ''))
+  receive('asset:watchStart', (projectId, sourceId, relativePath) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null
+    const source = assetService.source(projectId, sourceId)
+    if (source.kind !== 'directory') return null
+    const relative = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+    const dirPath = relative ? path.resolve(source.path, relative) : source.path
+    if (dirPath !== source.path && !dirPath.startsWith(source.path + path.sep)) throw new Error('文件夹不在来源内')
+    return assetWatch.subscribe(mainWindow.webContents, { projectId, sourceId, relativePath: relative, dirPath })
+  })
+  receive('asset:watchStop', id => assetWatch.unsubscribe(String(id || '')))
   receive('asset:getAsset', (projectId, assetId) => database.getAsset(projectId, assetId))
   receive('asset:folderSummary', (projectId, sourceId, path) => database.getFolderSummary(projectId, sourceId, path || ''))
   receive('asset:hasOnlineFiles', (projectId, sourceId, path) => database.hasOnlineFiles(projectId, sourceId, path || ''))
@@ -1102,8 +1157,36 @@ function setupHandlers() {
     shell.showItemInFolder(filePath)
     return true
   })
+  let darklineEditActive = false
+  receive('darkline:editPdf', async (projectId, ref) => {
+    if (darklineEditActive) throw new Error('已有 PDF 正在 Darkline 中编辑，请先保存或关闭当前窗口')
+    const file = await resolvePdfFile(projectId, ref)
+    if (path.extname(file.path).toLowerCase() !== '.pdf') throw new Error('该文件不是 PDF')
+    darklineEditActive = true
+    try {
+      return await editPdfWithDarkline({
+        original: file.path,
+        userData: app.getPath('userData'),
+        resourcesPath: process.resourcesPath,
+        appRoot: path.join(__dirname, '..'),
+        dialog
+      })
+    } finally {
+      darklineEditActive = false
+    }
+  })
+  receive('darkline-web:open', async (projectId, ref, bounds) => {
+    if (!darklineWebService) throw new Error('工作台窗口不可用')
+    const file = await resolvePdfFile(projectId, ref)
+    if (path.extname(file.path).toLowerCase() !== '.pdf') throw new Error('该文件不是 PDF')
+    return darklineWebService.open({ projectId, ref, filePath: file.path, bounds })
+  })
+  receive('darkline-web:setBounds', bounds => Boolean(darklineWebService?.setBounds(bounds)))
+  receive('darkline-web:close', () => (darklineWebService ? darklineWebService.requestClose() : { closed: true }))
   receive('workbench:get', projectId => database.getWorkbench(projectId))
   receive('workbench:save', (projectId, input) => database.saveWorkbench(projectId, input))
+  receive('workbench:watch', (target, kind) => workbenchWatch.subscribe(mainWindow.webContents, target, kind))
+  receive('workbench:unwatch', id => workbenchWatch.unsubscribe(id))
   receive('workbench:write', async (projectId, ref, data) => {
     if (!ref || !['asset', 'literature'].includes(ref.type)) throw new Error('无效的文件引用')
     const file = ref.type === 'asset'
@@ -1519,7 +1602,10 @@ function setupHandlers() {
     return shell.openPath(file)
   })
   receive('localtask:attachment:delete', (projectId, attachmentId) => localTasks.deleteAttachment(projectId, attachmentId))
-  receive('chat:scan', force => chatService.scan({ force: Boolean(force) }))
+  receive('chat:scan', force => {
+    if (chatOpenCodeOnly()) return { scanned: 0, updated: 0, sessions: 0 }
+    return chatService.scan({ force: Boolean(force) })
+  })
   receive('chat:sessions', (projectId, query) => {
     database.getProject(projectId)
     return chatService.listSessions(projectId, query)
@@ -1539,7 +1625,7 @@ function setupHandlers() {
     if (changes?.title) {
       const row = chatService.getSourceSession(projectId, sessionId)
       const apiId = row?.source_session_id
-      if (row?.source === 'kimi' && row.agent_kind === 'main' && apiId && !apiId.includes(':')) {
+      if (row?.source === 'kimi' && row.agent_kind === 'main' && apiId && !apiId.includes(':') && !chatOpenCodeOnly()) {
         const status = await kimiLive.status()
         if (status.authenticated) await kimiLive.updateSession(apiId, { title: changes.title })
       } else if (row?.source === 'opencode' && row.agent_kind === 'main' && apiId) {
@@ -1626,7 +1712,7 @@ function setupHandlers() {
     return { path: filePath }
   })
   receive('kimi:setMode', mode => {
-    if (opencodeOnlyMode()) {
+    if (opencodeOnlyMode() || chatOpenCodeOnly()) {
       chatKernelMode = 'opencode'
       return chatKernelMode
     }
@@ -1676,7 +1762,7 @@ function setupHandlers() {
       if (cwd) return chatService.findProjectId(cwd)
       return null
     }
-    if (kimiLive) {
+    if (kimiLive && !chatOpenCodeOnly()) {
       const session = await kimiLive.getSession(id).catch(() => null)
       const cwd = String(session?.workspace_root || session?.workspaceRoot || session?.cwd || '')
       if (cwd) return chatService.findProjectId(cwd)
@@ -1726,6 +1812,10 @@ function setupHandlers() {
     return dir
   })
   receive('opencode:skillSources', () => opencodeKernel.skillSources())
+  receive('learning:info', () => learningService?.info?.() || null)
+  receive('learning:setEnabled', enabled => learningService?.setEnabled(Boolean(enabled)) || null)
+  receive('learning:deleteSkill', name => learningService.deleteSkill(String(name || '')))
+  receive('learning:clearMemory', kind => learningService?.clearMemory(String(kind || 'all')))
   receive('opencode:customProviders', () => opencodeKernel.listCustomProviders())
   receive('opencode:saveCustomProvider', async input => {
     const result = opencodeKernel.saveCustomProvider(input || {})
@@ -1741,7 +1831,7 @@ function setupHandlers() {
   receive('kimi:connect', () => activeKernel().connect())
   receive('kimi:sessions', () => activeKernel().listSessions())
   receive('kimi:syncSessions', async () => {
-    if (chatKernelMode === 'opencode') return syncOpenCodeSessions()
+    if (chatKernelMode === 'opencode' || chatOpenCodeOnly()) return syncOpenCodeSessions()
     const sessions = await kimiLive.listSessions()
     const apply = database.db.transaction(() => {
       for (const session of sessions) chatService.applyRemoteSessionBySource(session)
@@ -1760,6 +1850,8 @@ function setupHandlers() {
     if (kernel === opencodeKernel && session?.id) {
       const context = projectSessionContext(input?.projectId, session.cwd || input?.cwd)
       if (context) await opencodeKernel.setInstructionEntry(session.id, 'bongproject-project-context', context).catch(() => {})
+      const memory = learningService?.sessionContext?.() || ''
+      if (memory) await opencodeKernel.setInstructionEntry(session.id, 'bongproject-learning-memory', memory).catch(() => {})
     }
     return session
   })
@@ -1942,7 +2034,12 @@ function createWindow() {
       window.webContents.send('app:titlebar-hover', { x: Math.round(point.x - content.x), y: Math.round(point.y - content.y) })
     }
   }, 60)
-  window.on('closed', () => { clearInterval(titlebarHoverTimer); activeBrowserProjectId = null; browserService?.dispose(); browserService = null; mainWindow = null })
+  darklineWebService = new DarklineWebService({
+    getWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+    resourcesPath: process.resourcesPath,
+    appRoot: path.join(__dirname, '..')
+  })
+  window.on('closed', () => { clearInterval(titlebarHoverTimer); activeBrowserProjectId = null; darklineWebService?.dispose(); darklineWebService = null; browserService?.dispose(); browserService = null; mainWindow = null })
   window.loadFile(path.join(__dirname, '../dist/renderer/index.html')).then(() => {
     if (!window.isDestroyed() && !window.isVisible()) window.show()
   }).catch(error => {
@@ -1982,55 +2079,92 @@ async function startMcpServerMode() {
   await server.connect(new StdioServerTransport())
 }
 
+function sendDataTransfer(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('data:transfer-progress', payload)
+}
+
 async function exportDataFlow() {
   const stamp = new Date().toISOString().slice(0, 10)
   const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
-    title: '导出 BongProject 数据',
-    defaultPath: `BongProject_backup_${stamp}.db`,
-    filters: [{ name: 'BongProject 备份', extensions: ['db'] }]
+    title: '导出 BongProject 完整备份',
+    defaultPath: `BongProject_backup_${stamp}.zip`,
+    filters: [{ name: 'BongProject 备份包', extensions: ['zip'] }]
   })
   if (canceled || !filePath) return
   try {
-    const result = await database.exportData(filePath)
+    const result = await backupService.exportArchive(filePath, {
+      onProgress: payload => sendDataTransfer({ action: 'export', ...payload })
+    })
+    sendDataTransfer({ action: 'export', stage: 'done', done: true, message: '' })
     await dialog.showMessageBox(mainWindow, {
       type: 'info',
       title: '导出成功',
-      message: '数据已导出',
-      detail: `项目数量：${result.projectCount}\n保存位置：${result.path}`
+      message: '完整备份已导出',
+      detail: [
+        `项目：${result.counts.projects}　文献：${result.counts.literature}（PDF ${result.counts.literatureFiles} 个）`,
+        `对话：${result.counts.chatSessions} 条（${result.counts.chatMessages} 条消息，已移除图片）`,
+        `Token 监控记录：${result.counts.tokenMonitorSessions} 个会话`,
+        `设置文件：${result.counts.settingsFiles} 个（含 Token 额度配置）`,
+        `大小：${(result.size / 1024 / 1024).toFixed(1)} MB`,
+        `保存位置：${result.path}`
+      ].join('\n')
     })
   } catch (error) {
+    sendDataTransfer({ action: 'export', stage: 'done', done: true, message: '' })
     dialog.showErrorBox('导出失败', String(error?.message || error))
   }
 }
 
 async function importDataFlow() {
   const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
-    title: '导入 BongProject 数据',
+    title: '导入 BongProject 备份',
     properties: ['openFile'],
-    filters: [{ name: 'BongProject 备份', extensions: ['db'] }, { name: '所有文件', extensions: ['*'] }]
+    filters: [{ name: 'BongProject 备份包', extensions: ['zip'] }, { name: '旧版数据库备份', extensions: ['db'] }, { name: '所有文件', extensions: ['*'] }]
   })
   if (canceled || !filePaths?.length) return
   const { response } = await dialog.showMessageBox(mainWindow, {
     type: 'warning',
     title: '导入数据',
-    message: '导入会完全替换当前数据',
-    detail: '当前项目、来源、资产索引、文献、便签和工作台状态都会被备份文件替换。导入前会自动保留一份当前数据库备份，导入完成后应用将重启。',
-    buttons: ['覆盖导入', '取消'],
+    message: '选择导入方式',
+    detail: '完全覆盖：用备份替换当前数据库、文献 PDF 与设置（导入前会自动备份当前数据），导入后应用重启。\n增量导入：把备份里的项目、来源、文献、笔记、任务、对话、Token 记录与工作台合并到当前数据，按名称/标题/DOI 去重，已有内容保留，缺失的设置补齐，导入后应用重启。',
+    buttons: ['完全覆盖', '增量导入', '取消'],
     defaultId: 1,
-    cancelId: 1
+    cancelId: 2
   })
-  if (response !== 0) return
+  if (response === 2) return
+  const mode = response === 1 ? 'merge' : 'replace'
   try {
-    const result = await database.importData(filePaths[0])
-    await dialog.showMessageBox(mainWindow, {
-      type: 'info',
-      title: '导入成功',
-      message: '数据已导入，应用将重启。',
-      detail: `项目数量：${result.projectCount}`
+    const result = await backupService.importArchive(filePaths[0], {
+      mode,
+      onProgress: payload => sendDataTransfer({ action: 'import', ...payload })
     })
+    sendDataTransfer({ action: 'import', stage: 'done', done: true, message: '' })
+    if (mode === 'replace') {
+      await dialog.showMessageBox(mainWindow, {
+        type: 'info',
+        title: '导入成功',
+        message: '备份已完全覆盖当前数据，应用将重启。',
+        detail: `项目数量：${result.projectCount}\n原数据库已备份到：${result.backup}`
+      })
+    } else {
+      const s = result.stats || {}
+      await dialog.showMessageBox(mainWindow, {
+        type: 'info',
+        title: '增量导入成功',
+        message: '备份内容已合并到当前数据，应用将重启。',
+        detail: [
+          `新增项目：${s.projectsAdded || 0}（更新 ${s.projectsUpdated || 0}，已存在 ${s.projectsMatched || 0}）`,
+          `来源：${s.sourcesAdded || 0}　文献：新增 ${s.literatureAdded || 0}（已存在 ${s.literatureMatched || 0}），PDF ${s.literatureAttachmentsAdded || 0} 个`,
+          `笔记：${s.notesAdded || 0}　任务：${s.tasksAdded || 0}`,
+          `对话：${s.chatSessionsAdded || 0} 条（${s.chatMessagesAdded || 0} 条消息）`,
+          `Token 记录：${s.tokenRowsAdded || 0} 行　工作台：${s.workspacesAdded || 0} 个　设置项：${s.settingsAdded || 0}`
+        ].join('\n')
+      })
+    }
     app.relaunch()
     app.exit(0)
   } catch (error) {
+    sendDataTransfer({ action: 'import', stage: 'done', done: true, message: '' })
     dialog.showErrorBox('导入失败', String(error?.message || error))
     if (error?.afterClose) {
       app.relaunch()
@@ -2040,15 +2174,27 @@ async function importDataFlow() {
 }
 
 function showMcpConfig() {
-  const config = {
-    mcpServers: {
-      bongproject: {
-        command: app.getPath('exe'),
-        args: ['--mcp-server'],
-        toolTimeoutMs: 1800000
+  const servers = {
+    bongproject: {
+      command: app.getPath('exe'),
+      args: ['--mcp-server'],
+      toolTimeoutMs: 1800000
+    }
+  }
+  const darklineBinary = resolveDarklineBinary({ resourcesPath: process.resourcesPath, appRoot: path.join(__dirname, '..') })
+  if (darklineBinary) {
+    let root = ''
+    try { root = resolveDarklineRoot(app.getPath('userData')) } catch { /* 路径过长时仍展示其余配置 */ }
+    servers.darkline = {
+      command: darklineBinary,
+      args: ['--mcp'],
+      env: {
+        ...(root ? { RUNE_DIRS_ROOT: root } : {}),
+        READER_DISABLE_UPDATES: '1'
       }
     }
   }
+  const config = { mcpServers: servers }
   dialog.showMessageBox(mainWindow, {
     type: 'info',
     title: 'MCP 配置说明',
@@ -2061,6 +2207,8 @@ function showMcpConfig() {
 ${JSON.stringify(config, null, 2)}
 
 保存后按客户端说明重新加载 MCP 配置，即可使用 BongProject 工具（项目、来源、资产、工作台、文献、顶刊检索、便签、AI 对话和 PDF/OCR）。
+
+darkline 服务连接在内置 Darkline 窗口里打开的 PDF（需先在应用里点「编辑 PDF」打开 Darkline）。
 
 如果使用源码目录，也可以在项目根目录通过 scripts/bongproject-mcp 启动（stdio）。`,
     buttons: ['复制配置', '关闭'],
@@ -2165,6 +2313,12 @@ if (!app.requestSingleInstanceLock()) {
   })
   app.whenReady().then(async () => {
     database = new DatabaseService(path.join(app.getPath('userData'), 'database.db'))
+    backupService = new BackupService({
+      userData: app.getPath('userData'),
+      dbPath: path.join(app.getPath('userData'), 'database.db'),
+      database,
+      appVersion: app.getVersion()
+    })
     database.watch(() => mainWindow?.webContents.send('project:db-changed'))
     localTasks = new LocalTaskService(database.db, app.getPath('userData'))
     assetService = new AssetService(database, {
@@ -2181,7 +2335,7 @@ if (!app.requestSingleInstanceLock()) {
       localBaseDir: path.join(app.getPath('userData'), 'note-images'),
       linkedBaseDir: path.join(path.dirname(process.env.BONGMASTER_DB_PATH || path.join(app.getPath('appData'), 'bongmaster-vue', 'database.db')), 'images')
     })
-    chatService = new ChatService(database, { dataDir: app.getPath('userData') })
+    chatService = new ChatService(database, { dataDir: app.getPath('userData'), excludeKimiUsage: chatOpenCodeOnly() })
     browserSettings = new BrowserSettingsService(app.getPath('userData'), { downloadDir: app.getPath('downloads') })
     const importOptions = {
       userData: app.getPath('userData'),
@@ -2210,6 +2364,25 @@ if (!app.requestSingleInstanceLock()) {
       onEvent: (sessionId, frame) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('kimi:event', { sessionId, frame, source: 'opencode' })
         if (!sessionId && frame?.type === 'session' && frame.turn_ended && frame.session?.id) scheduleOpenCodeSync(frame.session.id)
+        learningService?.handleEvent(sessionId, frame)
+      }
+    })
+    learningService = new LearningService({
+      kernel: opencodeKernel,
+      dataDir: path.join(app.getPath('userData'), 'learning'),
+      onEvent: payload => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('learning:event', payload)
+      }
+    })
+    assetFrecency = new FrecencyService({ dataDir: app.getPath('userData') })
+    assetWatch = new AssetWatchService({
+      onBatch: async payload => {
+        try { await assetService.refreshDirectory(payload.projectId, payload.sourceId, payload.relativePath) } catch { /* 刷新失败时下次事件会重试 */ }
+        try {
+          if (payload.sender && !payload.sender.isDestroyed?.()) {
+            payload.sender.send('asset:watchEvent', { projectId: payload.projectId, sourceId: payload.sourceId, path: payload.relativePath, rescan: payload.rescan, names: payload.names })
+          }
+        } catch { /* window closed while refreshing */ }
       }
     })
     activityService = new ActivityService(database, bongmaster)
@@ -2241,6 +2414,22 @@ if (!app.requestSingleInstanceLock()) {
         return true
       })
     } catch { browserBridge = null }
+    try {
+      pdfEditBridge = await listenForPdfEditRequests(app.getPath('userData'), async ({ projectId, ref }) => {
+        if (!mainWindow || mainWindow.isDestroyed()) return { delivered: false, error: 'BongProject 窗口未运行' }
+        const id = Number(projectId)
+        if (!Number.isSafeInteger(id) || id <= 0) throw new Error('无效的项目 ID')
+        database.getProject(id)
+        if (!ref || !['asset', 'literature'].includes(ref.type)) throw new Error('无效的 PDF 引用')
+        const file = ref.type === 'asset'
+          ? await assetService.resolveAsset(id, ref.assetId)
+          : await literatureService.resolveAttachment(id, ref.itemId, ref.attachmentId)
+        if (path.extname(file.path).toLowerCase() !== '.pdf') throw new Error('该引用不是 PDF 文件')
+        focusMainWindow()
+        mainWindow.webContents.send('pdf-editor:open', { projectId: id, ref, name: file.name })
+        return { delivered: true, name: file.name }
+      })
+    } catch { pdfEditBridge = null }
     bongmaster.watch(() => { mainWindow?.webContents.send('bongmaster:db-changed') })
     if (!opencodeOnlyMode()) {
       try { bongmaster.ensureProjectTags(database.listProjects().filter(item => Number(item.focus) === 1)) } catch { /* BongMaster 暂不可用时下次再补 */ }
@@ -2248,12 +2437,17 @@ if (!app.requestSingleInstanceLock()) {
     Menu.setApplicationMenu(buildAppMenu())
     createWindow()
     createTray()
+    setTimeout(function backfillAssetPinyin() {
+      try {
+        if (database.backfillAssetPinyin(1000) > 0) setTimeout(backfillAssetPinyin, 60)
+      } catch { /* 拼音回填失败不影响使用 */ }
+    }, 3000)
     literatureService.migrateLibrary().catch(error => console.error('[literature] 迁移文献副本失败:', error))
     chatService.onIndexChange(result => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('chat:index', result)
       updateDockMenu()
     })
-    chatService.startWatching()
+    if (!chatOpenCodeOnly()) chatService.startWatching()
     updateDockMenu()
     app.on('activate', () => { if (!mainWindow) createWindow(); else if (!mainWindow.isVisible()) mainWindow.show() })
   }).catch(error => {
@@ -2279,6 +2473,10 @@ function askKeepKimiKernel() {
   return choice === 0
 }
 app.on('will-quit', event => {
+  workbenchWatch.dispose()
+  learningService?.dispose()
+  assetWatch?.dispose()
+  assetFrecency?.dispose()
   if (!kimiQuitPending && kimiLive?.serverChild && kimiLive.serverChild.exitCode === null) {
     kimiQuitPending = true
     event.preventDefault()
@@ -2312,6 +2510,7 @@ app.on('will-quit', event => {
   Object.values(browserImports).forEach(service => service.dispose())
   browserImports = {}
   browserBridge?.close()
+  pdfEditBridge?.close()
   browserService?.dispose()
   chatService?.stopWatching()
   kimiLive?.dispose()

@@ -2,43 +2,262 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { execFileSync } = require('node:child_process')
+const Database = require('better-sqlite3')
 const { DatabaseService } = require('../electron/services/database-service')
+const { BackupService } = require('../electron/services/backup-service')
+const { ChatService } = require('../electron/services/chat-service')
+const { LiteratureService } = require('../electron/services/literature-service')
+const { LocalNotesService } = require('../electron/services/local-notes-service')
+const { LocalTaskService } = require('../electron/services/local-task-service')
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bong-backup-'))
-const sourcePath = path.join(tmp, 'source.db')
-const targetPath = path.join(tmp, 'target.db')
-const backupPath = path.join(tmp, 'backup.db')
+const home = path.join(tmp, 'home')
+const profileA = path.join(tmp, 'profile-a')
+const profileB = path.join(tmp, 'profile-b')
+const profileC = path.join(tmp, 'profile-c')
+const profileD = path.join(tmp, 'profile-d')
+for (const dir of [home, profileA, profileB, profileC, profileD]) fs.mkdirSync(dir, { recursive: true })
 
-try {
-  const source = new DatabaseService(sourcePath)
-  source.saveProject({ name: '备份项目', status: '进行中' })
-  const exported = source.exportData(backupPath)
-  assert.equal(exported.projectCount, 1)
-  assert.ok(fs.existsSync(backupPath))
-  source.db.close()
-
-  const target = new DatabaseService(targetPath)
-  target.saveProject({ name: '将被替换', status: '未开始' })
-  const imported = target.importData(backupPath)
-  assert.equal(imported.projectCount, 1)
-  assert.ok(fs.existsSync(imported.backup))
-
-  const check = new DatabaseService(targetPath)
-  const projects = check.listProjects()
-  assert.equal(projects.length, 1)
-  assert.equal(projects[0].name, '备份项目')
-  check.db.close()
-
-  const bad = path.join(tmp, 'bad.db')
-  fs.writeFileSync(bad, 'not a database')
-  const other = new DatabaseService(path.join(tmp, 'other.db'))
-  try {
-    assert.throws(() => other.importData(bad), /projects|database|数据库/i)
-  } finally {
-    other.db.close()
-  }
-  assert.ok(fs.existsSync(path.join(tmp, 'other.db')))
-  console.log('backup check passed')
-} finally {
-  fs.rmSync(tmp, { recursive: true, force: true })
+function createProfile(profileDir) {
+  return new DatabaseService(path.join(profileDir, 'database.db'))
 }
+
+function backupZipEntries(zipPath) {
+  return execFileSync('/usr/bin/unzip', ['-Z1', zipPath], { encoding: 'utf8' }).split(/\r?\n/).filter(Boolean)
+}
+
+async function main() {
+  // ---------- profile A: 准备完整数据 ----------
+  const dbA = createProfile(profileA)
+  const projectA = dbA.saveProject({ name: '备份项目', status: '进行中', description: '备份描述', overview: '项目概览', priority: '高' })
+  dbA.saveProject({ name: '第二项目', status: '未开始' })
+  const sourceDir = path.join(tmp, 'src-root')
+  fs.mkdirSync(sourceDir)
+  dbA.db.prepare(`INSERT INTO sources (project_id, name, path, kind, device, state, issue, checked_at, scan_at) VALUES (?, ?, ?, 'directory', 'mac', 'available', '', ?, ?)`)
+    .run(projectA.id, '资料', sourceDir, Date.now(), Date.now())
+
+  const literature = new LiteratureService(dbA, profileA)
+  const pdfSource = path.join(tmp, 'paper.pdf')
+  fs.writeFileSync(pdfSource, '%PDF-1.4 test pdf content')
+  const item = await literature.saveItem(projectA.id, { title: '测试论文', authors: '张三', year: 2024, doi: '10.1000/test', journal: 'Test Journal' })
+  const attached = await literature.attachPath(projectA.id, item.id, pdfSource, '测试论文.pdf')
+  const collection = literature.createCollection(projectA.id, '核心文献')
+  literature.setCollections(projectA.id, [item.id], [collection.id], 'add')
+  const attachmentId = dbA.db.prepare('SELECT id FROM literature_attachments WHERE item_id = ? AND deleted_at IS NULL').get(item.id).id
+  dbA.db.prepare(`INSERT INTO pdf_marks (project_id, path, kind, page, offset, text, note, color, rects_json, created_at, updated_at) VALUES (?, ?, 'highlight', 1, 0, 'text', 'note', 'yellow', '[]', ?, ?)`)
+    .run(projectA.id, attached.attachment_path, Date.now(), Date.now())
+
+  const notes = new LocalNotesService(dbA.db)
+  notes.createNote(projectA.id, { title: '备忘', content: '笔记内容', category: '想法' })
+  const tasks = new LocalTaskService(dbA.db, profileA)
+  const task = tasks.create(projectA.id, { title: '交稿', notes: '尽快', date: '2026-12-31' })
+  tasks.createSubtask(projectA.id, task.id, '写初稿')
+  dbA.saveWorkbench(projectA.id, { files: [{ type: 'literature', itemId: item.id, attachmentId, key: `literature:${item.id}:${attachmentId}`, name: '测试论文', kind: 'pdf' }], active: `literature:${item.id}:${attachmentId}` })
+
+  const chatA = new ChatService(dbA, { home, excludeKimiUsage: true })
+  chatA.upsertOpenCodeSession({ id: 'ses_backup1', title: '备份对话', cwd: sourceDir, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), archived: false }, [
+    { role: 'user', content: '带图的问题', createdAt: Date.now(), metadata: { turnId: 't1', images: [{ name: 'image.png', src: 'file:///tmp/x.png' }], attachments: [{ name: 'image.png', kind: 'image' }, { name: 'doc.pdf', kind: 'file' }] } },
+    { role: 'assistant', content: '回答', createdAt: Date.now() + 1000, metadata: { turnId: 't1' } }
+  ], [{ day: '2026-12-21', model: 'test-model', input: 10, output: 5, cacheRead: 0, cacheWrite: 0 }])
+  dbA.db.prepare('UPDATE chat_sessions SET project_id = ? WHERE id = ?').run(projectA.id, 'opencode:ses_backup1')
+
+  dbA.db.prepare('INSERT INTO token_monitor_days (day, active_ms, observations_json) VALUES (?, ?, ?)').run('2026-12-21', 1000, '{}')
+  dbA.db.prepare('INSERT INTO token_monitor_daily (day, client, model, provider, tokens, cost, messages) VALUES (?, ?, ?, ?, ?, ?, ?)').run('2026-12-21', 'kimi', 'k2', 'kimi', 100, 0.1, 2)
+  dbA.db.prepare('INSERT INTO token_monitor_sessions (session_key, client, session_id, day, month, total_tokens) VALUES (?, ?, ?, ?, ?, ?)').run('kimi:1', 'kimi', 's1', '2026-12-21', '2026-12', 100)
+
+  fs.writeFileSync(path.join(profileA, 'quota-settings.json'), JSON.stringify({ version: 1, limitsEnabled: true, refreshMs: 300000, enabled: ['kimi'], order: ['kimi'] }))
+  fs.writeFileSync(path.join(profileA, 'quota-credentials.json'), JSON.stringify({ version: 1, credentials: { kimiApiKey: 'secret-a', kimiWebAccessToken: 'token-a' } }))
+  fs.writeFileSync(path.join(profileA, 'browser-settings.json'), JSON.stringify({ searchEngine: 'bing', homepage: '', downloadDir: '/Users/a/Downloads' }))
+  fs.mkdirSync(path.join(profileA, 'opencode-kernel', 'config', 'opencode'), { recursive: true })
+  fs.writeFileSync(path.join(profileA, 'opencode-kernel', 'config', 'opencode', 'opencode.json'), JSON.stringify({ providers: { 'csu-api': { baseURL: 'https://api.csu.edu.cn/v1' } } }))
+
+  // ---------- 导出 ----------
+  const zipPath = path.join(tmp, 'backup.zip')
+  const serviceA = new BackupService({ userData: profileA, dbPath: path.join(profileA, 'database.db'), database: dbA, appVersion: '1.0.0' })
+  const stages = []
+  const exported = await serviceA.exportArchive(zipPath, { onProgress: payload => stages.push(payload.stage) })
+  assert.ok(fs.existsSync(zipPath))
+  assert.equal(exported.projectCount, 2)
+  assert.equal(exported.counts.literature, 1)
+  assert.equal(exported.counts.literatureFiles, 1)
+  assert.equal(exported.counts.chatSessions, 1)
+  assert.equal(exported.counts.chatMessages, 2)
+  assert.equal(exported.counts.settingsFiles, 4)
+  assert.ok(stages.includes('database') && stages.includes('compress'))
+
+  const entries = backupZipEntries(zipPath)
+  assert.ok(entries.includes('manifest.json'))
+  assert.ok(entries.includes('database.db'))
+  assert.ok(entries.includes('settings/quota-credentials.json'))
+  assert.ok(entries.includes('settings/quota-settings.json'))
+  assert.ok(entries.includes('settings/browser-settings.json'))
+  assert.ok(entries.includes('settings/opencode-kernel/config/opencode/opencode.json'))
+  assert.ok(entries.some(name => name.startsWith('files/literature/') && name.endsWith('.pdf')))
+
+  const inspectDir = path.join(tmp, 'inspect')
+  fs.mkdirSync(inspectDir)
+  execFileSync('/usr/bin/unzip', ['-q', zipPath, '-d', inspectDir])
+  const manifest = JSON.parse(fs.readFileSync(path.join(inspectDir, 'manifest.json'), 'utf8'))
+  assert.equal(manifest.format, 'bongproject-backup')
+  assert.equal(manifest.counts.projects, 2)
+  const inspectDb = new Database(path.join(inspectDir, 'database.db'), { readonly: true })
+  assert.equal(inspectDb.prepare('SELECT count(*) AS count FROM assets').get().count, 0, '资产索引不导出')
+  assert.equal(inspectDb.prepare('SELECT count(*) AS count FROM folders').get().count, 0)
+  assert.equal(inspectDb.prepare('SELECT count(*) AS count FROM literature_items').get().count, 1)
+  const exportedMessage = inspectDb.prepare("SELECT metadata_json FROM chat_messages WHERE content = '带图的问题'").get()
+  const exportedMeta = JSON.parse(exportedMessage.metadata_json)
+  assert.equal('images' in exportedMeta, false, '导出时移除图片引用')
+  assert.deepEqual(exportedMeta.attachments.map(entry => entry.name), ['doc.pdf'])
+  inspectDb.close()
+
+  // ---------- profile B: 增量导入 ----------
+  const dbB = createProfile(profileB)
+  const projectB = dbB.saveProject({ name: '备份项目', status: '未开始', description: '本地版本' })
+  const otherB = dbB.saveProject({ name: '我自己的项目', status: '进行中' })
+  dbB.saveProject({ name: '备份项目（避免重名）', status: '未开始' })
+  new LocalNotesService(dbB.db).createNote(projectB.id, { title: '我的笔记', content: '保留' })
+  new LiteratureService(dbB, profileB).createCollection(projectB.id, '本地分类')
+  fs.writeFileSync(path.join(profileB, 'quota-credentials.json'), JSON.stringify({ version: 1, credentials: { kimiApiKey: 'local-b' } }))
+  fs.writeFileSync(path.join(profileB, 'browser-settings.json'), JSON.stringify({ searchEngine: 'google' }))
+
+  const serviceB = new BackupService({ userData: profileB, dbPath: path.join(profileB, 'database.db'), database: dbB, appVersion: '1.0.0' })
+  const merged = await serviceB.importArchive(zipPath, { mode: 'merge' })
+  assert.equal(merged.mode, 'merge')
+  assert.equal(merged.stats.projectsAdded, 1, '只新增缺失的项目')
+  assert.equal(merged.stats.projectsMatched + merged.stats.projectsUpdated, 1, '同名项目复用已有记录')
+  assert.equal(merged.stats.sourcesAdded, 1)
+  assert.equal(merged.stats.literatureAdded, 1)
+  assert.equal(merged.stats.literatureAttachmentsAdded, 1)
+  assert.equal(merged.stats.notesAdded, 1)
+  assert.equal(merged.stats.tasksAdded, 1)
+  assert.equal(merged.stats.chatSessionsAdded, 1)
+  assert.equal(merged.stats.chatMessagesAdded, 2)
+  assert.equal(merged.stats.workspacesAdded, 1)
+  assert.ok(merged.stats.tokenRowsAdded >= 4)
+  assert.ok(merged.stats.settingsAdded >= 1)
+
+  const projectsB = dbB.listProjects()
+  assert.equal(projectsB.length, 4, '项目按名称合并，不重复')
+  const mergedProject = dbB.db.prepare('SELECT * FROM projects WHERE name = ?').get('备份项目')
+  assert.equal(mergedProject.id, projectB.id)
+  assert.equal(dbB.listProjects().filter(project => project.name === '备份项目').length, 1)
+
+  const itemB = dbB.db.prepare('SELECT * FROM literature_items WHERE project_id = ?').get(projectB.id)
+  assert.ok(itemB, '文献合并到匹配的项目')
+  assert.ok(itemB.attachment_path.startsWith(path.join(profileB, 'literature')), '文献路径重写到当前文献库')
+  assert.ok(fs.existsSync(itemB.attachment_path), 'PDF 文件已复制')
+  assert.equal(fs.readFileSync(itemB.attachment_path, 'utf8'), '%PDF-1.4 test pdf content')
+  const attachmentB = dbB.db.prepare('SELECT * FROM literature_attachments WHERE item_id = ? AND deleted_at IS NULL').get(itemB.id)
+  assert.equal(attachmentB.path, itemB.attachment_path)
+  const markB = dbB.db.prepare('SELECT * FROM pdf_marks WHERE project_id = ?').get(projectB.id)
+  assert.equal(markB.path, itemB.attachment_path, 'PDF 批注路径同步重写')
+  assert.equal(dbB.db.prepare('SELECT count(*) AS count FROM literature_collections WHERE project_id = ?').get(projectB.id).count, 2, '保留原有分类并新增备份里的分类')
+  assert.equal(dbB.db.prepare('SELECT count(*) AS count FROM literature_item_collections').get().count, 1)
+  assert.equal(dbB.db.prepare('SELECT count(*) AS count FROM local_notes WHERE project_id = ?').get(projectB.id).count, 2)
+  assert.equal(dbB.db.prepare('SELECT count(*) AS count FROM project_tasks WHERE project_id = ?').get(projectB.id).count, 1)
+  assert.equal(dbB.db.prepare('SELECT count(*) AS count FROM project_task_subtasks').get().count, 1)
+
+  const sessionB = dbB.db.prepare("SELECT * FROM chat_sessions WHERE id = 'opencode:ses_backup1'").get()
+  assert.ok(sessionB, '对话已导入')
+  assert.equal(sessionB.link_mode, 'imported')
+  assert.equal(sessionB.project_id, projectB.id)
+  assert.equal(sessionB.message_count, 2)
+  const messagesB = dbB.db.prepare("SELECT * FROM chat_messages WHERE session_id = 'opencode:ses_backup1' ORDER BY seq").all()
+  assert.equal(messagesB.length, 2)
+  const metaB = JSON.parse(messagesB[0].metadata_json)
+  assert.equal('images' in metaB, false, '导入时同样移除图片引用')
+  assert.deepEqual(metaB.attachments.map(entry => entry.name), ['doc.pdf'])
+
+  const workspaceB = dbB.getWorkbench(projectB.id)
+  assert.equal(workspaceB.files.length, 1)
+  assert.equal(workspaceB.files[0].type, 'literature')
+  assert.equal(workspaceB.files[0].itemId, itemB.id, '工作台里的文献标签重写到新 ID')
+
+  // 导入的会话不会被 OpenCode 内核同步清理，也不会被目录匹配改掉项目归属
+  const chatB = new ChatService(dbB, { home, excludeKimiUsage: true })
+  assert.equal(chatB.pruneOpenCodeSessions(new Set()), 0)
+  chatB.refreshProjectLinks()
+  assert.equal(dbB.db.prepare("SELECT project_id, link_mode FROM chat_sessions WHERE id = 'opencode:ses_backup1'").get().project_id, projectB.id)
+  assert.ok(chatB.getSession(projectB.id, 'opencode:ses_backup1').messages.length === 2)
+
+  // Token 监控 / 额度设置合并
+  assert.equal(dbB.db.prepare("SELECT count(*) AS count FROM token_monitor_daily WHERE day = '2026-12-21'").get().count, 1)
+  assert.equal(dbB.db.prepare("SELECT count(*) AS count FROM token_monitor_sessions WHERE session_key = 'kimi:1'").get().count, 1)
+  assert.equal(dbB.db.prepare("SELECT count(*) AS count FROM token_usage WHERE session_id = 'opencode:ses_backup1'").get().count, 1)
+  const credentialsB = JSON.parse(fs.readFileSync(path.join(profileB, 'quota-credentials.json'), 'utf8'))
+  assert.equal(credentialsB.credentials.kimiApiKey, 'local-b', '已有密钥保留')
+  assert.equal(credentialsB.credentials.kimiWebAccessToken, 'token-a', '缺失的密钥补齐')
+  const browserB = JSON.parse(fs.readFileSync(path.join(profileB, 'browser-settings.json'), 'utf8'))
+  assert.equal(browserB.searchEngine, 'google')
+  assert.equal(browserB.downloadDir, '/Users/a/Downloads')
+  assert.ok(fs.existsSync(path.join(profileB, 'opencode-kernel', 'config', 'opencode', 'opencode.json')))
+
+  // 幂等：再次增量导入不产生重复数据
+  const again = await serviceB.importArchive(zipPath, { mode: 'merge' })
+  for (const key of ['projectsAdded', 'sourcesAdded', 'literatureAdded', 'literatureAttachmentsAdded', 'notesAdded', 'tasksAdded', 'chatSessionsAdded', 'chatMessagesAdded', 'workspacesAdded', 'tokenRowsAdded', 'settingsAdded']) {
+    assert.equal(again.stats[key], 0, `重复增量导入不应新增 ${key}`)
+  }
+  assert.equal(dbB.db.prepare('SELECT count(*) AS count FROM projects').get().count, 4)
+  assert.equal(dbB.db.prepare("SELECT count(*) AS count FROM chat_messages WHERE session_id = 'opencode:ses_backup1'").get().count, 2)
+  dbB.db.close()
+
+  // ---------- profile C: 完全覆盖 ----------
+  const dbC = createProfile(profileC)
+  dbC.saveProject({ name: '旧项目', status: '未开始' })
+  fs.mkdirSync(path.join(profileC, 'literature'), { recursive: true })
+  fs.writeFileSync(path.join(profileC, 'literature', 'old.pdf'), 'old pdf')
+  fs.writeFileSync(path.join(profileC, 'quota-credentials.json'), JSON.stringify({ version: 1, credentials: { kimiApiKey: 'old-c' } }))
+  const serviceC = new BackupService({ userData: profileC, dbPath: path.join(profileC, 'database.db'), database: dbC, appVersion: '1.0.0' })
+  const replaced = await serviceC.importArchive(zipPath, { mode: 'replace' })
+  assert.equal(replaced.mode, 'replace')
+  assert.equal(replaced.projectCount, 2)
+  assert.ok(fs.existsSync(replaced.backup), '覆盖前自动备份原数据库')
+  const literatureBackup = fs.readdirSync(profileC).find(name => name.startsWith('literature.backup-'))
+  assert.ok(literatureBackup && fs.existsSync(path.join(profileC, literatureBackup, 'old.pdf')), '原文献目录被保留备份')
+  const restoredDb = new DatabaseService(path.join(profileC, 'database.db'))
+  const restoredProjects = restoredDb.listProjects().map(project => project.name).sort()
+  assert.deepEqual(restoredProjects, ['备份项目', '第二项目'].sort())
+  assert.equal(restoredDb.db.prepare("SELECT link_mode, parser_version FROM chat_sessions WHERE id = 'opencode:ses_backup1'").get().link_mode, 'imported')
+  const restoredMessage = JSON.parse(restoredDb.db.prepare("SELECT metadata_json FROM chat_messages WHERE content = '带图的问题'").get().metadata_json)
+  assert.equal('images' in restoredMessage, false)
+  const restoredItem = restoredDb.db.prepare('SELECT * FROM literature_items').get()
+  assert.ok(restoredItem.attachment_path.startsWith(path.join(profileC, 'literature')))
+  assert.ok(fs.existsSync(restoredItem.attachment_path))
+  assert.equal(JSON.parse(fs.readFileSync(path.join(profileC, 'quota-credentials.json'), 'utf8')).credentials.kimiApiKey, 'secret-a')
+  restoredDb.db.close()
+
+  // ---------- profile D: 旧版单文件 .db 备份仍可覆盖导入 ----------
+  const legacyPath = path.join(tmp, 'legacy.db')
+  dbA.exportData(legacyPath)
+  const dbD = createProfile(profileD)
+  const serviceD = new BackupService({ userData: profileD, dbPath: path.join(profileD, 'database.db'), database: dbD, appVersion: '1.0.0' })
+  const legacy = await serviceD.importArchive(legacyPath, { mode: 'replace' })
+  assert.equal(legacy.projectCount, 2)
+  const legacyDb = new DatabaseService(path.join(profileD, 'database.db'))
+  assert.equal(legacyDb.db.prepare("SELECT link_mode FROM chat_sessions WHERE id = 'opencode:ses_backup1'").get().link_mode, 'imported')
+  const legacyMessage = JSON.parse(legacyDb.db.prepare("SELECT metadata_json FROM chat_messages WHERE content = '带图的问题'").get().metadata_json)
+  assert.equal('images' in legacyMessage, false, '旧版 .db 含图片引用时导入也会清洗')
+  legacyDb.db.close()
+
+  // ---------- 非法文件 ----------
+  const bad = path.join(tmp, 'bad.zip')
+  fs.writeFileSync(bad, 'not a backup')
+  const profileBad = path.join(tmp, 'profile-bad')
+  fs.mkdirSync(profileBad)
+  const dbBad = createProfile(profileBad)
+  const serviceBad = new BackupService({ userData: profileBad, dbPath: path.join(profileBad, 'database.db'), database: dbBad, appVersion: '1.0.0' })
+  await assert.rejects(() => serviceBad.importArchive(bad, { mode: 'replace' }), /备份|解压|zip/i)
+  await assert.rejects(() => serviceBad.importArchive(bad, { mode: 'merge' }), /备份|解压|zip/i)
+  dbBad.db.close()
+  dbA.db.close()
+
+  console.log('backup check passed')
+}
+
+main().catch(error => {
+  console.error(error)
+  process.exitCode = 1
+}).finally(() => {
+  fs.rmSync(tmp, { recursive: true, force: true })
+})

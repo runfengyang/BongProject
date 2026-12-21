@@ -1,6 +1,7 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { errorMessage } from '../stores/project-store'
+import { onLiveChange } from '../utils/live-sync.mjs'
 
 const props = defineProps({ projectId: { type: Number, required: true }, projectName: { type: String, default: '' }, projectStatus: { type: String, default: '' } })
 const api = window.electronAPI
@@ -46,6 +47,24 @@ const inlineAssignee = ref('')
 const inlineBusy = ref(false)
 const inlineInput = ref(null)
 let unsubscribe = null
+let unsubscribeTasksLive = null
+let tasksLiveTimer = null
+let tasksViewActive = true
+async function refreshTasksLive() {
+  await load({ silent: true })
+  const current = detail.value?.task
+  if (!current || saving.value || detailBusy.value) return
+  const focused = document.activeElement instanceof Element && document.activeElement.closest('.bp-task-detail')
+  if (focused) return
+  const fresh = [...taskItems.value, ...reminderItems.value, ...events.value].find(item => item.id === current.id && item.source === detail.value?.source)
+  if (fresh) await selectTask(fresh)
+  else closeDetail()
+}
+function scheduleTasksLiveReload() {
+  if (!tasksViewActive || saving.value || inlineBusy.value) return
+  clearTimeout(tasksLiveTimer)
+  tasksLiveTimer = setTimeout(() => { tasksLiveTimer = null; if (tasksViewActive) refreshTasksLive().catch(() => {}) }, 160)
+}
 
 function today() { return new Date().toLocaleDateString('sv-SE') }
 function showNotice(text) {
@@ -767,12 +786,19 @@ onMounted(() => {
   window.addEventListener('resize', schedulePageGlider)
   document.fonts?.ready.then(schedulePageGlider)
   unsubscribe = api.onBongmasterChange(() => load({ silent: true }))
+  unsubscribeTasksLive = onLiveChange(props.projectId, 'tasks', scheduleTasksLiveReload)
   document.addEventListener('click', onMenuOutside)
   document.addEventListener('keydown', onMenuKeydown)
   document.addEventListener('scroll', onMenuScroll, true)
 })
+onActivated(() => { tasksViewActive = true })
+onDeactivated(() => { tasksViewActive = false })
 onBeforeUnmount(() => {
   clearTimeout(noticeTimer)
+  clearTimeout(tasksLiveTimer)
+  tasksLiveTimer = null
+  unsubscribeTasksLive?.()
+  unsubscribeTasksLive = null
   unsubscribe?.()
   window.removeEventListener('resize', schedulePageGlider)
   document.removeEventListener('click', onMenuOutside)

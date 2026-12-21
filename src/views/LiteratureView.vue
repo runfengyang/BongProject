@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { dateTime, errorMessage } from '../stores/project-store'
 import { useWorkbenchStore } from '../stores/workbench-store'
 import { useUndoStore } from '../stores/undo-store'
+import { onLiveChange } from '../utils/live-sync.mjs'
 import PdfToolsDialog from '../components/pdf/PdfToolsDialog.vue'
 
 const props = defineProps({ projectId: { type: Number, required: true } })
@@ -67,11 +68,13 @@ const newCollection = ref('')
 const collectionError = ref('')
 const detailError = ref('')
 const pdfTools = ref(null)
+const pdfTarget = ref(null)
 let noticeTimer = null
 let loadSeq = 0
 let lastSignature = ''
 let liveTimer = null
 let unsubscribeLive = null
+let unsubscribeLiveChange = null
 let viewActive = true
 
 function listSignature(nextCollections, nextItems) {
@@ -119,7 +122,6 @@ function toggleExpanded(item) {
 
 const selectedIds = ref(new Set())
 const menu = ref({ visible: false, x: 0, y: 0, type: 'item', item: null, attachment: null })
-const pdfTarget = ref(null)
 let lastClickedId = null
 
 function itemAttachments(item) {
@@ -444,8 +446,15 @@ async function detachAttachmentFor(item, attachment = null) {
   }
 }
 function openPdfAttachmentFor(item, attachment = null) {
+  if (!item) return
+  detailError.value = ''
   pdfTarget.value = { itemId: item.id, attachmentId: attachment?.id || 0, name: attachment?.name || item.attachment_name }
   nextTick(() => pdfTools.value?.open())
+}
+function onPdfSaved(result) {
+  if (!result?.path) return
+  if (result.replaced) { flash(`已保存到 ${result.path}。`); load() }
+  else flash(`PDF 副本已保存到 ${result.path}。`)
 }
 
 const selected = computed(() => items.value.find(item => item.id === selectedId.value))
@@ -1122,11 +1131,7 @@ async function attachFile() {
 function openPdfTools() {
   if (!selected.value) return
   const attachment = selected.value.attachments?.[0]
-  pdfTarget.value = { itemId: selected.value.id, attachmentId: attachment?.id || 0, name: attachment?.name || selected.value.attachment_name }
-  nextTick(() => pdfTools.value?.open())
-}
-function onPdfSaved(result) {
-  if (result?.output) flash(`PDF 副本已保存到 ${result.output}。`)
+  openPdfAttachmentFor(selected.value, attachment)
 }
 async function openAttachment(mode) {
   if (!selected.value) return
@@ -1171,6 +1176,7 @@ watch(() => props.projectId, () => { resetState(); load() })
 onMounted(() => {
   load()
   unsubscribeLive = api.onProjectDbChange?.(scheduleLiveReload) || null
+  unsubscribeLiveChange = onLiveChange(props.projectId, 'literature', scheduleLiveReload)
   document.addEventListener('click', onDocumentClick)
   document.addEventListener('keydown', onDocumentKeydown)
   document.addEventListener('scroll', onDocumentScroll, true)
@@ -1189,6 +1195,8 @@ onBeforeUnmount(() => {
   loadSeq += 1
   viewActive = false
   unsubscribeLive?.()
+  unsubscribeLiveChange?.()
+  unsubscribeLiveChange = null
   clearTimeout(liveTimer)
   clearTimeout(noticeTimer)
   document.removeEventListener('click', onDocumentClick)

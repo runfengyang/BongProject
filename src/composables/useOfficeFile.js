@@ -18,10 +18,13 @@ export function cleanFileError(failure) {
   return String(failure?.message || failure).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '').slice(0, 300)
 }
 
-export function useOfficeStorage(projectId, file, fileName) {
+export function useOfficeStorage(projectId, file, fileName, options = {}) {
+  const detail = { projectId, fileKey: String(options.fileKey || ''), paneKey: String(options.paneKey || 'main') }
   return {
     save: async bytes => {
+      window.dispatchEvent(new CustomEvent('bp:workbench-file-saved', { detail: { ...detail, pending: true } }))
       await window.electronAPI.writeWorkbenchFile(projectId, { type: file.type, assetId: file.assetId, itemId: file.itemId }, base64FromBytes(bytes))
+      window.dispatchEvent(new CustomEvent('bp:workbench-file-saved', { detail }))
       return { fileName }
     }
   }

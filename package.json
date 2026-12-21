@@ -5,6 +5,7 @@
   "description": "BongProject 本地项目与资产工作台",
   "author": "BongProject",
   "private": true,
+  "kimiKernel": false,
   "license": "MIT",
   "main": "electron/main.js",
   "scripts": {
@@ -14,8 +15,10 @@
     "mcp": "ELECTRON_RUN_AS_NODE=1 electron mcp/server.js",
     "build": "npm run build:vite && npm run build:electron",
     "build:vite": "vite build",
-    "build:electron": "CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir",
+    "build:electron": "node scripts/fetch-opencode.mjs && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir",
     "check:asset-browser": "node --input-type=module -e \"import A from 'node:assert/strict'; import { buildAssetTree, findAssetNode, normalizeAssetBrowserState, parentAssetPath, pruneAssetHistory, sortAssetRows, moveArrayItem } from './src/utils/asset-browser.mjs'; const sources=[{id:1,name:'本机',kind:'directory'},{id:2,name:'单文件',kind:'file'}]; const assets=[{id:1,source_id:1,name:'z.py',path:'src/z.py'},{id:2,source_id:1,name:'root.pdf',path:'root.pdf'},{id:3,source_id:1,name:'b.csv',path:'src/nested/b.csv'},{id:4,source_id:2,name:'solo.md',path:'.'}]; const tree=buildAssetTree(sources,assets); A.deepEqual(tree[0].children.map(n=>n.name),['src','root.pdf']); A.deepEqual(findAssetNode(tree,1,'src').children.map(n=>n.name),['nested','z.py']); A.equal(findAssetNode(tree,1,'missing'),null); A.equal(findAssetNode(tree,2,'').children[0].file.id,4); const folderTree=buildAssetTree(sources,assets,[{source_id:1,path:'src/empty',name:'empty'}]); A.equal(findAssetNode(folderTree,1,'src/empty').children.length,0); A.equal(folderTree[0].children[0].children.map(n=>n.name).includes('empty'),true); A.equal(parentAssetPath('src/nested/b.csv'),'src/nested'); A.equal(parentAssetPath('.'), ''); const prefs=normalizeAssetBrowserState({favorites:['file:1','file:1','folder:1:src','bad','folder:x:no'],inspector:true}); A.deepEqual(prefs,{favorites:['file:1','folder:1:src'],inspector:true}); A.equal(normalizeAssetBrowserState({inspector:'true'}).inspector,false); const history=[{sourceId:null,path:''},{sourceId:1,path:'src'},{sourceId:1,path:'missing'},{sourceId:99,path:''}]; A.deepEqual(pruneAssetHistory(history,tree),history.slice(0,2)); const sortRows=[{type:'file',name:'big',file:{name:'big',size:10,modified_at:2}},{type:'folder',name:'z',path:'z'},{type:'file',name:'small',file:{name:'small',size:1,modified_at:3}}]; A.deepEqual(sortAssetRows(sortRows,'size','desc').map(r=>r.name),['big','small','z']); A.deepEqual(sortAssetRows(sortRows,'modified','asc').map(r=>r.name),['z','big','small']); A.deepEqual(moveArrayItem(['a','b','c'],0,2),['b','c','a']); console.log('asset browser check passed')\"",
+    "check:asset-query": "node scripts/check-asset-query.mjs",
+    "check:asset-services": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-asset-services.js",
     "check:browser": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-browser.js --model && electron scripts/check-browser.js",
     "check:edit-menu": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-edit-menu.js",
     "check:pdf-selection": "electron scripts/check-pdf-selection.js",
@@ -41,14 +44,21 @@
     "check:voice": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-voice.js",
     "check:projects": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-project-list.js",
     "check:opencode-kernel": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-opencode-kernel.js",
+    "check:learning": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-learning.js",
     "check:opencode-updater": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-opencode-updater.js",
     "build:paper-watch": "cd paper-watch/server && cargo build --release && mkdir -p ../../vendor/paper-watch && cp target/release/rrwatch-server ../../vendor/paper-watch/rrwatch-server",
     "check:paper-watch": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-paper-watch.js",
     "check:quote-chat": "node scripts/check-quote-chat.mjs",
     "check:tab-drag": "node scripts/check-tab-drag.mjs",
+    "check:emoji": "node scripts/check-wechat-emoji.mjs",
     "check:bongmaster-events": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-bongmaster-events.js",
     "build:release:mac": "node scripts/build-release.mjs",
-    "release": "bash scripts/release.sh"
+    "release": "bash scripts/release.sh",
+    "fetch:darkline": "node scripts/fetch-darkline.mjs",
+    "fetch:darkline-web": "node scripts/fetch-darkline-web.mjs",
+    "fetch:opencode": "node scripts/fetch-opencode.mjs",
+    "check:darkline": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-darkline.js",
+    "check:darkline-web": "electron scripts/check-darkline-web.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -135,6 +145,14 @@
       {
         "from": "vendor/paper-watch",
         "to": "paper-watch"
+      },
+      {
+        "from": "vendor/darkline",
+        "to": "darkline"
+      },
+      {
+        "from": "vendor/darkline-web",
+        "to": "darkline-web"
       }
     ]
   }

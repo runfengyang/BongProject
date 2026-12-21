@@ -127,6 +127,7 @@ function scheduleFlyoutClose() {
 
 function enterProvider() {
   cancelFlyoutClose()
+  hoveredModel.value = null
   flyoutHover.value = true
   effortHover.value = false
   placeFlyout()
@@ -170,17 +171,20 @@ const showEffortFlyout = computed(() => effortOpen.value || effortHover.value)
 
 function enterEffort() {
   cancelFlyoutClose()
+  hoveredModel.value = null
   effortHover.value = true
   flyoutHover.value = false
   placeFlyout()
 }
 
 function toggleProvider() {
+  hoveredModel.value = null
   providerOpen.value = !providerOpen.value
   if (providerOpen.value) effortOpen.value = false
 }
 
 function toggleEffort() {
+  hoveredModel.value = null
   effortOpen.value = !effortOpen.value
   if (effortOpen.value) providerOpen.value = false
 }
@@ -225,6 +229,11 @@ function positionMenu() {
 function onWindowResize() {
   if (props.open) positionMenu()
 }
+
+watch([showProviderFlyout, showEffortFlyout], ([provider, effort]) => {
+  if (provider || effort) hoveredModel.value = null
+})
+watch([query, providerFilter], () => { hoveredModel.value = null })
 
 watch(() => props.open, async value => {
   if (!value) return
@@ -307,7 +316,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div v-if="hoveredModel" class="bp-kimi-model-tip" :class="{ 'is-left': flyoutOnLeft }" :style="{ top: `${tipTop}px` }" aria-hidden="true">
+    <div v-if="hoveredModel && !showProviderFlyout && !showEffortFlyout" class="bp-kimi-model-tip" :class="{ 'is-left': flyoutOnLeft }" :style="{ top: `${tipTop}px` }" aria-hidden="true">
       <strong>{{ hoveredModel.display_name || hoveredModel.model }}</strong>
       <span class="bp-kimi-model-tip-provider">{{ providerLabel(hoveredModel) }}</span>
       <p v-for="row in modelCapabilities(hoveredModel)" :key="row"><span>✓</span>{{ row }}</p>

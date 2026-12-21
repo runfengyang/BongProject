@@ -17,6 +17,8 @@ const run = (command, args, env = {}) => {
 }
 
 try {
+  // 打包时拉取最新的 OpenCode runtime
+  run(process.execPath, [path.join(root, 'scripts', 'fetch-opencode.mjs')])
   run('npm', ['run', 'build:vite'], { VITE_BONGPROJECT_OPENCODE_ONLY: '1' })
   fs.rmSync(path.join(root, 'dist-electron'), { recursive: true, force: true })
   run('npx', ['electron-builder', '--mac', 'zip', '--arm64', '-c.extraMetadata.releaseMode=opencode', '--publish', 'never'], {

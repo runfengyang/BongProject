@@ -117,9 +117,59 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     return states.value[projectId] || normalizeState()
   }
 
+  function cloneWebKey() {
+    return `web:${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
+  }
+
+  // 分身首次创建时复制主工作台当前已打开的标签：普通标签沿用 key，网页标签换新 key
+  // （主进程按 projectId+key 管理浏览器视图，同 key 会抢同一个视图）。
+  function seedCloneFromMain(main) {
+    const files = []
+    const keyMap = new Map()
+    for (const file of main?.files || []) {
+      const copy = { ...file }
+      if (copy.type === 'web') {
+        const nextKey = cloneWebKey()
+        keyMap.set(copy.key, nextKey)
+        copy.key = nextKey
+        files.push(copy)
+        continue
+      }
+      files.push(copy)
+    }
+    const keys = new Set(files.map(file => file.key))
+    const mapKey = key => keyMap.get(key) || key
+    const active = mapKey(main?.active || '')
+    const history = (Array.isArray(main?.history) ? main.history : [])
+      .map(mapKey)
+      .filter(key => keys.has(key))
+      .filter((key, index, list) => index === 0 || key !== list[index - 1])
+    const activeKey = keys.has(active) ? active : (files[0]?.key || '')
+    if (activeKey && history[history.length - 1] !== activeKey) history.push(activeKey)
+    let cursor = history.length ? Math.max(0, Math.min(history.length - 1, Number.isInteger(Number(main?.cursor)) ? Number(main.cursor) : history.length - 1)) : -1
+    if (activeKey && history[cursor] !== activeKey) {
+      const index = history.lastIndexOf(activeKey)
+      cursor = index >= 0 ? index : history.length - 1
+    }
+    const scroll = {}
+    for (const [key, value] of Object.entries(main?.scroll || {})) {
+      if (keys.has(mapKey(key)) && Number.isFinite(Number(value))) scroll[mapKey(key)] = Math.max(0, Number(value))
+    }
+    return { files, active: activeKey, history, cursor, scroll }
+  }
+
   // 分身工作台与主工作台完全隔离：各自维护标签列表、当前标签与历史，只共享收藏与网页历史。
   function ensureClone(projectId) {
     if (cloneStates.value[projectId]) return cloneStates.value[projectId]
+    const main = states.value[projectId]
+    if (!main) {
+      ensure(projectId).then(() => { if (!cloneStates.value[projectId]) ensureClone(projectId) }).catch(() => {})
+      return null
+    }
+    if (main.files.length) {
+      cloneStates.value[projectId] = seedCloneFromMain(main)
+      return cloneStates.value[projectId]
+    }
     const tab = blankFile()
     cloneStates.value[projectId] = {
       files: [tab],
@@ -175,7 +225,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     const target = scope === 'clone' ? ensureClone(projectId) : current
     // 网页标签在主进程按 projectId+key 标识浏览器视图，分身不能复用主工作台的网页 key
     if (scope === 'clone' && normalized.type === 'web' && current.files.some(item => item.key === normalized.key)) {
-      normalized.key = `web:${globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
+      normalized.key = cloneWebKey()
     }
     const existing = target.files.find(item => item.key === normalized.key)
     if (existing) {

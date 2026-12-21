@@ -3,15 +3,18 @@ import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from '
 import { useRouter } from 'vue-router'
 import WorkbenchPane from '../components/workbench/WorkbenchPane.vue'
 import BrowserPane from '../components/workbench/BrowserPane.vue'
-import PdfToolsDialog from '../components/pdf/PdfToolsDialog.vue'
 import BrowserSettingsDialog from '../components/workbench/BrowserSettingsDialog.vue'
-import { dateTime, errorMessage } from '../stores/project-store'
+import PdfToolsDialog from '../components/pdf/PdfToolsDialog.vue'
+import { dateTime, errorMessage, fileSize } from '../stores/project-store'
 import { MAX_WORKBENCH_FILES, useWorkbenchStore } from '../stores/workbench-store'
 import { useThemeStore } from '../stores/theme-store'
 import { normalizeWebUrl } from '../utils/web-tab.mjs'
 import { QUOTE_CHAT_EVENT, buildQuoteMessage } from '../utils/quote-to-chat.mjs'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
 import { requestAssetFocus } from '../utils/asset-focus.mjs'
+import { assetTypeLabel, parentAssetPath } from '../utils/asset-browser.mjs'
+import { filterAssetRows, parseAssetQuery, sortRows as sortPickerRows } from '../../electron/shared/asset-query.mjs'
+import { fileGlyph } from '../utils/file-glyph.mjs'
 
 const props = defineProps({ projectId: { type: Number, required: true }, visible: { type: Boolean, default: true }, paneKey: { type: String, default: 'main' } })
 const workbenchRoot = ref(null)
@@ -28,18 +31,30 @@ const bookmarksOpen = ref(false)
 const addressMenu = ref({ visible: false, x: 0, y: 0 })
 const tabMenu = ref({ visible: false, x: 0, y: 0, file: null })
 const reloadTokens = ref({})
+const pdfTools = ref(null)
 const resolvedPath = ref('')
 const pathToken = ref(0)
+const PICKER_LIMIT = 400
 const picker = ref(null)
-const pdfTools = ref(null)
 const pickerSearch = ref('')
 const pickerLoading = ref(false)
-const pickerLoaded = ref(false)
 const pickerError = ref('')
 const pickerNotice = ref('')
-const pickerAssets = ref([])
+const pickerSources = ref([])
 const pickerLiterature = ref([])
-const pdfNotice = ref('')
+const pickerSection = ref('assets')
+const pickerSourceId = ref(null)
+const pickerPath = ref('')
+const pickerRows = ref([])
+const pickerTotal = ref(0)
+const pickerSelectedKey = ref('')
+const pickerSort = ref({ key: 'name', direction: 'asc' })
+const pickerIcons = ref({})
+const pickerAppliedQuery = ref('')
+const pickerWrap = ref(null)
+let pickerRequest = 0
+let pickerSearchTimer = null
+let pickerIconToken = 0
 const tablistEl = ref(null)
 let tabDrag = null
 const webStates = ref({})
@@ -211,17 +226,39 @@ const addressSuggestions = computed(() => {
   }).slice(0, 8)
 })
 
-const filteredAssets = computed(() => {
-  const needle = pickerSearch.value.trim().toLocaleLowerCase()
-  return pickerAssets.value
-    .filter(asset => !needle || `${asset.name} ${asset.path} ${asset.source_name}`.toLocaleLowerCase().includes(needle))
-    .slice(0, 80)
+function pickerLiteratureRow(item) {
+  const key = `lit:${item.id}:${item.attachment_id || 0}`
+  const modifiedAt = Number(item.attachment_updated_at || item.updated_at || item.created_at) || 0
+  return {
+    key,
+    type: 'file',
+    name: item.attachment_name,
+    literature: item,
+    file: { id: key, name: item.attachment_name, kind: 'paper', size: null, modified_at: modifiedAt, state: 'available', path: item.title || item.attachment_path || '' }
+  }
+}
+const pickerLiteratureRows = computed(() => {
+  const query = pickerSearch.value.trim()
+  const parsed = parseAssetQuery(query)
+  const all = pickerLiterature.value.map(pickerLiteratureRow)
+  const filtered = parsed.empty ? all : filterAssetRows(all, parsed, { includePath: true })
+  return sortPickerRows(filtered, { sortKeys: [pickerSort.value], foldersFirst: false, labelOf: assetTypeLabel })
 })
-const filteredLiterature = computed(() => {
-  const needle = pickerSearch.value.trim().toLocaleLowerCase()
-  return pickerLiterature.value
-    .filter(item => !needle || `${item.title} ${item.attachment_name}`.toLocaleLowerCase().includes(needle))
-    .slice(0, 30)
+const pickerDisplayRows = computed(() => (pickerSection.value === 'literature' ? pickerLiteratureRows.value.slice(0, PICKER_LIMIT) : pickerRows.value))
+const pickerDisplayTotal = computed(() => (pickerSection.value === 'literature' ? pickerLiteratureRows.value.length : pickerTotal.value))
+const pickerCanGoUp = computed(() => pickerSection.value === 'assets' && pickerSourceId.value !== null)
+const pickerBreadcrumbs = computed(() => {
+  if (pickerSection.value === 'literature') return [{ key: 'literature', kind: 'literature', name: '文献附件', current: true }]
+  const crumbs = [{ key: 'all', kind: 'all', name: '全部来源', current: !pickerSourceId.value && !pickerPath.value }]
+  const source = pickerSources.value.find(item => item.id === pickerSourceId.value)
+  if (!source) return crumbs
+  crumbs.push({ key: `source:${source.id}`, kind: 'source', name: source.name, current: !pickerPath.value })
+  let path = ''
+  for (const segment of pickerPath.value.split('/').filter(Boolean)) {
+    path = path ? `${path}/${segment}` : segment
+    crumbs.push({ key: `path:${path}`, kind: 'path', path, name: segment, current: path === pickerPath.value })
+  }
+  return crumbs
 })
 
 function extension(file) {
@@ -411,7 +448,13 @@ function expandLiteratureAttachments(item) {
   const list = Array.isArray(item.attachments) && item.attachments.length
     ? item.attachments
     : [{ id: 0, path: item.attachment_path, name: item.attachment_name }]
-  return list.map(attachment => ({ ...item, attachment_id: attachment.id || 0, attachment_name: attachment.name, attachment_path: attachment.path }))
+  return list.map(attachment => ({
+    ...item,
+    attachment_id: attachment.id || 0,
+    attachment_name: attachment.name,
+    attachment_path: attachment.path,
+    attachment_updated_at: attachment.updated_at || attachment.created_at || item.updated_at || item.created_at
+  }))
 }
 
 async function addFile(file) {
@@ -422,11 +465,17 @@ async function addFile(file) {
   if (picker.value?.open) picker.value.close()
 }
 function openPdfTools() {
-  pdfNotice.value = ''
   pdfTools.value?.open()
 }
 function onPdfSaved(result) {
-  if (result?.output) pdfNotice.value = `PDF 副本已保存到 ${result.output}`
+  if (!result?.path) return
+  if (result.replaced) {
+    showToast(`已保存到 ${result.path}`)
+    const file = activeFile.value
+    if (file?.key) reloadTokens.value = { ...reloadTokens.value, [file.key]: (reloadTokens.value[file.key] || 0) + 1 }
+  } else {
+    showToast(`PDF 副本已保存到 ${result.path}`)
+  }
 }
 function activate(key) {
   store.activate(props.projectId, key, paneScope.value)
@@ -567,22 +616,221 @@ async function systemAction(mode) {
   }
 }
 
+function pickerSortArrow(key) {
+  if (pickerSort.value.key !== key) return ''
+  return pickerSort.value.direction === 'asc' ? '↑' : '↓'
+}
+function pickerSortBy(key) {
+  const current = pickerSort.value
+  pickerSort.value = { key, direction: current.key === key ? (current.direction === 'asc' ? 'desc' : 'asc') : (key === 'name' ? 'asc' : 'desc') }
+  pickerLoad()
+}
+function pickerClearSearch() {
+  clearTimeout(pickerSearchTimer)
+  pickerSearch.value = ''
+  pickerAppliedQuery.value = ''
+}
+function pickerCell(row, key) {
+  if (row.type === 'folder') {
+    if (key === 'kind') return '文件夹'
+    if (key === 'modified') return row.modified_at ? dateTime(row.modified_at) : '—'
+    return '—'
+  }
+  const file = row.file || {}
+  if (key === 'size') return Number.isFinite(file.size) ? fileSize(file.size) : '—'
+  if (key === 'kind') return assetTypeLabel(file)
+  if (key === 'modified') return file.modified_at ? dateTime(file.modified_at) : '—'
+  return row.name
+}
+async function pickerLoadIcons(rows) {
+  const ids = rows
+    .filter(row => row.type === 'file' && typeof row.file?.id === 'number')
+    .map(row => row.file.id)
+    .filter(id => !(id in pickerIcons.value))
+  if (!ids.length) return
+  const token = ++pickerIconToken
+  const next = { ...pickerIcons.value }
+  for (let index = 0; index < ids.length; index += 80) {
+    try {
+      const icons = await window.electronAPI.getAssetIcons(props.projectId, ids.slice(index, index + 80))
+      if (token !== pickerIconToken) return
+      Object.assign(next, icons || {})
+    } catch { break }
+  }
+  pickerIcons.value = next
+}
+watch(pickerDisplayRows, rows => { pickerLoadIcons(rows) })
+
+async function pickerLoad() {
+  const request = ++pickerRequest
+  pickerAppliedQuery.value = pickerSearch.value
+  pickerError.value = ''
+  if (pickerSection.value === 'literature') {
+    pickerLoading.value = false
+    pickerSelectedKey.value = ''
+    return
+  }
+  pickerLoading.value = true
+  try {
+    if (!pickerSourceId.value) {
+      if (pickerSearch.value.trim()) {
+        const data = await window.electronAPI.searchAssets(props.projectId, pickerSearch.value.trim(), {
+          sortKeys: [{ ...pickerSort.value }],
+          foldersFirst: false,
+          limit: PICKER_LIMIT
+        })
+        if (request !== pickerRequest) return
+        pickerRows.value = data.rows || []
+        pickerTotal.value = Number(data.total) || pickerRows.value.length
+      } else {
+        const rows = pickerSources.value.map(source => ({ key: `s:${source.id}`, type: 'folder', name: source.name, path: '', modified_at: 0, source, isSourceRoot: true }))
+        pickerRows.value = sortPickerRows(rows, { sortKeys: [{ ...pickerSort.value }], foldersFirst: true })
+        pickerTotal.value = rows.length
+      }
+    } else {
+      const source = pickerSources.value.find(item => item.id === pickerSourceId.value)
+      const data = await window.electronAPI.getDirectory(props.projectId, pickerSourceId.value, pickerPath.value, {
+        query: pickerSearch.value.trim(),
+        sortKeys: [{ ...pickerSort.value }],
+        foldersFirst: true,
+        limit: PICKER_LIMIT
+      })
+      if (request !== pickerRequest) return
+      if (data.exists === false && pickerPath.value) {
+        pickerPath.value = parentAssetPath(pickerPath.value)
+        return pickerLoad()
+      }
+      pickerRows.value = (data.rows || []).map(row => (row.type === 'folder' ? { ...row, source } : row))
+      pickerTotal.value = Number(data.total) || pickerRows.value.length
+    }
+    pickerSelectedKey.value = ''
+  } catch (failure) {
+    if (request === pickerRequest) {
+      pickerRows.value = []
+      pickerTotal.value = 0
+      pickerError.value = errorMessage(failure)
+    }
+  } finally {
+    if (request === pickerRequest) pickerLoading.value = false
+  }
+}
+
+function pickerShowAll() {
+  pickerClearSearch()
+  pickerSection.value = 'assets'
+  pickerSourceId.value = null
+  pickerPath.value = ''
+  pickerLoad()
+}
+function pickerOpenSource(source) {
+  if (!source) return
+  pickerClearSearch()
+  pickerSection.value = 'assets'
+  pickerSourceId.value = source.id
+  pickerPath.value = ''
+  pickerLoad()
+}
+function pickerShowLiterature() {
+  pickerClearSearch()
+  pickerSection.value = 'literature'
+  pickerLoad()
+}
+function pickerEnterPath(path) {
+  pickerClearSearch()
+  pickerPath.value = path
+  pickerLoad()
+}
+function pickerGoUp() {
+  if (!pickerCanGoUp.value) return
+  pickerClearSearch()
+  if (pickerPath.value) pickerPath.value = parentAssetPath(pickerPath.value)
+  else pickerSourceId.value = null
+  pickerLoad()
+}
+function pickerGoCrumb(crumb) {
+  if (!crumb || crumb.current) return
+  if (crumb.kind === 'all') return pickerShowAll()
+  if (crumb.kind === 'literature') return pickerShowLiterature()
+  pickerClearSearch()
+  if (crumb.kind === 'source') pickerPath.value = ''
+  else pickerPath.value = crumb.path || ''
+  pickerLoad()
+}
+async function pickerActivate(row) {
+  if (!row) return
+  if (row.type === 'folder') {
+    if (row.isSourceRoot && row.source) return pickerOpenSource(row.source)
+    if (row.source) return pickerEnterPath(row.path)
+    return
+  }
+  if (row.literature) return addFile(literatureRef(row.literature))
+  if (row.file) return addFile(assetRef(row.file))
+}
+function pickerMoveSelection(step) {
+  const rows = pickerDisplayRows.value
+  if (!rows.length) return
+  const index = rows.findIndex(row => row.key === pickerSelectedKey.value)
+  const next = step > 0 ? Math.min(rows.length - 1, index + 1) : Math.max(0, index < 0 ? 0 : index - 1)
+  pickerSelectedKey.value = rows[next].key
+  nextTick(() => pickerWrap.value?.querySelector('tr.selected')?.scrollIntoView({ block: 'nearest' }))
+}
+function pickerKeydown(event) {
+  const target = event.target
+  const inSearch = target?.type === 'search'
+  const inTable = Boolean(target?.closest?.('.wb-picker-table-wrap'))
+  const inRowButton = Boolean(target?.classList?.contains('bp-finder-name'))
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (!inSearch && !inTable && !inRowButton) return
+    if (!pickerDisplayRows.value.length) return
+    event.preventDefault()
+    pickerMoveSelection(event.key === 'ArrowDown' ? 1 : -1)
+  } else if (event.key === 'Enter') {
+    if (!inSearch && !inTable && !inRowButton) return
+    const rows = pickerDisplayRows.value
+    if (!rows.length) return
+    const row = rows.find(item => item.key === pickerSelectedKey.value) || rows[0]
+    event.preventDefault()
+    pickerActivate(row)
+  }
+}
+watch(pickerSearch, value => {
+  if (!picker.value?.open || value === pickerAppliedQuery.value) return
+  clearTimeout(pickerSearchTimer)
+  pickerSearchTimer = setTimeout(() => { if (picker.value?.open) pickerLoad() }, 140)
+})
+
+function pickerClosed() {
+  clearTimeout(pickerSearchTimer)
+}
+
 async function openPicker() {
+  clearTimeout(pickerSearchTimer)
   pickerNotice.value = ''
   pickerError.value = ''
   pickerSearch.value = ''
-  picker.value.showModal()
-  if (pickerLoaded.value) return
+  pickerAppliedQuery.value = ''
+  pickerSection.value = 'assets'
+  pickerSourceId.value = null
+  pickerPath.value = ''
+  pickerRows.value = []
+  pickerTotal.value = 0
+  pickerSelectedKey.value = ''
+  pickerSort.value = { key: 'name', direction: 'asc' }
+  pickerIcons.value = {}
+  pickerIconToken += 1
+  picker.value?.showModal()
   pickerLoading.value = true
   try {
-    const [tree, literature] = await Promise.all([window.electronAPI.getTree(props.projectId), window.electronAPI.listLiterature(props.projectId)])
-    pickerAssets.value = tree.assets || []
+    const [workspace, literature] = await Promise.all([window.electronAPI.getWorkspace(props.projectId), window.electronAPI.listLiterature(props.projectId)])
+    if (!picker.value?.open) return
+    pickerSources.value = workspace?.sources || []
     pickerLiterature.value = (literature || []).filter(item => item.attachment_name).flatMap(expandLiteratureAttachments)
-    pickerLoaded.value = true
+    await pickerLoad()
   } catch (failure) {
-    pickerError.value = errorMessage(failure)
-  } finally {
-    pickerLoading.value = false
+    if (picker.value?.open) {
+      pickerError.value = errorMessage(failure)
+      pickerLoading.value = false
+    }
   }
 }
 
@@ -932,7 +1180,15 @@ watch(() => props.projectId, id => {
   historyDialog.value?.close()
   historyOpen.value = false
   webStates.value = {}
-  pickerLoaded.value = false
+  pickerSources.value = []
+  pickerLiterature.value = []
+  pickerRows.value = []
+  pickerTotal.value = 0
+  pickerSelectedKey.value = ''
+  pickerIcons.value = {}
+  pickerSourceId.value = null
+  pickerPath.value = ''
+  pickerSection.value = 'assets'
   store.ensure(id).then(() => { if (paneScope.value === 'clone') store.ensureClone(id) }).catch(failure => { notice.value = errorMessage(failure) })
 })
 watch(() => [activeFile.value?.key, activeFile.value?.url], () => {
@@ -1143,17 +1399,118 @@ watch(activeFile, async file => {
       <footer class="bm-modal-footer"><span class="wb-history-note">仅当前项目 · 最多 200 条</span><button type="button" class="bm-btn bm-btn-ghost" :disabled="!webHistory.length" @click="clearHistory">清空历史</button><button type="button" class="bm-btn bm-btn-ghost" @click="historyDialog.close()">关闭</button></footer>
     </dialog>
 
-    <dialog ref="picker" class="bm-modal bp-dialog wb-picker" aria-labelledby="wb-picker-title">
-      <header class="bm-modal-header"><h2 id="wb-picker-title">打开文件到工作台</h2><button type="button" class="bm-modal-close" aria-label="关闭" @click="picker.close()">×</button></header>
-      <div class="wb-picker-search"><input v-model="pickerSearch" type="search" class="bm-form-control" placeholder="搜索项目文件或文献附件" aria-label="搜索文件" autofocus></div>
-      <p v-if="pickerNotice" class="bp-notice wb-picker-notice" role="status">{{ pickerNotice }}</p>
-      <div v-if="pickerLoading" class="bp-empty">正在读取项目文件…</div>
-      <div v-else-if="pickerError" class="bp-error wb-picker-notice">{{ pickerError }}</div>
-      <div v-else class="wb-picker-body">
-        <section><h3>项目文件 <span>{{ pickerAssets.length }}</span></h3><button v-for="asset in filteredAssets" :key="asset.id" type="button" class="wb-picker-row" @click="addFile(assetRef(asset))"><span class="wb-picker-ext">{{ (asset.name.split('.').pop() || 'FILE').slice(0, 4).toUpperCase() }}</span><span><strong>{{ asset.name }}</strong><small>{{ asset.path }} · {{ asset.source_name }}</small></span></button><p v-if="!filteredAssets.length" class="bp-empty-text">没有匹配的项目文件</p></section>
-        <section><h3>文献附件 <span>{{ pickerLiterature.length }}</span></h3><button v-for="item in filteredLiterature" :key="item.id" type="button" class="wb-picker-row" @click="addFile(literatureRef(item))"><span class="wb-picker-ext">{{ extension({ name: item.attachment_name }) }}</span><span><strong>{{ item.attachment_name }}</strong><small>{{ item.title }}</small></span></button><p v-if="!filteredLiterature.length" class="bp-empty-text">还没有带附件的文献</p></section>
+    <dialog ref="picker" class="bm-modal bp-dialog wb-picker" aria-labelledby="wb-picker-title" @keydown="pickerKeydown" @close="pickerClosed">
+      <header class="bm-modal-header wb-picker-head">
+        <h2 id="wb-picker-title">打开文件到工作台</h2>
+        <button type="button" class="bm-modal-close" aria-label="关闭" @click="picker.close()">×</button>
+      </header>
+      <div class="wb-picker-finder bp-asset-finder">
+        <section class="bp-finder" aria-label="项目文件与文献附件">
+          <aside class="bp-finder-sidebar" aria-label="项目文档与文献">
+            <section class="bp-finder-side-section">
+              <div class="bp-finder-side-head"><h2 class="bp-finder-side-title">项目文档</h2></div>
+              <button type="button" class="bp-finder-source" :class="{ active: pickerSection === 'assets' && pickerSourceId === null }" :aria-pressed="pickerSection === 'assets' && pickerSourceId === null" @click="pickerShowAll">
+                <span class="bp-finder-folder-icon is-root" aria-hidden="true"><svg viewBox="0 0 16 16"><rect x="2.4" y="2.4" width="4.7" height="4.7" rx="1.2"/><rect x="8.9" y="2.4" width="4.7" height="4.7" rx="1.2" opacity=".55"/><rect x="2.4" y="8.9" width="4.7" height="4.7" rx="1.2" opacity=".55"/><rect x="8.9" y="8.9" width="4.7" height="4.7" rx="1.2"/></svg></span>
+                <span>全部来源</span>
+              </button>
+              <button v-for="source in pickerSources" :key="source.id" type="button" class="bp-finder-source" :class="{ active: pickerSection === 'assets' && pickerSourceId === source.id }" :aria-pressed="pickerSection === 'assets' && pickerSourceId === source.id" :title="source.path" @click="pickerOpenSource(source)">
+                <span class="bp-finder-folder-icon" aria-hidden="true"><svg v-if="source.kind === 'directory'" viewBox="0 0 16 16"><path d="M1.6 3.9c0-.7.6-1.3 1.3-1.3h2.9l1.5 1.7h5.4c.7 0 1.3.6 1.3 1.3v6.1c0 .7-.6 1.3-1.3 1.3H2.9c-.7 0-1.3-.6-1.3-1.3Z"/></svg><svg v-else viewBox="0 0 16 16"><path d="M4 1.7h5.1L13.3 5.9v8c0 .4-.3.7-.7.7H4c-.4 0-.7-.3-.7-.7V2.4c0-.4.3-.7.7-.7Z" opacity=".9"/><path d="M9.1 2v3.9h3.9" fill="none" stroke="#fff" stroke-width=".9" opacity=".8"/></svg></span>
+                <span>{{ source.name }}</span>
+                <span class="bp-dot" :class="source.state === 'partial' ? 'available' : source.state"></span>
+              </button>
+              <p v-if="!pickerSources.length && !pickerLoading" class="bp-finder-side-empty">这个项目还没有挂载目录或文件来源。</p>
+            </section>
+            <section class="bp-finder-side-section">
+              <div class="bp-finder-side-head"><p class="bp-eyebrow">文献</p></div>
+              <button type="button" class="bp-finder-source" :class="{ active: pickerSection === 'literature' }" :aria-pressed="pickerSection === 'literature'" @click="pickerShowLiterature">
+                <span class="bp-finder-folder-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M4 1.7h5.1L13.3 5.9v8c0 .4-.3.7-.7.7H4c-.4 0-.7-.3-.7-.7V2.4c0-.4.3-.7.7-.7Z" opacity=".9"/><path d="M9.1 2v3.9h3.9" fill="none" stroke="#fff" stroke-width=".9" opacity=".8"/></svg></span>
+                <span>文献附件</span>
+                <span class="wb-picker-side-count">{{ pickerLiterature.length }}</span>
+              </button>
+            </section>
+          </aside>
+          <div class="bp-finder-content">
+            <header class="bp-finder-toolbar">
+              <div class="bp-finder-nav">
+                <button type="button" class="bp-finder-tool" title="返回上一级" aria-label="返回上一级" :disabled="!pickerCanGoUp" @click="pickerGoUp"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 14.5 7-7 7 7"/></svg></button>
+              </div>
+              <div class="bp-finder-breadcrumb" aria-label="当前位置">
+                <template v-for="(crumb, index) in pickerBreadcrumbs" :key="crumb.key">
+                  <span v-if="index" aria-hidden="true">›</span>
+                  <button v-if="!crumb.current" type="button" :title="`回到 ${crumb.name}`" @click="pickerGoCrumb(crumb)">{{ crumb.name }}</button>
+                  <button v-else type="button" aria-current="location" class="wb-picker-crumb-current">{{ crumb.name }}</button>
+                </template>
+              </div>
+              <label class="bp-finder-search wb-picker-search">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg>
+                <input v-model="pickerSearch" type="search" placeholder="搜索文件、文献…" aria-label="搜索文件或文献附件" autofocus>
+                <button v-if="pickerSearch" type="button" title="清除搜索" aria-label="清除搜索" @click="pickerClearSearch">×</button>
+              </label>
+            </header>
+            <p v-if="pickerNotice" class="bp-notice wb-picker-notice" role="status">{{ pickerNotice }}</p>
+            <div class="bp-finder-main">
+              <section class="bp-finder-list" aria-label="文件列表">
+                <div class="bp-finder-list-body">
+                  <div ref="pickerWrap" class="bp-finder-table-wrap wb-picker-table-wrap" tabindex="0">
+                    <table v-if="pickerDisplayRows.length" class="bp-finder-table">
+                      <colgroup><col><col style="width: 82px"><col style="width: 100px"><col style="width: 122px"></colgroup>
+                      <thead>
+                        <tr>
+                          <th scope="col" class="bp-col-name" :class="{ sorted: pickerSort.key === 'name' }" :aria-sort="pickerSort.key === 'name' ? (pickerSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="bp-finder-sort" @click="pickerSortBy('name')">名称 <span aria-hidden="true">{{ pickerSortArrow('name') }}</span></button></th>
+                          <th scope="col" class="bp-col-size" :class="{ sorted: pickerSort.key === 'size' }" :aria-sort="pickerSort.key === 'size' ? (pickerSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="bp-finder-sort" @click="pickerSortBy('size')">大小 <span aria-hidden="true">{{ pickerSortArrow('size') }}</span></button></th>
+                          <th scope="col" class="bp-col-kind" :class="{ sorted: pickerSort.key === 'kind' }" :aria-sort="pickerSort.key === 'kind' ? (pickerSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="bp-finder-sort" @click="pickerSortBy('kind')">种类 <span aria-hidden="true">{{ pickerSortArrow('kind') }}</span></button></th>
+                          <th scope="col" class="bp-col-time" :class="{ sorted: pickerSort.key === 'modified' }" :aria-sort="pickerSort.key === 'modified' ? (pickerSort.direction === 'asc' ? 'ascending' : 'descending') : 'none'"><button type="button" class="bp-finder-sort" @click="pickerSortBy('modified')">修改时间 <span aria-hidden="true">{{ pickerSortArrow('modified') }}</span></button></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="row in pickerDisplayRows" :key="row.key" :class="{ selected: pickerSelectedKey === row.key }" @click="pickerSelectedKey = row.key" @dblclick="pickerActivate(row)">
+                          <td class="bp-col-name">
+                            <span class="bp-finder-name" role="button" tabindex="0" :title="row.type === 'folder' ? (row.source?.path ? `${row.source.path}${row.path ? '/' + row.path : ''}` : row.name) : `${row.literature ? row.literature.title + ' · ' : ''}${row.file?.path || row.name} · 双击在工作台打开`" @click="pickerSelectedKey = row.key" @dblclick="pickerActivate(row)">
+                              <span v-if="row.type === 'folder'" class="bp-finder-folder-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M1.6 3.9c0-.7.6-1.3 1.3-1.3h2.9l1.5 1.7h5.4c.7 0 1.3.6 1.3 1.3v6.1c0 .7-.6 1.3-1.3 1.3H2.9c-.7 0-1.3-.6-1.3-1.3Z"/></svg></span>
+                              <img v-else-if="typeof row.file?.id === 'number' && pickerIcons[row.file.id]" class="bp-file-icon" :src="pickerIcons[row.file.id]" alt="">
+                              <span v-else class="bp-file-glyph" :style="fileGlyph(row.file).style" aria-hidden="true">{{ fileGlyph(row.file).label }}</span>
+                              <span>{{ row.name }}</span>
+                            </span>
+                          </td>
+                          <td class="bp-col-size bp-mono">{{ pickerCell(row, 'size') }}</td>
+                          <td class="bp-col-kind">{{ pickerCell(row, 'kind') }}</td>
+                          <td class="bp-col-time bp-mono">{{ pickerCell(row, 'modified') }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                    <div v-else class="bp-empty bp-finder-empty">
+                      <template v-if="pickerLoading">正在读取…</template>
+                      <template v-else-if="pickerError">{{ pickerError }}</template>
+                      <template v-else-if="pickerSearch.trim()">没有匹配的文件</template>
+                      <template v-else-if="pickerSection === 'literature'">还没有带附件的文献</template>
+                      <template v-else-if="!pickerSources.length">这个项目还没有挂载目录</template>
+                      <template v-else>此文件夹暂无文件</template>
+                    </div>
+                  </div>
+                </div>
+                <footer class="bp-finder-status bp-finder-addressbar" role="navigation" aria-label="当前路径">
+                  <span class="bp-finder-address-home" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 7h16v12H4zM4 7l3-3h5l2 3"/></svg></span>
+                  <div class="bp-finder-address-path">
+                    <template v-for="(crumb, index) in pickerBreadcrumbs" :key="`path-${crumb.key}`">
+                      <span v-if="index" class="bp-finder-address-sep" aria-hidden="true">›</span>
+                      <button v-if="!crumb.current" type="button" class="bp-finder-address-seg" :title="`跳转到 ${crumb.name}`" @click="pickerGoCrumb(crumb)">{{ crumb.name }}</button>
+                      <span v-else class="bp-finder-address-seg is-current" aria-current="location">{{ crumb.name }}</span>
+                    </template>
+                  </div>
+                  <div class="bp-finder-status-side">
+                    <span>双击打开</span>
+                    <span>{{ pickerDisplayRows.length < pickerDisplayTotal ? `显示前 ${pickerDisplayRows.length} / 共 ${pickerDisplayTotal} 项` : `${pickerDisplayTotal} 项` }}</span>
+                  </div>
+                </footer>
+              </section>
+            </div>
+          </div>
+        </section>
       </div>
-      <footer class="bm-modal-footer"><button type="button" class="bm-btn bm-btn-ghost" @click="picker.close()">关闭</button></footer>
+      <footer class="bm-modal-footer wb-picker-foot">
+        <span class="wb-picker-hint">单击选中，双击文件打开到工作台；双击文件夹进入。↑↓ 选择，Enter 打开。</span>
+        <button type="button" class="bm-btn bm-btn-ghost" @click="picker.close()">关闭</button>
+      </footer>
     </dialog>
 
     <div v-if="tabMenu.visible && tabMenu.file" class="wb-tab-menu bp-cmenu" :style="{ left: `${tabMenu.x}px`, top: `${tabMenu.y}px` }" role="menu" aria-label="标签页操作" @click.stop @contextmenu.prevent>

@@ -537,6 +537,7 @@ import { extractPreview } from '../utils/markdown.js'
 import { applyMarkdownCommandToValue } from '../composables/useMarkdownCommands.js'
 import MarkdownTextareaEditor from '../components/MarkdownTextareaEditor.vue'
 import MarkdownPreviewPane from '../components/MarkdownPreviewPane.vue'
+import { onLiveChange } from '../utils/live-sync.mjs'
 
 const props = defineProps({
   projectId: { type: Number, required: true },
@@ -630,6 +631,7 @@ let reloadTimer = null
 let loadToken = 0
 let unsubscribe = null
 let unsubscribeProject = null
+let unsubscribeNotesLive = null
 let sidebarSwitchTimer = null
 let persistTimer = null
 let noteRefreshTimer = null
@@ -1993,6 +1995,7 @@ onMounted(async () => {
   window.addEventListener('keydown', stopScrollRestore, true)
   unsubscribe = api.onBongmasterChange?.(scheduleReload)
   unsubscribeProject = api.onProjectDbChange?.(scheduleReload)
+  unsubscribeNotesLive = onLiveChange(props.projectId, 'notes', scheduleReload)
   nextTick(() => {
     listScrollEl()?.addEventListener('scroll', schedulePersistUiState, { passive: true })
     attachListObserver()
@@ -2053,6 +2056,8 @@ onUnmounted(() => {
   }
   unsubscribe?.()
   unsubscribeProject?.()
+  unsubscribeNotesLive?.()
+  unsubscribeNotesLive = null
   document.removeEventListener('keydown', handleKeydown)
   document.removeEventListener('click', handleDocumentClick)
   document.removeEventListener('scroll', handleContextMenuDismiss, true)

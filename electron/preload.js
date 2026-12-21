@@ -1,6 +1,70 @@
 const { contextBridge, ipcRenderer, webUtils } = require('electron')
 
-contextBridge.exposeInMainWorld('electronAPI', {
+// 同一窗口内主工作台/分身（以及同项目的多个视图）通过这个事件在每次领域写入成功后互相通知，
+// 详细说明见 src/utils/live-sync.mjs。
+const LIVE_MUTATIONS = {
+  project: [
+    'saveProject', 'exploreProject', 'setProjectFocus', 'importBongMaster', 'syncBongMaster'
+  ],
+  notes: [
+    'createBongmasterNote', 'updateBongmasterNote', 'deleteBongmasterNote', 'restoreBongmasterNote',
+    'createBongmasterCategory', 'deleteBongmasterCategory'
+  ],
+  literature: [
+    'createLiteratureCollection', 'deleteLiteratureCollection', 'saveLiteratureItem', 'setLiteratureCollections',
+    'deleteLiteratureItem', 'attachLiteratureFile', 'attachLiteraturePath', 'detachLiteratureAttachment',
+    'importLiteratureBib', 'importLiteratureBibPath', 'importLiteraturePdf', 'restoreLiteratureItem', 'restoreLiteratureCollection'
+  ],
+  tasks: [
+    'createBongmasterTask', 'deleteBongmasterTask', 'setBongmasterTaskCompleted', 'updateBongmasterTask',
+    'createBongmasterSubtask', 'updateBongmasterSubtask', 'deleteBongmasterSubtask', 'addBongmasterAttachment', 'deleteBongmasterAttachment',
+    'createLocalTask', 'updateLocalTask', 'deleteLocalTask', 'setLocalTaskCompleted', 'createLocalSubtask', 'updateLocalSubtask',
+    'deleteLocalSubtask', 'addLocalAttachment', 'deleteLocalAttachment',
+    'createBongmasterFormalTask', 'updateBongmasterFormalTask', 'deleteBongmasterFormalTask',
+    'createBongmasterEvent', 'updateBongmasterEvent', 'deleteBongmasterEvent'
+  ],
+  assets: [
+    'linkSource', 'reconnectSource', 'unlinkSource', 'refreshSources', 'createAssetFolder', 'moveAssetEntry', 'renameAssetEntry',
+    'compressAssetEntry', 'trashAssetEntry', 'undoAssetOperation', 'copyAssetEntry', 'importExternalAssets', 'linkExternalAssets',
+    'pullAssetEntry', 'writeWorkbenchFile'
+  ]
+}
+
+function liveProjectId(args) {
+  const first = args[0]
+  if (first && typeof first === 'object') return first.id
+  return first
+}
+
+function emitLiveMutation(entity, args) {
+  const id = Number(liveProjectId(args))
+  if (!Number.isSafeInteger(id) || id <= 0) return
+  try {
+    window.dispatchEvent(new CustomEvent('bp:live-mutation', { detail: JSON.stringify({ projectId: id, entity }) }))
+  } catch { /* 事件派发失败不影响写入结果 */ }
+}
+
+function attachLiveSync(api) {
+  const entityByName = new Map()
+  for (const [entity, names] of Object.entries(LIVE_MUTATIONS)) {
+    for (const name of names) entityByName.set(name, entity)
+  }
+  for (const [name, entity] of entityByName) {
+    const original = api[name]
+    if (typeof original !== 'function') continue
+    api[name] = (...args) => {
+      const result = original(...args)
+      if (!result || typeof result.then !== 'function') return result
+      return result.then(value => {
+        emitLiveMutation(entity, args)
+        return value
+      })
+    }
+  }
+  return api
+}
+
+const electronAPI = {
   getProjects: () => ipcRenderer.invoke('project:getAll'),
   getProject: projectId => ipcRenderer.invoke('project:get', projectId),
   saveProject: input => ipcRenderer.invoke('project:save', input),
@@ -13,6 +77,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getTree: projectId => ipcRenderer.invoke('asset:getTree', projectId),
   getDirectory: (projectId, sourceId, path, options) => ipcRenderer.invoke('asset:getDirectory', projectId, sourceId, path, options),
   searchAssets: (projectId, query, options) => ipcRenderer.invoke('asset:search', projectId, query, options),
+  recordAssetVisit: (target, isDir) => ipcRenderer.invoke('asset:recordVisit', target, Boolean(isDir)),
+  assetFolderSize: (projectId, sourceId, path) => ipcRenderer.invoke('asset:folderSize', projectId, sourceId, path || ''),
+  localFolderSize: target => ipcRenderer.invoke('asset:localFolderSize', target),
+  cancelAssetFolderSize: (projectId, sourceId, path) => ipcRenderer.invoke('asset:cancelFolderSize', projectId, sourceId, path || ''),
+  watchAssets: (projectId, sourceId, relativePath) => ipcRenderer.invoke('asset:watchStart', projectId, sourceId, relativePath || ''),
+  unwatchAssets: id => ipcRenderer.invoke('asset:watchStop', id),
+  onAssetWatchEvent: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('asset:watchEvent', listener)
+    return () => ipcRenderer.removeListener('asset:watchEvent', listener)
+  },
   getAsset: (projectId, assetId) => ipcRenderer.invoke('asset:getAsset', projectId, assetId),
   getFolderSummary: (projectId, sourceId, path) => ipcRenderer.invoke('asset:folderSummary', projectId, sourceId, path),
   hasOnlineFiles: (projectId, sourceId, path) => ipcRenderer.invoke('asset:hasOnlineFiles', projectId, sourceId, path),
@@ -77,11 +152,39 @@ contextBridge.exposeInMainWorld('electronAPI', {
   pdfOcrStatus: () => ipcRenderer.invoke('pdf:ocrStatus'),
   pdfOcrModelsPick: () => ipcRenderer.invoke('pdf:ocrModelsPick'),
   pdfReveal: filePath => ipcRenderer.invoke('pdf:reveal', filePath),
+  editPdfWithDarkline: (projectId, ref) => ipcRenderer.invoke('darkline:editPdf', projectId, ref),
+  darklineWeb: {
+    open: (projectId, ref, bounds) => ipcRenderer.invoke('darkline-web:open', projectId, ref, bounds),
+    setBounds: bounds => ipcRenderer.invoke('darkline-web:setBounds', bounds),
+    close: () => ipcRenderer.invoke('darkline-web:close'),
+    onSaved: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('darkline-web:saved', listener)
+      return () => ipcRenderer.removeListener('darkline-web:saved', listener)
+    },
+    onClosed: callback => {
+      const listener = () => callback()
+      ipcRenderer.on('darkline-web:closed', listener)
+      return () => ipcRenderer.removeListener('darkline-web:closed', listener)
+    }
+  },
+  onOpenPdfEditor: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('pdf-editor:open', listener)
+    return () => ipcRenderer.removeListener('pdf-editor:open', listener)
+  },
   getWorkbench: projectId => ipcRenderer.invoke('workbench:get', projectId),
   saveWorkbench: (projectId, input) => ipcRenderer.invoke('workbench:save', projectId, input),
   readWorkbenchFile: (projectId, ref) => ipcRenderer.invoke('workbench:read', projectId, ref),
   resolveWorkbenchFile: (projectId, ref) => ipcRenderer.invoke('workbench:resolve', projectId, ref),
   writeWorkbenchFile: (projectId, ref, data) => ipcRenderer.invoke('workbench:write', projectId, ref, data),
+  watchWorkbenchPath: (target, kind) => ipcRenderer.invoke('workbench:watch', target, kind),
+  unwatchWorkbenchPath: id => ipcRenderer.invoke('workbench:unwatch', id),
+  onWorkbenchPathChanged: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('workbench:path-changed', listener)
+    return () => ipcRenderer.removeListener('workbench:path-changed', listener)
+  },
   openExternalUrl: url => ipcRenderer.invoke('shell:openExternal', url),
   readClipboardText: () => ipcRenderer.invoke('app:clipboard:readText'),
   writeClipboardText: text => ipcRenderer.invoke('app:clipboard:writeText', text),
@@ -98,6 +201,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const listener = () => callback()
     ipcRenderer.on('update:open', listener)
     return () => ipcRenderer.removeListener('update:open', listener)
+  },
+  onDataTransferProgress: callback => {
+    const listener = (_event, payload) => callback(payload || {})
+    ipcRenderer.on('data:transfer-progress', listener)
+    return () => ipcRenderer.removeListener('data:transfer-progress', listener)
   },
   browser: {
     show: input => ipcRenderer.invoke('browser:show', input),
@@ -310,6 +418,17 @@ contextBridge.exposeInMainWorld('electronAPI', {
     removeCustomProvider: id => ipcRenderer.invoke('opencode:removeCustomProvider', id),
     fetchModels: input => ipcRenderer.invoke('opencode:fetchModels', input)
   },
+  learning: {
+    info: () => ipcRenderer.invoke('learning:info'),
+    setEnabled: enabled => ipcRenderer.invoke('learning:setEnabled', Boolean(enabled)),
+    deleteSkill: name => ipcRenderer.invoke('learning:deleteSkill', name),
+    clearMemory: kind => ipcRenderer.invoke('learning:clearMemory', kind),
+    onEvent: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('learning:event', listener)
+      return () => ipcRenderer.removeListener('learning:event', listener)
+    }
+  },
   voice: {
     status: modelId => ipcRenderer.invoke('voice:status', modelId),
     models: () => ipcRenderer.invoke('voice:models'),
@@ -393,4 +512,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
       return () => ipcRenderer.removeListener('app:new-chat', listener)
     }
   }
-})
+}
+
+contextBridge.exposeInMainWorld('electronAPI', attachLiveSync(electronAPI))

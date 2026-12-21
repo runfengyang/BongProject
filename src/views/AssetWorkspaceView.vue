@@ -4,12 +4,15 @@ import { useRouter } from 'vue-router'
 import { dateTime, errorMessage, fileSize, FILE_KINDS, FILE_STATES, SOURCE_STATES } from '../stores/project-store'
 import { readAssetIcons, writeAssetIcons } from '../stores/asset-cache'
 import { useWorkbenchStore } from '../stores/workbench-store'
-import { assetTypeLabel, moveArrayItem, normalizeAssetBrowserState, parentAssetPath, sortAssetRows } from '../utils/asset-browser.mjs'
+import { assetTypeLabel, moveArrayItem, normalizeAssetBrowserState, parentAssetPath } from '../utils/asset-browser.mjs'
+import { defaultSortDirection, filterAssetRows, folderViewLocationKey, normalizeFolderViews, normalizeSortKeys, parseAssetQuery, recordFolderView, resolveFolderView, sortRows as sortRowsEngine } from '../../electron/shared/asset-query.mjs'
 import { assetClipboard as clipboard, consumeAssetProjectDirty, markAssetProjectDirty, markAssetProjectsDirty } from '../utils/asset-clipboard.mjs'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
 import { takeAssetFocus } from '../utils/asset-focus.mjs'
+import { onLiveChange } from '../utils/live-sync.mjs'
 import PdfToolsDialog from '../components/pdf/PdfToolsDialog.vue'
 import AssetStateBadge from '../components/AssetStateBadge.vue'
+import { fileGlyph } from '../utils/file-glyph.mjs'
 
 const PROGRESSIVE_LIMIT = 100
 const ASSET_ZOOM_KEY = 'bongproject:asset-zoom'
@@ -38,6 +41,7 @@ const router = useRouter()
 const workbench = useWorkbenchStore()
 const parallelView = inject('projectParallelView', null)
 const pdfTools = ref(null)
+const pdfTarget = ref(null)
 const workspace = shallowRef(null)
 const directory = shallowRef({ rows: [], total: 0, sourceId: null, path: '', exists: true })
 const directoryLoading = ref(false)
@@ -95,8 +99,12 @@ const inspectedKey = ref('')
 const navigationHistory = ref([])
 const forwardHistory = ref([])
 const undoStack = ref([])
-const sortKey = ref('name')
-const sortDirection = ref('asc')
+const sortKeys = ref([{ key: 'name', direction: 'asc' }])
+const defaultSortKeys = ref([{ key: 'name', direction: 'asc' }])
+const sortKey = computed(() => sortKeys.value[0]?.key || 'name')
+const sortDirection = computed(() => sortKeys.value[0]?.direction || 'asc')
+const folderSizes = reactive(new Map())
+const folderSizeBusy = ref('')
 const visibleLimit = ref(PROGRESSIVE_LIMIT)
 const favoriteDropActive = ref(false)
 const favoriteDropIndex = ref(null)
@@ -221,13 +229,9 @@ const localRows = computed(() => (localEntries.value || []).map(entry => entry.i
     }))
 const filtering = computed(() => Boolean(query.value.trim()))
 const localSortedRows = computed(() => {
-  const needle = query.value.trim().toLocaleLowerCase()
-  const list = localRows.value.filter(row => {
-    if (!needle) return true
-    if (row.type === 'folder') return row.name.toLocaleLowerCase().includes(needle)
-    return `${row.file.name} ${row.file.path}`.toLocaleLowerCase().includes(needle)
-  })
-  return sortAssetRows(list, sortKey.value, sortDirection.value)
+  const parsed = parseAssetQuery(query.value)
+  const list = parsed.empty ? localRows.value : filterAssetRows(localRows.value, parsed, { includePath: true })
+  return sortRowsEngine(list, { sortKeys: sortKeys.value, foldersFirst: true, labelOf: assetTypeLabel })
 })
 const projectRows = computed(() => {
   if (localPath.value) return []
@@ -333,20 +337,6 @@ async function loadMissingIcons() {
 }
 watch([displayedRows, favoriteItems, selected], loadMissingIcons)
 
-const FILE_GLYPHS = {
-  pdf: ['PDF', '#e5484d', '#fff'], xlsx: ['XLS', '#2f9e44', '#fff'], xls: ['XLS', '#2f9e44', '#fff'], csv: ['CSV', '#2f9e44', '#fff'],
-  docx: ['DOC', '#2b579a', '#fff'], doc: ['DOC', '#2b579a', '#fff'], pptx: ['PPT', '#d24726', '#fff'], ppt: ['PPT', '#d24726', '#fff'],
-  py: ['PY', '#3572b0', '#fff'], ipynb: ['NB', '#f57c00', '#fff'], r: ['R', '#276dc3', '#fff'], do: ['DO', '#4b6cb7', '#fff'],
-  m: ['M', '#c26b2b', '#fff'], jl: ['JL', '#9558b2', '#fff'], c: ['C', '#5c6bc0', '#fff'], cpp: ['C++', '#5c6bc0', '#fff'],
-  js: ['JS', '#f7df1e', '#1d1d1f'], mjs: ['JS', '#f7df1e', '#1d1d1f'], ts: ['TS', '#3178c6', '#fff'], tsx: ['TS', '#3178c6', '#fff'],
-  html: ['<>', '#e8590c', '#fff'], htm: ['<>', '#e8590c', '#fff'], css: ['#', '#8b5cf6', '#fff'], scss: ['#', '#c6538c', '#fff'],
-  json: ['{}', '#b08900', '#fff'], yaml: ['YML', '#6b7280', '#fff'], yml: ['YML', '#6b7280', '#fff'], toml: ['TML', '#6b7280', '#fff'],
-  md: ['MD', '#6b7280', '#fff'], markdown: ['MD', '#6b7280', '#fff'], qmd: ['MD', '#6b7280', '#fff'], rmd: ['MD', '#6b7280', '#fff'],
-  tex: ['TEX', '#3f6f8f', '#fff'], bib: ['BIB', '#6b7a8f', '#fff'], txt: ['TXT', '#6b7280', '#fff'],
-  png: ['IMG', '#b7791f', '#fff'], jpg: ['IMG', '#b7791f', '#fff'], jpeg: ['IMG', '#b7791f', '#fff'], gif: ['IMG', '#b7791f', '#fff'], webp: ['IMG', '#b7791f', '#fff'], svg: ['SVG', '#b7791f', '#fff'],
-  zip: ['ZIP', '#6b7280', '#fff'], tar: ['TAR', '#6b7280', '#fff'], gz: ['GZ', '#6b7280', '#fff'], parquet: ['PQ', '#2f9e44', '#fff'], dta: ['DTA', '#2f9e44', '#fff']
-}
-const KIND_GLYPHS = { paper: ['PDF', '#e5484d', '#fff'], data: ['DATA', '#2f9e44', '#fff'], code: ['PY', '#3572b0', '#fff'], output: ['OUT', '#b7791f', '#fff'], other: ['FILE', '#6b7280', '#fff'] }
 const MENU_PATHS = {
   open: 'M4 5h16v14H4zM8 9h8M8 13h5',
   split: 'M4 5h16v14H4zM12 5v14',
@@ -370,12 +360,6 @@ const MENU_PATHS = {
   details: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 10v5M12 7h.01',
   all: 'M4 5h16M4 12h16M4 19h16'
 }
-function fileGlyph(file) {
-  const name = file?.name || ''
-  const ext = name.includes('.') ? name.split('.').pop().toLowerCase() : ''
-  const [label, background, color] = FILE_GLYPHS[ext] || KIND_GLYPHS[file?.kind] || KIND_GLYPHS.other
-  return { label, style: { background, color } }
-}
 
 const preferenceKey = id => `bongproject:asset-browser:${id}`
 const legacyNavigationKey = id => `bongproject:asset-nav:${id}`
@@ -385,6 +369,37 @@ const limitsKey = id => `bongproject:asset-limits:${id}`
 const sidebarKey = id => `bongproject:asset-sidebar:${id}`
 function locationLimitKey(local, src, relativePath) {
   return local ? `local:${local}` : `src:${src ?? 'all'}:${relativePath || ''}`
+}
+const folderViewsKey = id => `bongproject:asset-folder-views:${id}`
+function readFolderViews() {
+  try { return normalizeFolderViews(JSON.parse(localStorage.getItem(folderViewsKey(projectId)) || '{}')) } catch { return {} }
+}
+function currentFolderViewKey() {
+  return folderViewLocationKey({ localPath: localPath.value, sourceId: sourceId.value, path: currentPath.value })
+}
+// IPC arguments are structured-cloned: strip Vue's reactive Proxies before sending.
+function plainSortKeys() {
+  return sortKeys.value.map(item => ({ key: item.key, direction: item.direction }))
+}
+function applyFolderView() {
+  const resolved = resolveFolderView(readFolderViews(), currentFolderViewKey())
+  sortKeys.value = resolved?.sortKeys?.length ? resolved.sortKeys : defaultSortKeys.value
+}
+function saveFolderView() {
+  const key = currentFolderViewKey()
+  if (key === 'src:all') return
+  const next = recordFolderView(readFolderViews(), key, { sortKeys: sortKeys.value })
+  try { localStorage.setItem(folderViewsKey(projectId), JSON.stringify(next)) } catch { /* keep in-memory order */ }
+}
+function absoluteAssetPath(source, relative) {
+  if (!source) return ''
+  const root = String(source.path || '').replace(/\/+$/, '')
+  const rel = String(relative || '').replace(/^\/+/, '')
+  return rel ? `${root}/${rel}` : root
+}
+function recordVisit(path, isDir) {
+  if (!path) return
+  api.recordAssetVisit?.(path, Boolean(isDir)).catch(() => {})
 }
 function readLimitStore() {
   try {
@@ -687,9 +702,10 @@ function readColumnConfig() {
             : DEFAULT_COLUMN_WIDTHS[key]
         }
       }
-      if (['name', 'size', 'kind', 'modified'].includes(raw.sortKey)) {
-        sortKey.value = raw.sortKey
-        sortDirection.value = raw.sortDirection === 'desc' ? 'desc' : 'asc'
+      const storedKeys = normalizeSortKeys({ sortKeys: raw.sortKeys, sortKey: raw.sortKey, sortDirection: raw.sortDirection })
+      if (storedKeys.length) {
+        defaultSortKeys.value = storedKeys
+        sortKeys.value = storedKeys
       }
     }
   } catch { /* use defaults */ }
@@ -702,7 +718,8 @@ function saveColumnConfig() {
       order: columnOrder.value,
       widths: { ...columnWidths },
       sortKey: sortKey.value,
-      sortDirection: sortDirection.value
+      sortDirection: sortDirection.value,
+      sortKeys: sortKeys.value
     }))
   } catch { /* keep in-memory columns */ }
 }
@@ -739,10 +756,47 @@ function columnClass(key) {
 }
 
 function folderCellValue(row, key) {
-  if (key === 'size') return '—'
+  if (key === 'size') {
+    if (folderSizeBusy.value === row.key) return '…'
+    const measured = folderSizes.get(row.key)
+    return measured ? fileSize(measured.bytes) : '—'
+  }
   if (key === 'kind') return '文件夹'
   if (key === 'modified') return dateTime(row.modified_at)
   return row.name
+}
+
+async function computeFolderSize(target) {
+  if (!target || folderSizeBusy.value) return
+  let key = ''
+  let request = null
+  let label = ''
+  if (target.type === 'folder' && target.node) {
+    const node = target.node
+    if (node.local || node.source?.kind !== 'directory') return
+    key = node.key
+    label = node.name
+    request = () => api.assetFolderSize(projectId, node.source.id, node.path || '')
+  } else if (target.type === 'localRow' && target.row?.type === 'folder') {
+    key = target.row.key
+    label = target.row.name
+    request = () => api.localFolderSize(target.row.localPath || target.row.path)
+  }
+  if (!request) return
+  folderSizeBusy.value = key
+  error.value = ''
+  try {
+    const result = await request()
+    if (disposed) return
+    folderSizes.set(key, result)
+    const row = displayedRows.value.find(item => item.key === key)
+    if (row) row.folderSize = result.bytes
+    flash(`「${label}」${fileSize(result.bytes)}，${result.files} 个文件${result.partial ? '（部分子文件夹不可读）' : ''}`)
+  } catch (failure) {
+    if (!errorMessage(failure).includes('已取消')) error.value = errorMessage(failure)
+  } finally {
+    if (folderSizeBusy.value === key) folderSizeBusy.value = ''
+  }
 }
 
 function fileCellValue(file, key) {
@@ -897,6 +951,7 @@ async function navigateLocal(targetPath, record = true) {
     localEntries.value = data.entries || []
     clearSelection()
     query.value = ''
+    recordVisit(data.path, true)
     nextTick(() => {
       if (tableWrap.value) tableWrap.value.scrollTop = 0
       updateTableWidth()
@@ -1034,6 +1089,8 @@ function navigate(id, path = '', record = true) {
   currentPath.value = nextPath
   clearSelection()
   query.value = ''
+  const targetSource = sources.value.find(item => item.id === nextSource)
+  if (targetSource?.kind === 'directory') recordVisit(absoluteAssetPath(targetSource, nextPath), true)
 }
 function goBack() {
   const previous = navigationHistory.value.at(-1)
@@ -1331,21 +1388,51 @@ function openFavoriteFile(item) {
   openInWorkbench(item.file)
 }
 
-function toggleSort(key) {
-  if (sortKey.value === key) sortDirection.value = sortDirection.value === 'asc' ? 'desc' : 'asc'
-  else {
-    sortKey.value = key
-    sortDirection.value = key === 'name' ? 'asc' : 'desc'
+function toggleSort(key, event) {
+  const shift = Boolean(event?.shiftKey)
+  const current = sortKeys.value
+  const index = current.findIndex(item => item.key === key)
+  if (shift && current.length) {
+    if (index >= 0) {
+      sortKeys.value = current.map((item, at) => at === index ? { ...item, direction: item.direction === 'asc' ? 'desc' : 'asc' } : item)
+    } else if (current.length < 3) {
+      sortKeys.value = [...current, { key, direction: defaultSortDirection(key) }]
+    }
+  } else if (index === 0) {
+    sortKeys.value = [{ key, direction: current[0].direction === 'asc' ? 'desc' : 'asc' }]
+  } else {
+    sortKeys.value = [{ key, direction: key === 'name' ? 'asc' : 'desc' }]
   }
+  saveFolderView()
   saveColumnConfig()
 }
 function sortState(key) {
-  return sortKey.value === key ? (sortDirection.value === 'asc' ? 'ascending' : 'descending') : undefined
+  const item = sortKeys.value.find(entry => entry.key === key)
+  if (!item) return undefined
+  return item.direction === 'asc' ? 'ascending' : 'descending'
 }
 function sortArrow(key) {
-  return sortKey.value === key ? (sortDirection.value === 'asc' ? '↑' : '↓') : ''
+  const index = sortKeys.value.findIndex(entry => entry.key === key)
+  if (index < 0) return ''
+  const arrow = sortKeys.value[index].direction === 'asc' ? '↑' : '↓'
+  return sortKeys.value.length > 1 ? `${index + 1}${arrow}` : arrow
 }
-function openPdfTools() { pdfTools.value?.open() }
+function openPdfTools() {
+  const file = inspectedFile.value || selected.value
+  if (!file || busy.value) return
+  error.value = ''
+  pdfTarget.value = file
+  nextTick(() => pdfTools.value?.open())
+}
+async function onPdfSaved(result) {
+  if (!result?.path) return
+  if (result.replaced) {
+    flash(`已保存到 ${result.path}`)
+    await refreshAfterMutation()
+  } else {
+    flash(`PDF 副本已保存到 ${result.path}`)
+  }
+}
 
 function fileEntry(file) {
   return { sourceId: file.source_id, fileId: file.id, path: file.path, name: file.name, kind: 'file', assetKind: file.kind, available: file.state === 'available' || file.state === 'unknown', glyph: fileGlyph(file) }
@@ -2132,7 +2219,7 @@ const contextMenuItems = computed(() => {
       item('open-local-tab', '在新标签页打开', 'tab', { disabled: row.type !== 'folder' }),
       item('local-reveal', '在 Finder 中显示', 'pin'),
       item('copy-path', '复制路径', 'copy'),
-      ...(row.type === 'folder' ? [item('paste', '粘贴到此文件夹', 'paste', { disabled: !pasteTargetAvailable(target), shortcut: '⌘V' })] : []),
+      ...(row.type === 'folder' ? [item('paste', '粘贴到此文件夹', 'paste', { disabled: !pasteTargetAvailable(target), shortcut: '⌘V' }), item('folder-size', '计算文件夹大小', 'details')] : []),
       separator,
       item('copy', '复制', 'copy', { shortcut: '⌘C' })
     ]
@@ -2214,6 +2301,7 @@ const contextMenuItems = computed(() => {
       item('open-workbench', '在工作台打开', 'open'),
       item('open-workbench-clone', '在分身中打开', 'split'),
       item('folder-details', '文件夹详情', 'details'),
+      item('folder-size', '计算文件夹大小', 'details'),
       item('paste', '粘贴到此文件夹', 'paste', { disabled: !pasteTargetAvailable(target) }),
       item('reveal-target', '在 Finder 中显示', 'pin'),
       item('copy-path', '复制路径', 'copy'),
@@ -2514,7 +2602,10 @@ function openLocalRow(row, event = null) {
   if (row.type === 'folder') {
     if (event?.metaKey || event?.ctrlKey) openNewLocalTab(row.localPath || row.path)
     else navigateLocal(row.localPath || row.path)
-  } else openLocalByPath(row.file.path)
+  } else {
+    recordVisit(row.file.path, false)
+    openLocalByPath(row.file.path)
+  }
 }
 function onFileNameClick(row, event) {
   if (marqueeSuppressClick) return
@@ -2678,6 +2769,7 @@ async function runContextAction(action) {
     inspectorOpen.value = true
     persistPreferences()
   }
+  if (action === 'folder-size') await computeFolderSize(target)
   if (action === 'open-source') navigate(target.source.id)
   if (action === 'open-source-tab') openInNewTab(target.source.id)
   if (action === 'open-favorite') openFavorite(target.item)
@@ -2970,7 +3062,81 @@ function scheduleDirectoryLoad(delay = 0) {
     loadDirectory()
   }, delay)
 }
-async function loadDirectory({ force = false, refresh = true } = {}) {
+const directoryPrefetch = new Map()
+function prefetchKey(id, path) {
+  return `${id}:${path}:${sortKeys.value.map(k => `${k.key}:${k.direction}`).join(',')}`
+}
+function prefetchFolder(node) {
+  if (disposed || !node || !node.source || node.local) return
+  const source = node.source
+  if (source.kind !== 'directory' || source.state === 'offline' || filtering.value) return
+  const path = node.path || ''
+  if (sourceId.value === source.id && currentPath.value === path) return
+  const key = prefetchKey(source.id, path)
+  if (directoryPrefetch.has(key)) return
+  if (directoryPrefetch.size >= 8) directoryPrefetch.delete(directoryPrefetch.keys().next().value)
+  api.getDirectory(projectId, source.id, path, { refresh: false, sortKeys: plainSortKeys(), foldersFirst: true }).then(data => {
+    if (disposed || !data || data.exists === false) return
+    directoryPrefetch.set(key, data)
+    while (directoryPrefetch.size > 16) directoryPrefetch.delete(directoryPrefetch.keys().next().value)
+  }).catch(() => {})
+}
+function mapDirectoryRows(data, sourceNow) {
+  const rows = (data.rows || []).map(row => {
+    if (row.type === 'folder') return { ...row, source: sourceNow }
+    rememberFile(row.file)
+    return row
+  })
+  for (const row of rows) if (row.type === 'folder') folderLookup.set(row.key, { modified_at: row.modified_at || 0 })
+  return rows
+}
+let assetWatchId = ''
+let assetWatchRefreshTimer = null
+let focusRecheckTimer = null
+async function restartAssetWatch() {
+  const previous = assetWatchId
+  assetWatchId = ''
+  if (previous) api.unwatchAssets?.(previous).catch(() => {})
+  if (disposed || !viewActive || localPath.value || !sourceId.value || filtering.value) return
+  const source = currentSource.value
+  if (!source || source.kind !== 'directory' || source.state === 'offline') return
+  const requestedSourceId = source.id
+  const requestedPath = currentPath.value
+  try {
+    const result = await api.watchAssets?.(projectId, requestedSourceId, requestedPath)
+    if (!result?.id) return
+    if (disposed || !viewActive || localPath.value || sourceId.value !== requestedSourceId || currentPath.value !== requestedPath) {
+      api.unwatchAssets?.(result.id).catch(() => {})
+      return
+    }
+    assetWatchId = result.id
+  } catch { /* 监视失败时依赖聚焦复查与手动刷新 */ }
+}
+function stopAssetWatch() {
+  if (!assetWatchId) return
+  const id = assetWatchId
+  assetWatchId = ''
+  api.unwatchAssets?.(id).catch(() => {})
+}
+function onAssetWatchEvent(payload) {
+  if (disposed || !viewActive || !payload || payload.projectId !== projectId) return
+  if (localPath.value || payload.sourceId !== sourceId.value || (payload.path || '') !== currentPath.value) return
+  clearTimeout(assetWatchRefreshTimer)
+  assetWatchRefreshTimer = setTimeout(() => {
+    assetWatchRefreshTimer = null
+    if (!disposed && viewActive) loadDirectory({ force: true, refresh: false, silent: true })
+  }, 80)
+}
+function onWindowFocusRecheck() {
+  if (disposed || !viewActive || localPath.value || !sourceId.value || busy.value || filtering.value) return
+  clearTimeout(focusRecheckTimer)
+  focusRecheckTimer = setTimeout(() => {
+    focusRecheckTimer = null
+    if (!disposed && viewActive && !document.hidden) loadDirectory({ force: true, refresh: true, silent: true })
+  }, 250)
+}
+
+async function loadDirectory({ force = false, refresh = true, silent = false } = {}) {
   if (disposed || !workspace.value) return
   if (localPath.value) return
   if (!sourceId.value) {
@@ -2979,14 +3145,15 @@ async function loadDirectory({ force = false, refresh = true } = {}) {
       directory.value = { rows: [], total: sources.value.length, sourceId: null, path: '', exists: true }
       directoryLoading.value = false
       reconcileSelectionAfterDirectoryLoad()
+      stopAssetWatch()
       return
     }
     const token = ++directoryToken
     directoryLoading.value = true
     try {
       const data = await api.searchAssets(projectId, query.value.trim(), {
-        sortKey: sortKey.value,
-        sortDirection: sortDirection.value,
+        sortKeys: plainSortKeys(),
+        foldersFirst: false,
         limit: visibleLimit.value === Number.POSITIVE_INFINITY ? undefined : visibleLimit.value
       })
       if (disposed || token !== directoryToken || localPath.value || sourceId.value) return
@@ -3011,12 +3178,20 @@ async function loadDirectory({ force = false, refresh = true } = {}) {
   const token = ++directoryToken
   const requestedSourceId = sourceId.value
   const requestedPath = currentPath.value
-  directoryLoading.value = true
+  if (!silent && !query.value.trim()) {
+    const prefetchedKey = prefetchKey(requestedSourceId, requestedPath)
+    const prefetched = directoryPrefetch.get(prefetchedKey)
+    if (prefetched) {
+      directoryPrefetch.delete(prefetchedKey)
+      directory.value = { rows: mapDirectoryRows(prefetched, source), total: prefetched.total || 0, sourceId: requestedSourceId, path: requestedPath, exists: true }
+    }
+  }
+  if (!silent) directoryLoading.value = true
   try {
     const data = await api.getDirectory(projectId, requestedSourceId, requestedPath, {
       query: query.value.trim(),
-      sortKey: sortKey.value,
-      sortDirection: sortDirection.value,
+      sortKeys: plainSortKeys(),
+      foldersFirst: true,
       limit: visibleLimit.value === Number.POSITIVE_INFINITY ? undefined : visibleLimit.value,
       refresh
     })
@@ -3026,16 +3201,12 @@ async function loadDirectory({ force = false, refresh = true } = {}) {
       return
     }
     const sourceNow = sources.value.find(item => item.id === requestedSourceId) || source
-    const rows = (data.rows || []).map(row => {
-      if (row.type === 'folder') return { ...row, source: sourceNow }
-      rememberFile(row.file)
-      return row
-    })
-    for (const row of rows) if (row.type === 'folder') folderLookup.set(row.key, { modified_at: row.modified_at || 0 })
+    const rows = mapDirectoryRows(data, sourceNow)
     if (sourceId.value !== requestedSourceId || currentPath.value !== requestedPath) return
     directory.value = { rows, total: data.total || 0, sourceId: requestedSourceId, path: requestedPath, exists: data.exists !== false }
     reconcileSelectionAfterDirectoryLoad()
     applyPendingFocusSelection()
+    restartAssetWatch()
   } catch (failure) {
     if (!disposed && token === directoryToken) error.value = errorMessage(failure)
   } finally {
@@ -3150,6 +3321,8 @@ async function unlink(item) {
 async function openInWorkbench(file = selected.value) {
   if (!file || busy.value) return
   selectedId.value = file.id
+  const fileSource = sources.value.find(item => item.id === file.source_id)
+  if (fileSource) recordVisit(absoluteAssetPath(fileSource, file.path), false)
   const result = await workbench.open(projectId, { type: 'asset', assetId: file.id, name: file.name, kind: file.kind, path: file.path })
   if (result === 'limit') { error.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
   if (result === 'ok' || result === 'existing') router.push({ name: 'Project', params: { id: projectId, section: 'workbench' } })
@@ -3282,15 +3455,20 @@ async function loadWorkspace() {
     if (!disposed && token === loadToken) busy.value = ''
   }
 }
-watch([sourceId, currentPath, localPath], applyStoredVisibleLimit)
 watch([sourceId, currentPath, localPath], () => {
+  applyStoredVisibleLimit()
+  applyFolderView()
+})
+watch([sourceId, currentPath, localPath], () => {
+  directoryPrefetch.clear()
   if (localPath.value) {
     clearDirectoryTimer()
     directoryToken += 1
     directoryLoading.value = false
+    stopAssetWatch()
   }
 })
-watch([sourceId, currentPath, query, sortKey, sortDirection, visibleLimit], (values, previous) => {
+watch([sourceId, currentPath, query, sortKeys, visibleLimit], (values, previous) => {
   if (!tabsLoaded) return
   if (previous && (values[0] !== previous[0] || values[1] !== previous[1])) {
     directory.value = { rows: [], total: 0, sourceId: values[0], path: values[1], exists: true }
@@ -3333,9 +3511,39 @@ watch(folderTabsEl, el => {
 
 })
 let offAssetSourceScan = null
+let offAssetWatchEvent = null
+let offLiveAssets = null
+let liveAssetsTimer = null
+let offProjectDbChange = null
+async function onAssetsLiveChange() {
+  if (disposed || !viewActive) return
+  clearTimeout(liveAssetsTimer)
+  liveAssetsTimer = setTimeout(async () => {
+    liveAssetsTimer = null
+    if (disposed || !viewActive || busy.value || !workspace.value) return
+    try {
+      const ws = await api.getWorkspace(projectId)
+      if (disposed || !viewActive || busy.value) return
+      const nextSources = ws.sources || []
+      const sameSources = nextSources.length === sources.value.length && nextSources.every((item, index) => item.id === sources.value[index]?.id)
+      if (localPath.value) {
+        await restoreLocalDirectory(localPath.value)
+        return
+      }
+      if (sameSources) workspace.value = { project: ws.project, sources: nextSources }
+      else applyWorkspace(ws, sourceId.value || null)
+      await ensureFavoriteFiles()
+      await loadDirectory({ force: true, refresh: true, silent: true })
+    } catch { /* 实时刷新失败时保留当前列表 */ }
+  }, 140)
+}
 onMounted(() => {
   loadWorkspace()
   offAssetSourceScan = window.electronAPI?.onAssetSourceScan?.(onAssetSourceScan) || null
+  offLiveAssets = onLiveChange(projectId, 'assets', onAssetsLiveChange)
+  offProjectDbChange = api.onProjectDbChange?.(() => { if (viewActive) onAssetsLiveChange() }) || null
+  offAssetWatchEvent = api.onAssetWatchEvent?.(onAssetWatchEvent) || null
+  window.addEventListener('focus', onWindowFocusRecheck)
   window.addEventListener('resize', scheduleTableWidth)
   document.addEventListener('click', onDocumentClick)
   document.addEventListener('keydown', onDocumentKeydown)
@@ -3346,6 +3554,7 @@ onMounted(() => {
 })
 onDeactivated(() => {
   viewActive = false
+  stopAssetWatch()
   saveTabs()
   scrollMemo.table = tableWrap.value?.scrollTop || 0
   scrollMemo.side = sideScroll.value?.scrollTop || 0
@@ -3377,6 +3586,17 @@ onBeforeUnmount(() => {
   folderTabDrag = null
   offAssetSourceScan?.()
   offAssetSourceScan = null
+  offLiveAssets?.()
+  offLiveAssets = null
+  offProjectDbChange?.()
+  offProjectDbChange = null
+  offAssetWatchEvent?.()
+  offAssetWatchEvent = null
+  stopAssetWatch()
+  clearTimeout(assetWatchRefreshTimer)
+  clearTimeout(focusRecheckTimer)
+  clearTimeout(liveAssetsTimer)
+  liveAssetsTimer = null
   saveTabs()
   finishMarqueePress(false)
   stopColumnResize()
@@ -3388,6 +3608,7 @@ onBeforeUnmount(() => {
   clearDirectoryTimer()
   if (tableResizeObserver) tableResizeObserver.disconnect()
   tableResizeObserver = null
+  window.removeEventListener('focus', onWindowFocusRecheck)
   window.removeEventListener('resize', scheduleTableWidth)
   document.removeEventListener('click', onDocumentClick)
   document.removeEventListener('keydown', onDocumentKeydown)
@@ -3450,7 +3671,7 @@ onBeforeUnmount(() => {
             <div class="bp-finder-icon-tools">
               <button v-if="undoStack.length" type="button" class="bp-finder-tool" :title="`撤销 ${undoStack.at(-1).label}（⌘Z）`" :aria-label="`撤销 ${undoStack.at(-1).label}`" :disabled="!!busy" @click="undoLast"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a5 5 0 0 1 0 10h-2"/></svg></button>
               <button v-if="!searchOpen" type="button" class="bp-finder-tool" title="搜索 / 筛选" aria-label="搜索" @click="toggleSearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg></button>
-              <label v-else class="bp-finder-search bp-finder-search-inline"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><input ref="searchInputEl" v-model="query" type="search" :placeholder="localPath ? '筛选当前文件夹' : (sourceId ? '筛选当前文件夹' : '筛选全部来源')" aria-label="在当前文件夹内筛选文件名或路径" @keydown.esc.prevent="closeSearch"><button type="button" aria-label="关闭搜索" @click="closeSearch">×</button></label>
+              <label v-else class="bp-finder-search bp-finder-search-inline"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><input ref="searchInputEl" v-model="query" type="search" :placeholder="`${localPath || sourceId ? '筛选当前文件夹' : '筛选全部来源'}：报告、baogao、ext: pdf、size:>1mb、dm:today`" title="支持：type: image/video/audio/document/archive/code；ext: pdf;docx；size: >10mb / 1mb..10mb / large；dm: today / 7d / 2026-11；file: / folder:；' 精确匹配；* 与 ? 通配；拼音全拼与首字母" aria-label="在当前文件夹内筛选文件名或路径，支持过滤语法与拼音" @keydown.esc.prevent="closeSearch"><button type="button" aria-label="关闭搜索" @click="closeSearch">×</button></label>
               <button type="button" class="bp-finder-tool" :class="{ active: sideCollapsed }" :title="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-label="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-pressed="sideCollapsed" @click="toggleSidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path :d="sideCollapsed ? 'm13 9 3 3-3 3' : 'm16 9-3 3 3 3'"/></svg></button>
               <button type="button" class="bp-finder-tool" :class="{ active: inspectorOpen && inspectorVisible }" title="显示或隐藏详情" aria-label="显示或隐藏详情" :aria-pressed="inspectorOpen && inspectorVisible" :disabled="!canInspect" @click="toggleInspector"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
             </div>
@@ -3475,14 +3696,14 @@ onBeforeUnmount(() => {
                     <thead>
                       <tr>
                         <th v-for="key in columnOrder" :key="key" scope="col"
-                            :class="[columnClass(key), { sorted: sortKey === key, dragging: dragColumn === key, 'drag-before': dragColumnTarget.key === key && dragColumnTarget.side === 'before', 'drag-after': dragColumnTarget.key === key && dragColumnTarget.side === 'after', 'is-resizing': resizingCol === key }]"
+                            :class="[columnClass(key), { sorted: sortKeys.some(entry => entry.key === key), dragging: dragColumn === key, 'drag-before': dragColumnTarget.key === key && dragColumnTarget.side === 'before', 'drag-after': dragColumnTarget.key === key && dragColumnTarget.side === 'after', 'is-resizing': resizingCol === key }]"
                             :aria-sort="sortState(key)"
                             :draggable="key !== 'name'"
                             @dragstart="onColumnDragStart($event, key)"
                             @dragover="onColumnDragOver($event, key)"
                             @drop="onColumnDrop($event, key)"
                             @dragend="endColumnDrag">
-                          <button type="button" class="bp-finder-sort" :title="key === 'name' ? '点击排序；拖动右边缘调整列宽' : '点击排序；拖拽表头换列；拖动右边缘调整列宽'" @click="toggleSort(key)">{{ columnLabel(key) }} <span aria-hidden="true">{{ sortArrow(key) }}</span></button>
+                          <button type="button" class="bp-finder-sort" :title="`${key === 'name' ? '点击排序' : '点击排序；拖拽表头换列'}；Shift+点击追加次级排序（最多 3 列）；拖动右边缘调整列宽`" @click="toggleSort(key, $event)">{{ columnLabel(key) }} <span aria-hidden="true">{{ sortArrow(key) }}</span></button>
                           <span class="bp-finder-col-resizer" :class="{ active: resizingCol === key }" title="拖动调整列宽" @pointerdown="startColumnResize($event, key)" @click.stop></span>
                         </th>
                         <th class="bp-col-filler" aria-hidden="true"></th>
@@ -3505,7 +3726,7 @@ onBeforeUnmount(() => {
                           <td v-for="key in columnOrder" :key="key" :class="[columnClass(key), (key === 'size' || key === 'modified') ? 'bp-mono' : '']">
                             <template v-if="key === 'name'">
                               <input v-if="renamingKey === row.key" v-model="renameValue" class="bp-finder-rename-input" maxlength="255" draggable="false" :disabled="renameBusy" aria-label="重命名文件夹" @click.stop @dblclick.stop @dragstart.prevent.stop @keydown.enter.prevent="commitInlineRename" @keydown.esc.prevent="cancelInlineRename" @blur="commitInlineRename">
-                              <button v-else type="button" class="bp-finder-name" :draggable="Boolean(row.local ? (row.localPath || row.path) : row.path)" :title="row.local ? (row.localPath || row.path) : row.source.path" @dragstart.stop="startRowDrag($event, row)" @click="onFolderNameClick(row, $event)"><span class="bp-finder-folder-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M1.6 3.9c0-.7.6-1.3 1.3-1.3h2.9l1.5 1.7h5.4c.7 0 1.3.6 1.3 1.3v6.1c0 .7-.6 1.3-1.3 1.3H2.9c-.7 0-1.3-.6-1.3-1.3Z"/></svg></span><span>{{ row.name }}<AssetStateBadge v-if="!row.local" :state="row.source.state === 'offline' ? 'offline' : 'available'" /></span></button>
+                              <button v-else type="button" class="bp-finder-name" :draggable="Boolean(row.local ? (row.localPath || row.path) : row.path)" :title="row.local ? (row.localPath || row.path) : row.source.path" @mouseenter="prefetchFolder(row)" @dragstart.stop="startRowDrag($event, row)" @click="onFolderNameClick(row, $event)"><span class="bp-finder-folder-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M1.6 3.9c0-.7.6-1.3 1.3-1.3h2.9l1.5 1.7h5.4c.7 0 1.3.6 1.3 1.3v6.1c0 .7-.6 1.3-1.3 1.3H2.9c-.7 0-1.3-.6-1.3-1.3Z"/></svg></span><span>{{ row.name }}<AssetStateBadge v-if="!row.local" :state="row.source.state === 'offline' ? 'offline' : 'available'" /></span></button>
                             </template>
                             <template v-else>{{ folderCellValue(row, key) }}</template>
                           </td>
@@ -3526,7 +3747,7 @@ onBeforeUnmount(() => {
                   </table>
                   <span v-if="marqueeRect" class="bp-finder-marquee" :style="{ left: `${marqueeRect.left}px`, top: `${marqueeRect.top}px`, width: `${marqueeRect.width}px`, height: `${marqueeRect.height}px` }" aria-hidden="true"></span>
                 </div>
-                <div v-else class="bp-empty bp-finder-empty"><span class="bp-empty-icon" aria-hidden="true">▤</span><h3>{{ localPath ? (filtering ? '没有匹配的文件' : '此文件夹为空') : (!sources.length ? '先挂接一个位置' : filtering ? '没有匹配的文件' : '此文件夹暂无文件') }}</h3><p v-if="filtering">筛选只作用于当前文件夹内的文件，不含子文件夹；清除关键词即可查看全部。</p><button v-if="filtering" type="button" class="bm-btn bm-btn-ghost" @click="query = ''">清除筛选</button><button v-else-if="!sources.length && !localPath" type="button" class="bm-btn bm-btn-primary" @click="linkSource('directory')">＋ 添加目录</button></div>
+                <div v-else class="bp-empty bp-finder-empty"><span class="bp-empty-icon" aria-hidden="true">▤</span><h3>{{ localPath ? (filtering ? '没有匹配的文件' : '此文件夹为空') : (!sources.length ? '先挂接一个位置' : filtering ? '没有匹配的文件' : '此文件夹暂无文件') }}</h3><p v-if="filtering">筛选只作用于当前文件夹内的文件，不含子文件夹；支持 ext:、size:、dm:、type: 过滤与拼音搜索（如 baogao），清除关键词即可查看全部。</p><button v-if="filtering" type="button" class="bm-btn bm-btn-ghost" @click="query = ''">清除筛选</button><button v-else-if="!sources.length && !localPath" type="button" class="bm-btn bm-btn-primary" @click="linkSource('directory')">＋ 添加目录</button></div>
               </div>
               <div v-if="limited" class="bp-finder-limit" role="status"><span>为避免长列表卡顿，当前只显示前 {{ visibleLimit }} 项。</span><button type="button" class="bm-btn bm-btn-ghost" @click="showMoreRows">再显示 {{ PROGRESSIVE_LIMIT }} 项</button><button type="button" class="bm-btn bm-btn-ghost" @click="showAllRows">显示全部</button></div>
               <div v-else-if="totalRowCount > PROGRESSIVE_LIMIT" class="bp-finder-limit"><span>已显示全部文件。</span><button type="button" class="bm-btn bm-btn-ghost" @click="collapseRows">收起为前 {{ PROGRESSIVE_LIMIT }} 项</button></div>
@@ -3582,6 +3803,8 @@ onBeforeUnmount(() => {
     <div v-else class="bp-panel bp-empty" role="status">{{ error || busy || '未找到该项目' }}</div>
   </div>
 
+  <PdfToolsDialog v-if="pdfTarget" ref="pdfTools" :project-id="projectId" :file-ref="{ type: 'asset', assetId: pdfTarget.id }" :name="pdfTarget.name" @saved="onPdfSaved" />
+
   <div v-if="contextMenu.visible" class="bp-finder-context-menu bp-cmenu" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }" role="menu" @click.stop @contextmenu.prevent @keydown="onMenuKeydown">
     <template v-for="(item, index) in contextMenuItems" :key="`${item.action || 'sep'}-${index}`">
       <div v-if="item.separator" class="bp-finder-menu-divider" role="separator"></div>
@@ -3594,5 +3817,4 @@ onBeforeUnmount(() => {
 
   <div v-if="feedback" class="bp-finder-toast" role="status">{{ feedback }}</div>
 
-  <PdfToolsDialog v-if="selected" ref="pdfTools" :project-id="projectId" :file-ref="{ type: 'asset', assetId: selected.id }" :name="selected.name" />
 </template>

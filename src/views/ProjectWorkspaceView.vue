@@ -10,6 +10,7 @@ import WorkbenchView from './WorkbenchView.vue'
 import RailIcon from '../components/RailIcon.vue'
 import ThemeDock from '../components/ThemeDock.vue'
 import { errorMessage } from '../stores/project-store'
+import { onLiveChange } from '../utils/live-sync.mjs'
 import { useTabsStore } from '../stores/tab-store'
 import { useWorkbenchStore } from '../stores/workbench-store'
 
@@ -42,6 +43,8 @@ const WORKBENCH_DRAG_TYPE = 'application/x-bong-workbench-file'
 let railDragClickGuard = null
 let railDragClickTimer = null
 let unsubscribeProject = null
+let unsubscribeProjectLive = null
+let projectLiveTimer = null
 let workspaceResizeObserver = null
 const SPLIT_DIVIDER_WIDTH = 9
 const SECTIONS = [
@@ -431,10 +434,19 @@ onMounted(() => {
   document.addEventListener('keydown', onRailMenuKeydown)
   window.addEventListener('dragend', clearWorkbenchDrop)
   window.addEventListener('drop', clearWorkbenchDrop)
-  unsubscribeProject = api.onProjectDbChange?.(syncProject) || null
+  unsubscribeProject = api.onProjectDbChange?.(scheduleProjectSync) || null
+  unsubscribeProjectLive = onLiveChange(props.projectId, 'project', scheduleProjectSync)
 })
+function scheduleProjectSync() {
+  clearTimeout(projectLiveTimer)
+  projectLiveTimer = setTimeout(() => { projectLiveTimer = null; syncProject() }, 120)
+}
 onBeforeUnmount(() => {
   unsubscribeProject?.()
+  unsubscribeProjectLive?.()
+  unsubscribeProjectLive = null
+  clearTimeout(projectLiveTimer)
+  projectLiveTimer = null
   workspaceResizeObserver?.disconnect()
   cleanupRailDrag()
   releaseRailDragClickGuard()
