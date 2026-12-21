@@ -29,9 +29,10 @@ const providerLabel = model => model?.provider_name || model?.provider || '其�
 const currentProvider = computed(() => { const model = props.models.find(item => item.model === props.current); return model ? providerLabel(model) : '' })
 const activeModel = computed(() => props.models.find(item => item.model === props.current) || null)
 const efforts = computed(() => Array.isArray(activeModel.value?.support_efforts) ? activeModel.value.support_efforts : [])
+const effectiveThinking = computed(() => String(props.thinking || activeModel.value?.default_effort || ''))
 const thinkingDisplay = computed(() => {
-  const value = String(props.thinking || '')
-  if (!value) return '默认'
+  const value = effectiveThinking.value
+  if (!value) return '—'
   return value.length <= 4 ? value.charAt(0).toUpperCase() + value.slice(1) : value
 })
 
@@ -309,9 +310,9 @@ onUnmounted(() => {
       </button>
       <div v-if="showEffortFlyout && efforts.length" class="bp-kimi-model-sub is-flyout" :class="{ 'is-left': flyoutOnLeft }" @mouseenter="enterEffort" @mouseleave="scheduleFlyoutClose">
         <p class="bp-kimi-model-heading">思考强度</p>
-        <button v-for="level in efforts" :key="level" type="button" class="bp-kimi-model-subitem" :class="{ active: level === thinking }" @click="pickEffort(level)">
+        <button v-for="level in efforts" :key="level" type="button" class="bp-kimi-model-subitem" :class="{ active: level === effectiveThinking }" @click="pickEffort(level)">
           <span>{{ effortLabel(level) }}</span>
-          <svg v-if="level === thinking" class="bp-kimi-model-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 13 4 4L19 7"/></svg>
+          <svg v-if="level === effectiveThinking" class="bp-kimi-model-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 13 4 4L19 7"/></svg>
         </button>
       </div>
     </div>

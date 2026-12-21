@@ -45,6 +45,12 @@ function modelKey(ref) {
   return id ? `${provider}/${id}` : ''
 }
 
+// OpenCode 用 variant: 'default' 表示「不指定档位」，这里统一归一成空字符串，展示层再回退到模型默认档位。
+function variantOf(model) {
+  const value = String(model?.variant || '')
+  return value === 'default' ? '' : value
+}
+
 function errorText(payload, status) {
   if (!payload) return `OpenCode 请求失败（HTTP ${status}）`
   if (typeof payload === 'string') return payload
@@ -1330,7 +1336,7 @@ class OpenCodeKernelService {
           status: 'running',
           agent: String(data.agent || ''),
           model: modelKey(data.model),
-          thinking: String(data.model?.variant || ''),
+          thinking: variantOf(data.model),
           permission_mode: this.permissionModeOf(sessionId),
           plan_mode: String(data.agent || '') === 'plan',
           session_id: sessionId
@@ -1778,6 +1784,31 @@ class OpenCodeKernelService {
     }
   }
 
+  mapModelRow(model, names = new Map(), providerNames = new Map()) {
+    const providerID = String(model.providerID || 'opencode')
+    const variants = Array.isArray(model.variants) ? model.variants.map(item => String(item.id || '')).filter(Boolean) : []
+    const defaultVariant = String(model.experimental?.defaultVariant || '')
+    return {
+      model: `${providerID}/${model.modelID}`,
+      display_name: String(model.name || model.modelID),
+      provider: providerID,
+      provider_name: providerNames.get(providerID) || names.get(providerID) || providerID,
+      max_context_size: Number(model.limit?.context) || 0,
+      support_efforts: variants,
+      default_effort: defaultVariant && variants.includes(defaultVariant) ? defaultVariant : '',
+      capabilities: model.capabilities || null
+    }
+  }
+
+  async providerNameMap() {
+    const map = new Map()
+    try {
+      const providers = await this.listProviders()
+      for (const item of providers) map.set(String(item.id), String(item.display_name || item.name || item.id))
+    } catch { /* ignore */ }
+    return map
+  }
+
   async listModels() {
     let rows = []
     for (let attempt = 0; attempt < 6; attempt += 1) {
@@ -1789,32 +1820,28 @@ class OpenCodeKernelService {
       await new Promise(resolve => setTimeout(resolve, 500))
     }
     const names = await this.loadIntegrationNames()
-    const providerNames = new Map()
-    try {
-      const providers = await this.listProviders()
-      for (const item of providers) providerNames.set(String(item.id), String(item.display_name || item.name || item.id))
-    } catch { /* ignore */ }
+    const providerNames = await this.providerNameMap()
     const mapped = []
     const seen = new Set()
     for (const model of rows) {
       if (!model || !model.modelID) continue
-      const providerID = String(model.providerID || 'opencode')
-      const key = `${providerID}/${model.modelID}`
-      if (seen.has(key)) continue
-      seen.add(key)
-      const variants = Array.isArray(model.variants) ? model.variants.map(item => String(item.id || '')).filter(Boolean) : []
-      mapped.push({
-        model: key,
-        display_name: String(model.name || model.modelID),
-        provider: providerID,
-        provider_name: providerNames.get(providerID) || names.get(providerID) || providerID,
-        max_context_size: Number(model.limit?.context) || 0,
-        support_efforts: variants,
-        default_effort: '',
-        capabilities: model.capabilities || null
-      })
+      const row = this.mapModelRow(model, names, providerNames)
+      if (seen.has(row.model)) continue
+      seen.add(row.model)
+      mapped.push(row)
     }
     return mapped
+  }
+
+  // 内核默认模型（/api/model/default）：新建对话未指定模型时 OpenCode 实际采用的模型及其默认档位。
+  async defaultModel() {
+    try {
+      const row = await this.apiData('GET', '/api/model/default', { timeout: 12000 })
+      if (!row?.modelID) return null
+      const names = await this.loadIntegrationNames()
+      const providerNames = await this.providerNameMap()
+      return this.mapModelRow(row, names, providerNames)
+    } catch { return null }
   }
 
   async listProviders() {
@@ -2151,7 +2178,7 @@ class OpenCodeKernelService {
     const id = String(session.id || '')
     const cwd = session.location?.directory || session.cwd || session.workspace_root || ''
     const model = modelKey(session.model)
-    const thinking = String(session.model?.variant || '')
+    const thinking = variantOf(session.model)
     // OpenCode 的 time.busy/time.idle 在进程被杀或中断后可能停在 busy，状态以本进程观察到的执行事件为准。
     const busy = Boolean(this.live.get(id)?.executing)
     const outcome = String(session.outcome || '')
@@ -2260,12 +2287,14 @@ class OpenCodeKernelService {
   async pickDefaultModel() {
     const rows = await this.apiData('GET', '/api/model', { timeout: 12000 }).catch(() => [])
     const list = Array.isArray(rows) ? rows : []
+    try {
+      const fallback = await this.apiData('GET', '/api/model/default', { timeout: 8000 })
+      if (fallback?.modelID && fallback?.providerID && fallback.providerID !== 'opencode') {
+        return { providerID: fallback.providerID, id: fallback.modelID }
+      }
+    } catch { /* ignore */ }
     const preferred = list.find(model => model?.modelID && model?.providerID && model.providerID !== 'opencode' && model.enabled !== false)
     if (preferred) return { providerID: preferred.providerID, id: preferred.modelID }
-    try {
-      const fallback = await this.apiData('GET', '/api/model/default')
-      if (fallback?.modelID && fallback?.providerID) return { providerID: fallback.providerID, id: fallback.modelID }
-    } catch { /* ignore */ }
     const first = list.find(model => model?.modelID && model?.providerID)
     return first ? { providerID: first.providerID, id: first.modelID } : null
   }

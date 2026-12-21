@@ -1918,6 +1918,7 @@ function setupHandlers() {
     return sessions.length
   })
   receive('kimi:models', () => activeKernel().listModels())
+  receive('kimi:defaultModel', () => (typeof activeKernel().defaultModel === 'function' ? activeKernel().defaultModel() : null))
   receive('kimi:providers', () => activeKernel().listProviders())
   receive('kimi:workspace:ensure', root => activeKernel().ensureWorkspace(root))
   receive('kimi:workspace:skills', workspaceId => activeKernel().listWorkspaceSkills(workspaceId))
@@ -2024,6 +2025,17 @@ function setupHandlers() {
     if (image.isEmpty()) throw new Error('无法读取这张图片')
     clipboard.writeImage(image)
     return { ok: true }
+  })
+  receive('kimi:saveText', async (name, content) => {
+    const safeName = String(name || '对话').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || '对话'
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: '导出侧边对话',
+      defaultPath: `${safeName}.md`,
+      filters: [{ name: 'Markdown', extensions: ['md'] }]
+    })
+    if (canceled || !filePath) return { canceled: true }
+    await fs.promises.writeFile(filePath, String(content ?? ''), 'utf8')
+    return { canceled: false, path: filePath }
   })
   receive('kimi:media:save', async (filePath, name) => {
     const source = String(filePath || '')

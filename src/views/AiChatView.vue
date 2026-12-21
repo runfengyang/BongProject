@@ -4720,47 +4720,52 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat :deep(.bp-kimi-option:hover) { background: var(--surface); }
 .bp-chat :deep(.bp-kimi-option.active) { border-color: rgba(23, 24, 26, .26); background: var(--surface); color: var(--ink); }
 
-/* Side chat skin */
-.bp-chat :deep(.bp-kimi-side) { border-left: 1px solid var(--edge); background: var(--surface); }
-.bp-chat :deep(.bp-kimi-side-head) { padding: 10px 12px 8px; border-bottom: 1px solid var(--line-soft); }
-.bp-chat :deep(.bp-kimi-side-head strong) { color: var(--ink); font-size: 12.5px; font-weight: 500; }
-.bp-chat :deep(.bp-kimi-side-head span) { color: var(--ink-5); font-size: 10px; }
+/* Side chat skin：与主对话卡片一致（白卡 + 15px 圆角 + 同套字号/气泡/胶囊输入框） */
+.bp-chat :deep(.bp-kimi-side) { border: 1px solid var(--edge); border-radius: 15px; background: #fff; box-shadow: 0 1px 2px rgba(23, 24, 26, .02); }
+.bp-chat :deep(.bp-kimi-side-head) { padding: 14px 14px 8px 16px; border-bottom: 0; }
+.bp-chat :deep(.bp-kimi-side-head strong) { color: var(--ink); font: 500 15px/1.2 var(--font-ui); letter-spacing: -.015em; }
+.bp-chat :deep(.bp-kimi-side-head > div > span) { color: var(--ink-5); font-size: 11px; }
 .bp-chat :deep(.bp-kimi-side-head .bp-kimi-side-run) { background: var(--ok-soft); color: var(--ok); font-weight: 500; }
-.bp-chat :deep(.bp-kimi-side-new), .bp-chat :deep(.bp-kimi-side-close) { width: 25px; height: 25px; border: 1px solid transparent; border-radius: 999px; color: var(--ink-4); }
-.bp-chat :deep(.bp-kimi-side-new:hover), .bp-chat :deep(.bp-kimi-side-close:hover) { background: #fff; border-color: var(--edge); color: var(--ink); }
-.bp-chat :deep(.bp-kimi-side-modelbar) { padding: 7px 12px; border-bottom: 1px solid var(--line-soft); color: var(--ink-5); font-size: 10px; }
-.bp-chat :deep(.bp-kimi-side-modelbar select) { height: 25px; padding: 0 7px; border: 1px solid var(--edge); border-radius: 999px; background: #fff; color: var(--ink-3); font-size: 10.5px; }
-.bp-chat :deep(.bp-kimi-side-msg.is-user p) { max-width: 88%; padding: 8px 11px; border: 1px solid rgba(23, 24, 26, .04); border-radius: 15px; background: #fff; color: var(--ink); font-size: 12px; line-height: 1.65; }
-.bp-chat :deep(.bp-kimi-side-msg.is-assistant .bp-kimi-side-markdown) { color: var(--ink); font-size: 12px; line-height: 1.7; }
-.bp-chat :deep(.bp-kimi-side-msg.is-assistant .bp-kimi-side-markdown code) { border-radius: 5px; background: var(--surface-2); font: 10.5px var(--font-mono); }
+.bp-chat :deep(.bp-kimi-side-new), .bp-chat :deep(.bp-kimi-side-close) { width: 26px; height: 26px; border: 1px solid transparent; border-radius: 999px; color: var(--ink-4); }
+.bp-chat :deep(.bp-kimi-side-new:hover), .bp-chat :deep(.bp-kimi-side-close:hover) { background: var(--surface); border-color: var(--edge); color: var(--ink); }
+.bp-chat :deep(.bp-kimi-side-modelbar) { padding: 2px 14px 10px 16px; border-bottom: 0; }
+.bp-chat :deep(.bp-side-pill) { height: 26px; background: var(--surface-2); color: var(--ink-3); }
+.bp-chat :deep(.bp-side-pill:hover) { background: var(--surface-3); }
+.bp-chat :deep(.bp-side-pill select) { height: 26px; padding: 0 4px 0 0; border: 0; border-radius: 0; background: transparent; color: var(--ink-2); font-size: 11.5px; font-weight: 500; }
+.bp-chat :deep(.bp-kimi-side-thread) { padding: 6px 16px 4px; }
+.bp-chat :deep(.bp-kimi-side-msg.is-user p) { max-width: 88%; padding: 9px 13px; border: 0; border-radius: 20px; corner-shape: superellipse(1.35); background: var(--bp-side-user-tint, var(--surface)); color: var(--ink); font-size: 14px; line-height: 1.68; }
+.bp-chat :deep(.bp-kimi-side-msg.is-assistant .bp-kimi-side-markdown) { color: var(--ink); font-family: var(--font-ui); font-size: 14px; line-height: 1.74; }
+.bp-chat :deep(.bp-kimi-side-msg.is-assistant .bp-kimi-side-markdown code) { border-radius: 5px; background: var(--surface-2); font: 12px var(--font-mono); }
 .bp-chat :deep(.bp-kimi-side-msg.is-assistant .bp-kimi-side-markdown a) { color: var(--ink-2); }
-.bp-chat :deep(.bp-side-row > summary), .bp-chat :deep(.bp-side-compaction > summary) { display: inline-flex; align-items: center; gap: 5px; height: 25px; padding: 0 9px; border-radius: 999px; background: #fff; border: 1px solid var(--edge); color: var(--ink-3); font-size: 10.5px; }
-.bp-chat :deep(.bp-side-row > summary:hover) { background: #fff; border-color: var(--edge-strong); color: var(--ink); }
-.bp-chat :deep(.bp-side-row-body) { margin: 6px 0; padding: 8px 10px; border: 1px solid var(--edge); border-radius: 10px; background: #fff; color: var(--ink-3); font-size: 11px; }
-.bp-chat :deep(.bp-side-filechanges) { border: 1px solid var(--edge); border-radius: 11px; background: #fff; }
-.bp-chat :deep(.bp-side-copy-all-btn) { width: 25px; height: 25px; border: 1px solid var(--edge); border-radius: 999px; background: #fff; color: var(--ink-4); opacity: 1; }
-.bp-chat :deep(.bp-side-copy-all-btn:hover) { background: #fff; border-color: var(--edge-strong); color: var(--ink); }
-.bp-chat :deep(.bp-kimi-side-composer) { margin: 0 8px 8px; padding: 7px 8px 7px 10px; border: 1px solid var(--edge); border-radius: 15px; background: #fff; corner-shape: initial; box-shadow: 0 2px 10px -4px rgba(23, 24, 26, .08), 0 1px 2px rgba(23, 24, 26, .03); }
-.bp-chat :deep(.bp-kimi-side-composer:focus-within) { border-color: rgba(23, 24, 26, .22); box-shadow: 0 4px 16px -6px rgba(23, 24, 26, .12), 0 0 0 3px rgba(23, 24, 26, .045); }
-.bp-chat :deep(.bp-kimi-side-composer textarea) { padding: 4px 2px 2px; color: var(--ink); font: 12px/1.55 var(--font-ui); }
+.bp-chat :deep(.bp-side-row > summary), .bp-chat :deep(.bp-side-compaction > summary) { display: flex; align-items: center; gap: 6px; height: auto; padding: 2px 1px; border: 0; border-radius: 0; background: transparent; color: var(--ink-3); font-size: 13px; }
+.bp-chat :deep(.bp-side-row > summary:hover) { background: transparent; color: var(--ink-2); }
+.bp-chat :deep(.bp-side-row-body) { margin: 5px 0 5px 4px; padding: 2px 0 2px 12px; border: 0; border-left: 1px solid var(--edge); border-radius: 0; background: transparent; color: var(--ink-3); font-size: 12.5px; }
+.bp-chat :deep(.bp-side-filechanges) { border: 1px solid var(--edge); border-radius: 10px; background: #fff; }
+.bp-chat :deep(.bp-side-copy-all-btn) { width: 30px; height: 30px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-5); opacity: .78; }
+.bp-chat :deep(.bp-side-copy-all-btn:hover) { background: var(--surface); border: 0; color: var(--ink); opacity: 1; }
+.bp-chat :deep(.bp-kimi-side-composer) { margin: 0 12px 12px; padding: 8px 10px 5px; border: 1px solid var(--edge); border-radius: 26px; corner-shape: superellipse(1.5); background: #fff; box-shadow: 0 5px 16px -4px rgba(23, 24, 26, .07); }
+.bp-chat :deep(.bp-kimi-side-composer:focus-within) { border-color: rgba(23, 24, 26, .22); box-shadow: 0 8px 22px -8px rgba(23, 24, 26, .14); }
+.bp-chat :deep(.bp-kimi-side-composer textarea) { padding: 6px 6px 4px; color: var(--ink); font: 14px/1.5 var(--font-ui); }
 .bp-chat :deep(.bp-kimi-side-composer textarea::placeholder) { color: var(--ink-5); }
-.bp-chat :deep(.bp-side-round) { width: 27px; height: 27px; background: var(--surface-2); color: var(--ink-5); }
-.bp-chat :deep(.bp-side-round.is-send:not(:disabled)) { background: var(--ink); color: #fff; }
-.bp-chat :deep(.bp-side-round.is-send:not(:disabled):hover) { background: #2e2f33; }
+.bp-chat :deep(.bp-side-round) { width: 32px; height: 32px; background: var(--surface-2); color: var(--ink-5); }
+.bp-chat :deep(.bp-side-round.is-send:not(:disabled)) { background: #1f1f1f; color: #fff; }
+.bp-chat :deep(.bp-side-round.is-send:not(:disabled):hover) { background: #3a3a3a; }
 .bp-chat :deep(.bp-side-round.is-stop) { background: var(--ember-soft); color: var(--ember); }
 .bp-chat :deep(.bp-side-round.is-stop:hover) { background: #f6e3da; }
-.bp-chat :deep(.bp-kimi-side-latest) { border: 1px solid var(--edge); border-radius: 999px; background: #fff; color: var(--ink-2); box-shadow: 0 8px 22px -10px rgba(23, 24, 26, .25); font-size: 10.5px; font-weight: 500; }
+.bp-chat :deep(.bp-side-voice-btn) { width: 30px; height: 30px; color: var(--ink-4); }
+.bp-chat :deep(.bp-kimi-side-latest) { border: 1px solid var(--edge); border-radius: 999px; background: #fff; color: var(--ink-2); box-shadow: 0 8px 22px -10px rgba(23, 24, 26, .25); font-size: 11px; font-weight: 500; }
 .bp-chat :deep(.bp-kimi-side-latest:hover) { background: var(--surface); color: var(--ink); }
 .bp-chat :deep(.bp-side-menu) { padding: 5px; border: 1px solid var(--edge); border-radius: 12px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); }
-.bp-chat :deep(.bp-side-menu button) { padding: 6px 8px; border-radius: 8px; color: var(--ink-2); font-size: 11.5px; }
+.bp-chat :deep(.bp-side-menu button) { padding: 6px 8px; border-radius: 8px; color: var(--ink-2); font-size: 12px; }
 .bp-chat :deep(.bp-side-menu button:hover) { background: var(--surface); color: var(--ink); }
 .bp-chat :deep(.bp-side-bubble) { gap: 2px; padding: 4px; border: 1px solid var(--edge); border-radius: 999px; background: rgba(255, 255, 255, .96); box-shadow: 0 10px 28px -10px rgba(23, 24, 26, .25); backdrop-filter: blur(16px); }
-.bp-chat :deep(.bp-side-bubble button) { height: 26px; padding: 0 10px; border-radius: 999px; color: var(--ink-2); font: 500 11px var(--font-ui); }
+.bp-chat :deep(.bp-side-bubble button) { height: 28px; padding: 0 10px; border-radius: 999px; color: var(--ink-2); font: 500 12px var(--font-ui); }
 .bp-chat :deep(.bp-side-bubble button:hover) { background: var(--surface); color: var(--ink); }
 .bp-chat :deep(.bp-kimi-side-history) { padding: 5px; border: 1px solid var(--edge); border-radius: 12px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); }
 .bp-chat :deep(.bp-kimi-side-history-row) { border-radius: 8px; }
 .bp-chat :deep(.bp-kimi-side-history-row:hover) { background: var(--surface); }
 .bp-chat :deep(.bp-kimi-side-history-row.active) { background: var(--surface-2); }
+.bp-chat :deep(.bp-kimi-side-empty) { color: var(--ink-5); font-size: 12.5px; }
 
 /* Composer context dialog + settings skin */
 .bp-chat :deep(.bp-ctx-pop) { border: 1px solid var(--edge); border-radius: 15px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .2), 0 2px 6px rgba(23, 24, 26, .05); }
@@ -5028,6 +5033,11 @@ watch(transcriptRef, (element, previous) => {
   .bp-chat-rail, .bp-chat-list-card, .bp-chat-main { animation: none; transition: none; }
   .bp-chat-new-session, .bp-chat-new-row .bp-chat-search-toggle, .bp-chat-new-session svg, .bp-chat-new-row .bp-chat-search-toggle svg { transition: none; }
 }
+
+/* ── AI 对话：隐藏侧边与底部滚动条滑轨（仍可滚动） ── */
+.bp-chat, .bp-chat * { scrollbar-width: none; -ms-overflow-style: none; }
+.bp-chat ::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.bp-chat-thread { scrollbar-gutter: auto; }
 
 /* ── BongProject bridge: workspace pane height, rail collapse, BP-only list extras ── */
 .bp-chat {

@@ -28,6 +28,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
   const status = ref(null)
   const statusLoading = ref(false)
   const models = ref([])
+  const kernelDefault = ref(null)
   const skills = ref([])
   const workspaceId = ref('')
   const sessionId = ref('')
@@ -299,6 +300,23 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     if (!value || !model || model !== defaultModels[key]) return ''
     const modelInfo = models.value.find(item => item.model === model)
     if (modelInfo) return defaultEffortsOf(model).includes(value) ? value : ''
+    return value
+  }
+
+  const DEFAULT_PERMISSION_KEY = 'bong:kimi:default-permission'
+  const PERMISSION_MODES = ['manual', 'yolo', 'auto']
+  function loadDefaultPermission() {
+    try {
+      const saved = String(localStorage.getItem(DEFAULT_PERMISSION_KEY) || '')
+      return PERMISSION_MODES.includes(saved) ? saved : 'auto'
+    } catch { return 'auto' }
+  }
+  const defaultPermission = ref(loadDefaultPermission())
+  function setDefaultPermission(mode) {
+    const value = PERMISSION_MODES.includes(mode) ? mode : 'auto'
+    defaultPermission.value = value
+    if (draft.active) draft.permissionMode = value
+    try { localStorage.setItem(DEFAULT_PERMISSION_KEY, value) } catch { /* ignore */ }
     return value
   }
 
@@ -938,6 +956,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     modelsSerial += 1
     statusLoading.value = false
     models.value = []
+    kernelDefault.value = null
     modelsLoaded = false
     skills.value = []
     workspaceId.value = ''
@@ -1001,15 +1020,30 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     if (!api) return []
     const mode = kernelMode.value
     const serial = ++modelsSerial
-    const [items, providers] = await Promise.all([
+    const [items, providers, fallback] = await Promise.all([
       api.models(),
-      api.providers ? api.providers().catch(() => []) : Promise.resolve([])
+      api.providers ? api.providers().catch(() => []) : Promise.resolve([]),
+      api.defaultModel ? api.defaultModel().catch(() => null) : Promise.resolve(null)
     ])
     if (serial !== modelsSerial || kernelMode.value !== mode) return models.value
     const names = new Map((providers || []).map(provider => [String(provider.id || ''), String(provider.display_name || provider.id || '')]))
     models.value = (items || []).map(model => ({ ...model, provider_name: names.get(String(model.provider || '')) || String(model.provider || '') }))
+    kernelDefault.value = fallback && fallback.model ? fallback : null
     modelsLoaded = true
     return models.value
+  }
+
+  async function loadKernelDefault() {
+    if (!api?.defaultModel) return null
+    const mode = kernelMode.value
+    try {
+      const row = await api.defaultModel()
+      if (kernelMode.value !== mode) return kernelDefault.value
+      kernelDefault.value = row && row.model ? row : null
+    } catch {
+      if (kernelMode.value === mode) kernelDefault.value = null
+    }
+    return kernelDefault.value
   }
 
   async function ensureWorkspace(root) {
@@ -1221,6 +1255,10 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     side.model = String(model || '')
   }
 
+  function setSideThinking(thinking) {
+    side.thinking = String(thinking || '')
+  }
+
   function sideModelLabel() {
     const id = side.model || sideState.agent?.model || ''
     if (!id) return '跟随会话'
@@ -1399,7 +1437,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     draft.title = ''
     draft.model = options.model !== undefined ? String(options.model || '') : (defaultModels[kernelMode.value] || '')
     draft.thinking = options.thinking !== undefined ? String(options.thinking || '') : defaultThinkingFor(kernelMode.value, draft.model)
-    draft.permissionMode = options.permissionMode || ''
+    draft.permissionMode = options.permissionMode || defaultPermission.value
     draft.planMode = Boolean(options.planMode)
     draft.swarmMode = Boolean(options.swarmMode)
     draft.owner = String(options.owner || '')
@@ -1803,6 +1841,8 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     status,
     statusLoading,
     models,
+    kernelDefault,
+    loadKernelDefault,
     skills,
     workspaceId,
     sessionId,
@@ -1844,6 +1884,8 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     defaultModels,
     setDefaultModel,
     setDefaultThinking,
+    defaultPermission,
+    setDefaultPermission,
     backgroundTasks,
     available,
     onFrame,
@@ -1894,6 +1936,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     hideSide,
     closeSide,
     setSideModel,
+    setSideThinking,
     sideModelLabel,
     updateMode,
     addAttachment,

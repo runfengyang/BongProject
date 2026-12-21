@@ -16,8 +16,14 @@ const tabs = [
   { id: 'kernel', label: '内核' },
   { id: 'providers', label: 'Provider' },
   { id: 'models', label: '模型' },
+  { id: 'permission', label: '权限' },
   { id: 'skills', label: '技能' },
   { id: 'voice', label: '语音' }
+]
+const permissionModes = [
+  { id: 'manual', label: '请求批准', hint: '编辑外部文件和使用互联网时始终询问' },
+  { id: 'yolo', label: '帮我批准', hint: '仅对检测到的风险操作请求批准' },
+  { id: 'auto', label: '完全访问', hint: '可不受限制地访问互联网和你电脑上的任何文件' }
 ]
 const tab = ref('providers')
 const info = ref(null)
@@ -216,21 +222,28 @@ const skillSystem = computed(() => Array.isArray(skillSources.value?.system) ? s
 const skillCount = computed(() => Array.isArray(store.skills) ? store.skills.length : 0)
 const defaultOpenCodeModel = computed(() => store.defaultModels?.opencode || '')
 const defaultOpenCodeThinking = computed(() => store.defaultModels?.thinking?.opencode || '')
+const kernelDefaultModel = computed(() => store.kernelDefault || null)
 const defaultOpenCodeModelInfo = computed(() => store.models.find(item => item.model === defaultOpenCodeModel.value) || null)
 const defaultOpenCodeEfforts = computed(() => {
   const efforts = defaultOpenCodeModelInfo.value?.support_efforts
   return Array.isArray(efforts) ? efforts : []
 })
+const modelDefaultEffort = computed(() => String(defaultOpenCodeModelInfo.value?.default_effort || ''))
+const effectiveDefaultModelInfo = computed(() => defaultOpenCodeModel.value ? defaultOpenCodeModelInfo.value : kernelDefaultModel.value)
+const effectiveDefaultThinking = computed(() => defaultOpenCodeModel.value
+  ? (defaultOpenCodeThinking.value || modelDefaultEffort.value)
+  : String(kernelDefaultModel.value?.default_effort || ''))
 function effortLabel(level) {
   const value = String(level || '')
   return value.length <= 4 ? value.charAt(0).toUpperCase() + value.slice(1) : value
 }
 const defaultModelLabel = computed(() => {
-  if (!defaultOpenCodeModel.value) return '跟随 OpenCode 内核默认'
-  const model = defaultOpenCodeModelInfo.value
-  const label = model?.display_name || model?.model || defaultOpenCodeModel.value
-  return defaultOpenCodeThinking.value ? `${label} · ${effortLabel(defaultOpenCodeThinking.value)}` : label
+  const model = effectiveDefaultModelInfo.value
+  const label = model?.display_name || model?.model || defaultOpenCodeModel.value || kernelDefaultModel.value?.model || '未加载模型'
+  const thinking = effectiveDefaultThinking.value
+  return thinking ? `${label} · ${effortLabel(thinking)}` : label
 })
+const defaultPermissionLabel = computed(() => permissionModes.find(item => item.id === store.defaultPermission)?.label || '完全访问')
 
 function close() { emit('close') }
 
@@ -880,7 +893,7 @@ async function restartKernel() {
                 @click="store.setDefaultModel('opencode', '')"
               >
                 <span>跟随 OpenCode 内核默认</span>
-                <small>自动选择</small>
+                <small>{{ kernelDefaultModel?.display_name || kernelDefaultModel?.model || '自动选择' }}</small>
               </button>
               <button
                 v-for="model in store.models"
@@ -902,7 +915,7 @@ async function restartKernel() {
           <div v-if="defaultOpenCodeModel" class="bp-kimi-settings-group">
             <div class="bp-kimi-settings-row">
               <span>默认思考强度</span>
-              <strong>{{ defaultOpenCodeThinking ? effortLabel(defaultOpenCodeThinking) : '默认' }}</strong>
+              <strong>{{ effectiveDefaultThinking ? effortLabel(effectiveDefaultThinking) : '—' }}</strong>
             </div>
             <div v-if="defaultOpenCodeEfforts.length" class="bp-oc-provider-list" role="radiogroup" aria-label="默认思考强度">
               <button
@@ -913,8 +926,8 @@ async function restartKernel() {
                 :aria-checked="!defaultOpenCodeThinking"
                 @click="store.setDefaultThinking('opencode', '')"
               >
-                <span>默认</span>
-                <small>由 OpenCode 内核决定</small>
+                <span>{{ modelDefaultEffort ? effortLabel(modelDefaultEffort) : '不指定' }}</span>
+                <small>{{ modelDefaultEffort ? '未单独指定时采用' : '由 OpenCode 内核决定' }}</small>
               </button>
               <button
                 v-for="level in defaultOpenCodeEfforts"
@@ -931,7 +944,32 @@ async function restartKernel() {
               </button>
             </div>
             <p v-else class="bp-kimi-settings-note">{{ store.models.length ? '当前默认模型没有可选思考强度。' : '模型列表尚未加载，刷新后可选思考强度。' }}</p>
-            <p class="bp-kimi-settings-note">选定后，新建的 OpenCode 对话会以该思考强度（variant）请求模型；选「默认」则由 OpenCode 内核决定。</p>
+            <p class="bp-kimi-settings-note">选定后，新建的 OpenCode 对话会以该思考强度（variant）请求模型；未单独指定时采用模型默认档位{{ modelDefaultEffort ? `（${effortLabel(modelDefaultEffort)}）` : '' }}。</p>
+          </div>
+        </template>
+
+        <template v-else-if="tab === 'permission'">
+          <div class="bp-kimi-settings-group">
+            <div class="bp-kimi-settings-row">
+              <span>默认权限</span>
+              <strong>{{ defaultPermissionLabel }}</strong>
+            </div>
+            <div class="bp-oc-provider-list bp-oc-permission-list" role="radiogroup" aria-label="默认权限">
+              <button
+                v-for="option in permissionModes"
+                :key="option.id"
+                type="button"
+                class="bp-oc-provider"
+                :class="{ active: store.defaultPermission === option.id }"
+                role="radio"
+                :aria-checked="store.defaultPermission === option.id"
+                @click="store.setDefaultPermission(option.id)"
+              >
+                <span>{{ option.label }}</span>
+                <small>{{ option.hint }}</small>
+              </button>
+            </div>
+            <p class="bp-kimi-settings-note">默认权限只影响新建对话；已有对话继续使用各自的权限模式。</p>
           </div>
         </template>
 
@@ -1034,6 +1072,9 @@ async function restartKernel() {
 .bp-oc-provider:hover { background: var(--bm-bg-hover); }
 .bp-oc-provider.active { border-color: var(--bm-accent-blue); background: color-mix(in srgb, var(--bm-accent-blue) 7%, transparent); }
 .bp-oc-provider small { color: var(--bm-text-muted); font: 9.5px var(--bm-font-data); }
+.bp-oc-permission-list { max-height: none; }
+.bp-oc-permission-list .bp-oc-provider { flex-direction: column; align-items: flex-start; gap: 2px; padding: 7px 9px; }
+.bp-oc-permission-list .bp-oc-provider small { font: 10.5px/1.5 var(--bm-font-body); }
 .bp-oc-connect { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
 .bp-oc-oauth-box { display: flex; flex-direction: column; gap: 6px; padding: 7px 8px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-sidebar); }
 .bp-oc-divider { display: flex; align-items: center; gap: 8px; color: var(--bm-text-muted); font-size: 10.5px; }

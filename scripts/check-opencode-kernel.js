@@ -81,6 +81,12 @@ async function main() {
       return models.some(model => model.model === 'mock/mock-model')
     }, 8000, 250), 'mock model should be listed')
     assert.ok(!models.some(model => model.provider === 'opencode'), 'bundled opencode provider should be disabled by default')
+    const mappedDefault = service.mapModelRow({ providerID: 'mock', modelID: 'm', name: 'M', variants: [{ id: 'low' }, { id: 'high' }], experimental: { defaultVariant: 'high' }, limit: { context: 1000 } })
+    assert.equal(mappedDefault.default_effort, 'high', 'mapModelRow should expose experimental.defaultVariant as default_effort')
+    assert.equal(service.mapModelRow({ providerID: 'mock', modelID: 'm', variants: [{ id: 'low' }], experimental: { defaultVariant: 'max' } }).default_effort, '', 'unknown defaultVariant should not be reported')
+    const kernelDefault = await service.defaultModel()
+    assert.equal(kernelDefault?.model, 'mock/mock-model', 'defaultModel should expose /api/model/default')
+    assert.equal(kernelDefault?.default_effort, '', 'custom provider without defaultVariant has no default effort')
     const normalizedConfig = JSON.parse(fs.readFileSync(path.join(profile, 'config', 'opencode', 'opencode.json'), 'utf8'))
     assert.ok(normalizedConfig.disabled_providers.includes('opencode'), 'profile config should disable opencode provider')
     assert.ok(normalizedConfig.providers.mock.models['mock-model'].capabilities.input.includes('pdf'), 'existing custom provider should gain PDF/image attachment capability')
@@ -89,6 +95,7 @@ async function main() {
     fs.mkdirSync(workdir, { recursive: true })
     const session = await service.createSession({ cwd: workdir, title: 'check session', agentConfig: { model: 'mock/mock-model' } })
     assert.ok(session.id)
+    assert.equal(session.thinking, '', 'OpenCode variant "default" should normalize to empty thinking')
 
     let skills = []
     assert.ok(await waitFor(async () => {

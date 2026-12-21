@@ -122,14 +122,19 @@ const thinking = computed(() => props.draftMode ? store.draft.thinking : (liveAg
 const permissionMode = computed(() => props.draftMode ? store.draft.permissionMode : (liveAgent.value?.permission_mode || ''))
 const planMode = computed(() => props.draftMode ? store.draft.planMode : Boolean(liveAgent.value?.plan_mode))
 const swarmMode = computed(() => props.draftMode ? store.draft.swarmMode : Boolean(liveAgent.value?.swarm_mode))
-const activeModel = computed(() => store.models.find(model => model.model === modelId.value) || null)
-const modelLabel = computed(() => activeModel.value?.display_name || modelId.value || '默认模型')
-const modeLabel = computed(() => ({ manual: '请求批准', yolo: '帮我批准', auto: '完全访问' })[permissionMode.value] || '默认权限')
+const activeModel = computed(() => store.models.find(model => model.model === modelId.value)
+  || (!modelId.value ? (store.kernelDefault || null) : null)
+  || null)
+const modelLabel = computed(() => activeModel.value?.display_name || modelId.value || activeModel.value?.model || '未加载模型')
+// OpenCode 会话未指定 variant（'default'）时展示模型自带的默认档位，是什么就显示什么。
+const effectiveThinking = computed(() => thinking.value || activeModel.value?.default_effort || '')
+const modeLabel = computed(() => ({ manual: '请求批准', yolo: '帮我批准', auto: '完全访问' })[permissionMode.value || 'auto'] || '完全访问')
+const effectivePermission = computed(() => permissionMode.value || 'auto')
 const todoItems = computed(() => sessionSynced.value && Array.isArray(store.state.todo) ? store.state.todo : [])
 const todoDone = computed(() => todoItems.value.filter(item => item.status === 'done').length)
 const bgTasks = computed(() => sessionSynced.value && Array.isArray(store.backgroundTasks) ? store.backgroundTasks : [])
 const thinkingLabel = computed(() => {
-  const value = String(thinking.value || '')
+  const value = String(effectiveThinking.value || '')
   if (!value) return ''
   return value.length <= 4 ? value.charAt(0).toUpperCase() + value.slice(1) : value
 })
@@ -1218,7 +1223,7 @@ onBeforeUnmount(() => {
         <span v-if="uploading">{{ uploading }}</span>
       </button>
       <input ref="fileInput" type="file" multiple hidden @change="pickFiles">
-      <button type="button" data-menu="mode" class="bp-kimi-tool bp-kimi-mode-btn" :class="{ 'is-danger': permissionMode === 'auto' }" :disabled="!writable" :title="`权限：${modeLabel}`" :aria-label="`权限：${modeLabel}`" @click="menu = menu === 'mode' ? '' : 'mode'">
+      <button type="button" data-menu="mode" class="bp-kimi-tool bp-kimi-mode-btn" :class="{ 'is-danger': effectivePermission === 'auto' }" :disabled="!writable" :title="`权限：${modeLabel}`" :aria-label="`权限：${modeLabel}`" @click="menu = menu === 'mode' ? '' : 'mode'">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></svg>
         <span class="bp-kimi-tool-text">{{ modeLabel }}</span>
       </button>
@@ -1265,7 +1270,7 @@ onBeforeUnmount(() => {
         <button type="button" role="menuitem" @click="runComposerAction('selectAll')"><span>全选</span><span class="bp-kimi-shortcut">{{ isMac ? '⌘A' : 'Ctrl+A' }}</span></button>
       </div>
     </Teleport>
-    <KimiModelMenu :open="menu === 'model'" :models="store.models" :current="modelId" :thinking="thinking" :anchor="modelButton" @pick="pickModel" @thinking="pickThinking" @close="menu = ''" />
+    <KimiModelMenu :open="menu === 'model'" :models="store.models" :current="modelId || activeModel?.model || ''" :thinking="effectiveThinking" :anchor="modelButton" @pick="pickModel" @thinking="pickThinking" @close="menu = ''" />
     <KimiMentionMenu :open="menu === 'mention'" :items="mentionItems" :active-index="mentionActive" :loading="mentionLoading" @pick="pickMention" />
     <KimiContextDialog
       :open="contextOpen"
@@ -1286,7 +1291,7 @@ onBeforeUnmount(() => {
     <div v-if="menu === 'mode'" class="bp-kimi-menu bp-kimi-mode-menu" role="menu" aria-label="权限与模式">
       <div class="bp-kimi-menu-body">
         <p class="bp-kimi-mode-head">应如何批准 {{ kernelLabel }} 操作？</p>
-        <button v-for="option in permissionOptions" :key="option.id" type="button" role="menuitemradio" class="bp-kimi-mode-row" :class="{ active: permissionMode === option.id, 'is-danger': option.danger }" :aria-checked="permissionMode === option.id" @click="setPermission(option.id)">
+        <button v-for="option in permissionOptions" :key="option.id" type="button" role="menuitemradio" class="bp-kimi-mode-row" :class="{ active: effectivePermission === option.id, 'is-danger': option.danger }" :aria-checked="effectivePermission === option.id" @click="setPermission(option.id)">
           <span class="bp-kimi-mode-icon" :class="{ 'is-danger': option.danger }">
             <svg v-if="option.id === 'manual'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0v5"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="m7 15-1.76-1.76a2 2 0 0 0-2.83 2.82L6 20a6 6 0 0 0 4.24 1.76H14a6 6 0 0 0 6-6v-3a2 2 0 0 0-4 0"/></svg>
             <svg v-else-if="option.id === 'yolo'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
@@ -1296,7 +1301,7 @@ onBeforeUnmount(() => {
             <span class="bp-kimi-mode-name">{{ option.label }}</span>
             <span class="bp-kimi-mode-hint">{{ option.hint }}</span>
           </span>
-          <span v-if="permissionMode === option.id" class="bp-kimi-mode-check" aria-hidden="true">✓</span>
+          <span v-if="effectivePermission === option.id" class="bp-kimi-mode-check" aria-hidden="true">✓</span>
         </button>
         <template v-if="isKimiKernel">
           <p class="bp-kimi-menu-label">工作模式</p>
