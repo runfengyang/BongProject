@@ -1709,7 +1709,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     const result = await api.undo(target, { turnId: targetTurn, agentId: 'main' })
     const removed = new Set(((result && result.removed_turn_ids) || [targetTurn]).map(String))
     state.turns = state.turns.filter(turn => !removed.has(String(turn.turn_id)))
-    await refreshPrompts()
+    refreshPrompts().catch(() => {})
     return { ...(result && typeof result === 'object' ? result : {}), restoredText }
   }
 

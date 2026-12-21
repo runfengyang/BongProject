@@ -2618,15 +2618,32 @@ function canFork(session) {
 
 async function undoTurn() {
   if (busyNow.value) { notice.value = '正在运行中，无法撤回'; return }
+  const lastUser = [...transcript.value].reverse().find(item => item.type === 'user' && item.message)
+  const turnId = String(lastUser?.message?.metadata?.turnId || '')
   try {
-    const result = await kimi.undo()
-    await refreshIndex()
-    if (selectedId.value) await openSession(selectedId.value, true)
-    if (result?.restoredText) {
+    const result = await kimi.undo(turnId)
+    const removed = new Set((result?.removed_turn_ids?.length ? result.removed_turn_ids : [turnId]).filter(Boolean).map(String))
+    if (selected.value && removed.size) {
+      const messages = selected.value.messages || []
+      const kept = messages.filter(message => !removed.has(String(message.metadata?.turnId || '')))
+      if (kept.length !== messages.length) selected.value = { ...selected.value, messages: kept }
+    }
+    const restoredText = result?.restoredText || String(lastUser?.message?.content || '')
+    if (restoredText) {
       await nextTick()
-      composerRef.value?.restoreText?.(result.restoredText)
+      composerRef.value?.restoreText?.(restoredText)
     }
     showToast('已撤回上一轮，消息已放回输入框')
+    // 索引同步（要重新拉整条 OpenCode 会话）和取新历史都放到后台，不阻塞撤回反馈
+    const projectId = props.projectId
+    refreshIndex().then(async () => {
+      const id = selectedId.value
+      if (!id || projectId !== props.projectId) return
+      const session = await api.getChat(projectId, id, { tail: true, limit: 800 }).catch(() => null)
+      if (!session || selectedId.value !== id || projectId !== props.projectId) return
+      selectedHiddenEarlier.value = Number(session?.hidden_earlier) || 0
+      selected.value = session
+    }).catch(() => {})
   } catch (failure) {
     notice.value = errorMessage(failure)
   }
