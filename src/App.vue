@@ -432,7 +432,9 @@ async function openDeepLink(payload) {
   if (!Number.isSafeInteger(projectId) || projectId <= 0) return
   const section = String(payload?.section || 'assets')
   const session = String(payload?.session || '')
-  await router.push({ name: 'Project', params: { id: projectId, section }, query: session ? { session } : {} }).catch(() => {})
+  const side = String(payload?.side || '')
+  const query = { ...(session ? { session } : {}), ...(side ? { side } : {}) }
+  await router.push({ name: 'Project', params: { id: projectId, section }, query }).catch(() => {})
 }
 async function openProjectFromTray(payload) {
   if (payload?.overview) {

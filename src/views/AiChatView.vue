@@ -2132,22 +2132,32 @@ function findSessionByApiId(apiId) {
 }
 
 let requestedChatKey = ''
-watch([() => route.query.session, sessions, () => viewActive.value], async () => {
+watch([() => route.query.session, () => route.query.side, sessions, () => viewActive.value], async () => {
   const wanted = String(route.query.session || '')
+  const wantedSide = String(route.query.side || '')
   if (!wanted) { requestedChatKey = ''; return }
-  if (!viewActive.value || requestedChatKey === wanted) return
+  const requestKey = `${wanted}|${wantedSide}`
+  if (!viewActive.value || requestedChatKey === requestKey) return
   const row = findSessionByApiId(wanted)
   if (!row) {
     if (sessions.value.length) {
-      requestedChatKey = wanted
+      requestedChatKey = requestKey
       scanChats(false).catch(() => {})
     }
     return
   }
-  requestedChatKey = wanted
+  requestedChatKey = requestKey
   statusFilter.value = row.is_archived ? 'done' : 'active'
   await openSession(row.id).catch(() => {})
-  if (String(route.query.session || '') === wanted) router.replace({ query: { ...route.query, session: undefined } }).catch(() => {})
+  if (wantedSide && String(kimi.sessionId || '') === wanted) {
+    await kimi.switchSideChat(wantedSide).catch(failure => { notice.value = errorMessage(failure) })
+  }
+  const query = { ...route.query }
+  if (String(query.session || '') === wanted) delete query.session
+  if (wantedSide && String(query.side || '') === wantedSide) delete query.side
+  if (query.session !== route.query.session || query.side !== route.query.side) {
+    router.replace({ query }).catch(() => {})
+  }
 }, { flush: 'post' })
 
 async function refreshIndex() {

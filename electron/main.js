@@ -81,7 +81,8 @@ function parseDeepLink(raw) {
     if (!Number.isSafeInteger(projectId) || projectId <= 0) return null
     const section = DEEP_LINK_SECTIONS.has(sectionRaw) ? sectionRaw : 'assets'
     const session = String(url.searchParams.get('session') || '')
-    return { projectId, section, ...(session ? { session } : {}) }
+    const side = String(url.searchParams.get('side') || '')
+    return { projectId, section, ...(session ? { session } : {}), ...(side ? { side } : {}) }
   } catch { return null }
 }
 const pendingDeepLinks = []

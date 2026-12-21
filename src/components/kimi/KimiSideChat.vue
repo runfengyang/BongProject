@@ -29,6 +29,13 @@ const sending = ref(false)
 const railExpanded = ref(false)
 const historyMenu = ref({ visible: false, x: 0, y: 0, entry: null })
 const editingHistory = ref({ id: '', label: '' })
+const toast = ref('')
+let toastTimer = null
+function notify(message) {
+  toast.value = message
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toast.value = '' }, 2200)
+}
 const copiedKey = ref('')
 const sideRef = ref(null)
 const sideResizing = ref(false)
@@ -270,10 +277,18 @@ function closeHistoryMenu() {
 
 function openHistoryMenu(entry, event) {
   if (!entry) return
+  const fromButton = event?.type === 'click'
+  const rect = event?.currentTarget?.getBoundingClientRect?.()
+  let x = Number(event?.clientX) || 8
+  let y = Number(event?.clientY) || 8
+  if (fromButton && rect) {
+    x = rect.right - 176
+    y = rect.bottom + 4
+  }
   historyMenu.value = {
     visible: true,
-    x: Math.max(8, Math.min(event.clientX, window.innerWidth - 196)),
-    y: Math.max(8, Math.min(event.clientY, window.innerHeight - 190)),
+    x: Math.max(8, Math.min(x, window.innerWidth - 190)),
+    y: Math.max(8, Math.min(y, window.innerHeight - 156)),
     entry
   }
 }
@@ -339,11 +354,22 @@ async function historyMarkdown(entry) {
   }
 }
 
+function sideConversationAddress(entry) {
+  const mainSession = String(sideSession.value || '')
+  if (!props.projectId || !mainSession || !entry?.id) return ''
+  const params = new URLSearchParams()
+  params.set('session', mainSession)
+  params.set('side', String(entry.id))
+  return `bongproject://project/${Number(props.projectId)}/chat?${params.toString()}`
+}
+
 async function copyHistory(entry) {
   closeHistoryMenu()
-  const markdown = await historyMarkdown(entry)
-  const ok = await writeClipboard(markdown)
+  const address = sideConversationAddress(entry)
+  if (!address) return
+  const ok = await writeClipboard(address)
   if (!ok) return
+  notify('对话地址已复制')
   copiedKey.value = entry?.id || 'conversation'
   setTimeout(() => { if (copiedKey.value === (entry?.id || 'conversation')) copiedKey.value = '' }, 1400)
 }
@@ -487,6 +513,12 @@ function selectedMarkdown() {
 
 async function writeClipboard(value) {
   if (!value) return false
+  try {
+    if (window.electronAPI?.writeClipboardText) {
+      await window.electronAPI.writeClipboardText(value)
+      return true
+    }
+  } catch { /* 回退到浏览器剪贴板 */ }
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(value)
@@ -757,6 +789,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  clearTimeout(toastTimer)
   document.removeEventListener('keydown', onCopyKey)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   document.removeEventListener('selectionchange', onThreadSelectionChange)
@@ -1025,6 +1058,9 @@ onBeforeUnmount(() => {
       </div>
     </div>
     </div>
+    <div v-if="toast" class="bp-side-toast" role="status">{{ toast }}</div>
+  </aside>
+  <Teleport to="body">
     <div v-if="historyMenu.visible" class="bp-side-menu bp-side-history-menu bp-cmenu" :style="{ left: `${historyMenu.x}px`, top: `${historyMenu.y}px` }" role="menu" aria-label="侧边对话操作" @pointerdown.stop @contextmenu.prevent>
       <button type="button" role="menuitem" @click="startRename(historyMenu.entry)">重命名</button>
       <button type="button" role="menuitem" @click="copyHistory(historyMenu.entry)">复制对话</button>
@@ -1051,7 +1087,7 @@ onBeforeUnmount(() => {
         添加到对话
       </button>
     </div>
-  </aside>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -1291,6 +1327,8 @@ onBeforeUnmount(() => {
 .bp-side-history-menu { min-width: 176px; }
 .bp-side-history-menu button.is-danger { color: #b91c1c; }
 .bp-side-history-menu button.is-danger:hover { background: color-mix(in srgb, #ef4444 9%, transparent); color: #b91c1c; }
+.bp-side-toast { position: absolute; left: 50%; bottom: 88px; z-index: 40; max-width: calc(100% - 32px); padding: 6px 12px; overflow: hidden; border-radius: 999px; background: var(--ink-2, #3c3b37); color: #fff; font-size: 11px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; transform: translateX(-50%); box-shadow: 0 8px 22px -6px rgba(0, 0, 0, .22); animation: bp-side-toast-in 160ms ease both; }
+@keyframes bp-side-toast-in { from { opacity: 0; transform: translate(-50%, 4px); } to { opacity: 1; transform: translate(-50%, 0); } }
 
 .bp-side-bubble { position: fixed; z-index: 70; display: flex; gap: 2px; padding: 4px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 9%, transparent); border-radius: 12px; background: color-mix(in srgb, var(--bm-bg-card) 96%, transparent); box-shadow: 0 10px 26px rgb(0 0 0 / .16), 0 2px 6px rgb(0 0 0 / .05); backdrop-filter: blur(18px) saturate(1.3); transform: translate(-50%, -100%); animation: bpCmenuIn 120ms cubic-bezier(.22, 1, .36, 1); }
 .bp-side-bubble button { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-primary); font: 500 12.5px var(--bm-font-ui); white-space: nowrap; }
