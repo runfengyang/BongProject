@@ -103,8 +103,8 @@
             v-for="note in filteredNotes"
             :key="note.id"
             class="note-item"
-            :class="{ active: selectedNote?.id === note.id, pinned: note.is_pinned, archived: note.is_archived, 'context-open': noteContextMenu.visible && noteContextMenu.note?.id === note.id }"
-            @click="selectNote(note)"
+            :class="{ active: selectedNote?.id === note.id, selected: selectedNoteIds.includes(note.id), pinned: note.is_pinned, archived: note.is_archived, 'context-open': noteContextMenu.visible && noteContextMenu.note?.id === note.id }"
+            @click="onNoteItemClick(note, $event)"
             @contextmenu.prevent="openNoteContextMenu(note, $event)"
           >
             <!-- Pin indicator -->
@@ -153,27 +153,28 @@
           role="menu"
           @click.stop
         >
-          <button type="button" class="context-menu-item" @click="copyContextNoteContent">
+          <p v-if="menuTargetNotes.length > 1" class="context-menu-count">已选 {{ menuTargetNotes.length }} 条便签</p>
+          <button v-if="menuTargetNotes.length === 1" type="button" class="context-menu-item" @click="copyContextNoteContent">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/></svg></i>
             <span>复制内容</span>
           </button>
-          <button type="button" class="context-menu-item" @click="duplicateContextNote">
+          <button v-if="menuTargetNotes.length === 1" type="button" class="context-menu-item" @click="duplicateContextNote">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/><path d="M14 11.5v5M11.5 14h5"/></svg></i>
             <span>创建副本</span>
           </button>
-          <div class="context-menu-divider" role="separator"></div>
+          <div v-if="menuTargetNotes.length === 1" class="context-menu-divider" role="separator"></div>
           <button type="button" class="context-menu-item" @click="toggleContextNotePin">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 4 8 0-1 6 3 3v2H6v-2l3-3Z"/><path d="M12 15v5"/></svg></i>
-            <span>{{ noteContextMenu.note?.is_pinned ? '取消置顶' : '置顶便签' }}</span>
+            <span>{{ contextAllPinned ? '取消置顶' : '置顶便签' }}</span>
           </button>
           <button type="button" class="context-menu-item" @click="toggleContextNoteArchive">
-            <i class="np-ic"><svg v-if="noteContextMenu.note?.is_archived" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg><svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16v13H4zM3 4h18v3H3zM9 11h6"/></svg></i>
-            <span>{{ noteContextMenu.note?.is_archived ? '恢复便签' : '归档便签' }}</span>
+            <i class="np-ic"><svg v-if="contextAllArchived" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg><svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16v13H4zM3 4h18v3H3zM9 11h6"/></svg></i>
+            <span>{{ contextAllArchived ? '恢复便签' : '归档便签' }}</span>
           </button>
           <div class="context-menu-divider" role="separator"></div>
           <button type="button" class="context-menu-item danger" @click="deleteContextNote">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg></i>
-            <span>删除便签</span>
+            <span>{{ menuTargetNotes.length > 1 ? `删除 ${menuTargetNotes.length} 条便签` : '删除便签' }}</span>
           </button>
         </div>
         </Teleport>
@@ -595,7 +596,17 @@ const contentRef = ref(null)
 const previewRef = ref(null)
 const workspaceRef = ref(null)
 const previewSelection = ref(null)
-const noteContextMenu = ref({ visible: false, x: 0, y: 0, note: null })
+const noteContextMenu = ref({ visible: false, x: 0, y: 0, note: null, targets: [] })
+const selectedNoteIds = ref([])
+const noteSelectionAnchorId = ref('')
+const menuTargetNotes = computed(() => {
+  const ids = noteContextMenu.value.targets?.length
+    ? noteContextMenu.value.targets.map(item => item.id)
+    : (noteContextMenu.value.note ? [noteContextMenu.value.note.id] : [])
+  return ids.map(id => notes.value.find(item => item.id === id)).filter(Boolean)
+})
+const contextAllPinned = computed(() => menuTargetNotes.value.length > 0 && menuTargetNotes.value.every(note => note.is_pinned))
+const contextAllArchived = computed(() => menuTargetNotes.value.length > 0 && menuTargetNotes.value.every(note => note.is_archived))
 const imageBaseDir = ref('')
 const splitRatio = ref(0.5)
 const editorMode = ref('preview')
@@ -1005,6 +1016,11 @@ async function load({ silent = false } = {}) {
     const changed = listSignature(nextNotes) !== listSignature(notes.value)
     if (changed) {
       notes.value = nextNotes
+      const known = new Set(nextNotes.map(note => note.id))
+      selectedNoteIds.value = selectedNoteIds.value.filter(id => known.has(id))
+      if (noteSelectionAnchorId.value !== '' && noteSelectionAnchorId.value != null && !known.has(noteSelectionAnchorId.value)) {
+        noteSelectionAnchorId.value = ''
+      }
       fetchCategories()
     }
     if (selectedNote.value) {
@@ -1099,6 +1115,8 @@ async function setNoteArchiveMode(mode) {
   if (conflict.value) return
   beginArchiveSwitch()
   noteArchiveMode.value = mode
+  selectedNoteIds.value = []
+  noteSelectionAnchorId.value = ''
   const visibleNotes = filteredNotes.value
   const rememberedId = archiveModeSelection[mode]
   const target = visibleNotes.find(note => note.id === rememberedId) || visibleNotes[0] || null
@@ -1135,32 +1153,7 @@ async function toggleArchiveCurrentNote() {
 
 async function deleteNoteWithUndo(note) {
   if (!note) return false
-  const isSelected = selectedNote.value?.id === note.id
-  const snapshot = isSelected
-    ? { ...note, title: editTitle.value, content: editContent.value, category: selectedNoteCategory.value }
-    : { ...note }
-  cancelPendingSave()
-  try {
-    const result = await api.deleteBongmasterNote(props.projectId, snapshot.id)
-    if (result && result.deleted === false) return false
-    notes.value = notes.value.filter(item => item.id !== snapshot.id)
-    forgetNoteSelection(snapshot.id)
-    undoStore.showUndo({
-      message: `已删除便签「${snapshot.title || '未命名'}」`,
-      undo: async () => {
-        try {
-          await api.restoreBongmasterNote(props.projectId, snapshot.id)
-          await load({ silent: true })
-        } catch (failure) {
-          notice.value = errorMessage(failure)
-        }
-      }
-    })
-    return true
-  } catch (failure) {
-    notice.value = errorMessage(failure)
-    return false
-  }
+  return deleteNotesWithUndo([note])
 }
 
 async function deleteCurrentNote() {
@@ -1555,18 +1548,42 @@ async function applyMarkdownCommand(command) {
 }
 
 function closeNoteContextMenu() {
-  noteContextMenu.value = { visible: false, x: 0, y: 0, note: null }
+  noteContextMenu.value = { visible: false, x: 0, y: 0, note: null, targets: [] }
+}
+function onNoteItemClick(note, event) {
+  if (!note) return
+  if (event?.shiftKey && noteSelectionAnchorId.value !== '' && noteSelectionAnchorId.value != null) {
+    const ids = filteredNotes.value.map(item => item.id)
+    const anchor = ids.indexOf(noteSelectionAnchorId.value)
+    const target = ids.indexOf(note.id)
+    if (anchor >= 0 && target >= 0) {
+      const [start, end] = anchor <= target ? [anchor, target] : [target, anchor]
+      selectedNoteIds.value = ids.slice(start, end + 1)
+      closeNoteContextMenu()
+      return
+    }
+  }
+  selectedNoteIds.value = [note.id]
+  noteSelectionAnchorId.value = note.id
+  selectNote(note)
 }
 async function openNoteContextMenu(note, event) {
   const menuWidth = 204
-  const menuHeight = 250
+  const menuHeight = 270
   const x = Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8))
   const y = Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8))
+  if (selectedNoteIds.value.includes(note.id) && selectedNoteIds.value.length > 1) {
+    const targets = notes.value.filter(item => selectedNoteIds.value.includes(item.id))
+    noteContextMenu.value = { visible: true, x, y, note: targets.find(item => item.id === note.id) || note, targets }
+    return
+  }
+  selectedNoteIds.value = [note.id]
+  noteSelectionAnchorId.value = note.id
   if (selectedNote.value?.id !== note.id) {
     await selectNote(note, { focus: false, keepMode: true })
     if (selectedNote.value?.id !== note.id) return
   }
-  noteContextMenu.value = { visible: true, x, y, note: notes.value.find(item => item.id === note.id) || note }
+  noteContextMenu.value = { visible: true, x, y, note: notes.value.find(item => item.id === note.id) || note, targets: [note] }
 }
 function getContextNote() {
   const note = noteContextMenu.value.note
@@ -1611,33 +1628,99 @@ async function duplicateContextNote() {
     closeNoteContextMenu()
   }
 }
+async function applyNotesPatch(targets, patch) {
+  const rows = (targets || []).filter(Boolean)
+  if (!rows.length) return []
+  const touchesSelected = rows.some(item => item.id === selectedNote.value?.id)
+  if (touchesSelected) {
+    await flushPendingSave()
+    if (conflict.value) return []
+  }
+  const updated = []
+  for (const target of rows) {
+    try {
+      const result = await api.updateBongmasterNote(props.projectId, target.id, patch)
+      if (result?.conflict || !result?.note) continue
+      replaceNote(result.note)
+      updated.push(result.note)
+    } catch (failure) {
+      notice.value = errorMessage(failure)
+    }
+  }
+  const currentSaved = updated.find(item => item.id === selectedNote.value?.id)
+  if (currentSaved) {
+    selectedNote.value = { ...selectedNote.value, ...currentSaved }
+    baselineHash.value = currentSaved.content_hash || baselineHash.value
+  }
+  return updated
+}
 async function toggleContextNotePin() {
-  const note = getContextNote()
-  if (!note) return closeNoteContextMenu()
-  await togglePin()
+  const targets = menuTargetNotes.value
+  if (!targets.length) return closeNoteContextMenu()
+  const pinned = !contextAllPinned.value
   closeNoteContextMenu()
+  await applyNotesPatch(targets, { is_pinned: pinned })
 }
 async function toggleContextNoteArchive() {
-  const note = getContextNote()
-  if (!note) return closeNoteContextMenu()
-  const shouldArchive = !note.is_archived
-  const noteId = note.id
-  const saved = await updateSelectedFields({ is_archived: shouldArchive })
+  const targets = menuTargetNotes.value
+  if (!targets.length) return closeNoteContextMenu()
+  const shouldArchive = !contextAllArchived.value
+  const ids = targets.map(item => item.id)
   closeNoteContextMenu()
-  if (!saved) return
-  forgetNoteSelection(noteId)
-  archiveModeSelection[shouldArchive ? 'archived' : 'active'] = noteId
-  if (selectedNote.value?.id === noteId && shouldArchive !== (noteArchiveMode.value === 'archived')) {
+  const updated = await applyNotesPatch(targets, { is_archived: shouldArchive })
+  for (const saved of updated) {
+    forgetNoteSelection(saved.id)
+    archiveModeSelection[shouldArchive ? 'archived' : 'active'] = saved.id
+  }
+  if (selectedNote.value && ids.includes(selectedNote.value.id) && shouldArchive !== (noteArchiveMode.value === 'archived')) {
     clearSelection()
   }
+  selectedNoteIds.value = selectedNoteIds.value.filter(id => !updated.some(item => item.id === id))
+}
+async function deleteNotesWithUndo(targets) {
+  const rows = (targets || []).filter(Boolean)
+  if (!rows.length) return false
+  const snapshots = rows.map(note => note.id === selectedNote.value?.id
+    ? { ...note, title: editTitle.value, content: editContent.value, category: selectedNoteCategory.value }
+    : { ...note })
+  const includesSelected = snapshots.some(item => item.id === selectedNote.value?.id)
+  if (includesSelected) cancelPendingSave()
+  const deleted = []
+  for (const snapshot of snapshots) {
+    try {
+      const result = await api.deleteBongmasterNote(props.projectId, snapshot.id)
+      if (result && result.deleted === false) continue
+      deleted.push(snapshot)
+      notes.value = notes.value.filter(item => item.id !== snapshot.id)
+      forgetNoteSelection(snapshot.id)
+    } catch (failure) {
+      notice.value = errorMessage(failure)
+    }
+  }
+  if (!deleted.length) return false
+  selectedNoteIds.value = selectedNoteIds.value.filter(id => !deleted.some(item => item.id === id))
+  undoStore.showUndo({
+    message: deleted.length === 1 ? `已删除便签「${deleted[0].title || '未命名'}」` : `已删除 ${deleted.length} 条便签`,
+    undo: async () => {
+      try {
+        for (const snapshot of deleted) await api.restoreBongmasterNote(props.projectId, snapshot.id)
+        await load({ silent: true })
+      } catch (failure) {
+        notice.value = errorMessage(failure)
+      }
+    }
+  })
+  return true
 }
 async function deleteContextNote() {
-  const note = getContextNote()
-  if (!note) return closeNoteContextMenu()
+  const targets = menuTargetNotes.value
+  if (!targets.length) return closeNoteContextMenu()
+  const selectedId = selectedNote.value?.id
   closeNoteContextMenu()
-  const wasSelected = selectedNote.value?.id === note.id
-  const deleted = await deleteNoteWithUndo(note)
-  if (deleted && wasSelected) clearSelection()
+  const deleted = await deleteNotesWithUndo(targets)
+  if (deleted && selectedId != null && !notes.value.some(item => item.id === selectedId)) {
+    clearSelection()
+  }
 }
 
 function handleKeydown(event) {
@@ -2701,6 +2784,14 @@ textarea {
   opacity: 0.88;
 }
 
+.note-item.selected:not(.active) {
+  background: rgba(23, 24, 26, 0.07);
+}
+
+.note-item.selected:not(.active):hover {
+  background: rgba(23, 24, 26, 0.09);
+}
+
 .pin-indicator {
   padding-top: 1px;
   color: var(--np-gold);
@@ -3038,6 +3129,13 @@ textarea {
   height: 1px;
   margin: 4px 6px;
   background: var(--np-line-soft);
+}
+
+.context-menu-count {
+  margin: 0 0 3px;
+  padding: 5px 10px 4px;
+  color: var(--np-ink-5);
+  font-size: 11px;
 }
 
 @keyframes noteMenuIn {

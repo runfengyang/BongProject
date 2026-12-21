@@ -379,7 +379,8 @@ const forkTarget = ref(null)
 const forkPending = ref(false)
 const forkError = ref('')
 const deleteDialog = ref(null)
-const deleteTarget = ref(null)
+const deleteTargets = ref([])
+const deleteTarget = computed(() => deleteTargets.value[0] || null)
 const deletePending = ref(false)
 const deleteError = ref('')
 let settleTimer = null
@@ -1655,6 +1656,9 @@ function menuAllPinned() {
 function menuAllArchived() {
   return menuTargets().length > 0 && menuTargets().every(item => item.is_archived)
 }
+function menuDeleteTargets() {
+  return menuTargets().filter(canDelete)
+}
 const emojiPicker = ref({ open: false, session: null, x: 8, y: 8 })
 const emojiSrcCache = new Map()
 function sessionEmojiSrc(session) {
@@ -2498,9 +2502,10 @@ function canDelete(session) {
   return session.source === activeSource.value && session.agent_kind === 'main' && Boolean(kimi.status?.authenticated)
 }
 
-function openDelete(session) {
+function openDelete(session, targets = null) {
   closeSessionMenu(false)
-  deleteTarget.value = session
+  const rows = Array.isArray(targets) && targets.length ? targets : [session]
+  deleteTargets.value = rows.filter(Boolean)
   deleteError.value = ''
   deletePending.value = false
   deleteDialog.value?.showModal()
@@ -2509,38 +2514,48 @@ function openDelete(session) {
 function closeDelete() {
   if (deletePending.value) return
   deleteDialog.value?.close()
-  deleteTarget.value = null
+  deleteTargets.value = []
   deleteError.value = ''
 }
 
 async function saveDelete() {
-  const target = deleteTarget.value
-  if (!target || deletePending.value) return
+  const targets = deleteTargets.value.filter(Boolean)
+  if (!targets.length || deletePending.value) return
   deletePending.value = true
   deleteError.value = ''
-  const apiId = String(target.source_session_id || String(target.id || '').replace(/^(kimi|opencode):/, ''))
-  try {
-    if (target.source === activeSource.value && target.agent_kind === 'main' && apiId && !apiId.includes(':')) {
-      await kimi.deleteSession(apiId)
-      await api.forgetChatSource(props.projectId, apiId)
-    } else {
-      await api.deleteChat(props.projectId, target.id)
+  const deletedIds = []
+  const failed = []
+  for (const target of targets) {
+    const apiId = String(target.source_session_id || String(target.id || '').replace(/^(kimi|opencode):/, ''))
+    try {
+      if (target.source === activeSource.value && target.agent_kind === 'main' && apiId && !apiId.includes(':')) {
+        await kimi.deleteSession(apiId)
+        await api.forgetChatSource(props.projectId, apiId)
+      } else {
+        await api.deleteChat(props.projectId, target.id)
+      }
+      deletedIds.push(target.id)
+    } catch (failure) {
+      failed.push({ target, message: errorMessage(failure) })
     }
-    const wasSelected = selectedId.value === target.id
-    deleteDialog.value?.close()
-    deleteTarget.value = null
-    if (wasSelected) {
-      selectedId.value = ''
-      selected.value = null
-      await kimi.closeSession()
-    }
-    await loadSessions()
-    showToast('对话已删除')
-  } catch (failure) {
-    deleteError.value = errorMessage(failure)
-  } finally {
-    deletePending.value = false
   }
+  const deletedSet = new Set(deletedIds)
+  if (failed.length) {
+    deleteTargets.value = failed.map(item => item.target)
+    deleteError.value = failed[0].message
+  } else {
+    deleteDialog.value?.close()
+    deleteTargets.value = []
+  }
+  if (deletedSet.has(selectedId.value)) {
+    selectedId.value = ''
+    selected.value = null
+    await kimi.closeSession()
+  }
+  selectedIds.value = selectedIds.value.filter(id => !deletedSet.has(id))
+  if (deletedIds.length) await loadSessions()
+  if (deletedIds.length && !failed.length) showToast(deletedIds.length > 1 ? `已删除 ${deletedIds.length} 个对话` : '对话已删除')
+  deletePending.value = false
 }
 
 function canFork(session) {
@@ -3299,10 +3314,10 @@ watch(transcriptRef, (element, previous) => {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8"/><path d="m8.5 12 2.4 2.4 4.6-5"/></svg>
           {{ menuAllArchived() ? '恢复进行中' : '标记为已完成' }}
         </button>
-        <div v-if="menuTargetCount() === 1 && canDelete(sessionMenu.session)" class="bp-overview-menu-divider" role="separator"></div>
-        <button v-if="menuTargetCount() === 1 && canDelete(sessionMenu.session)" type="button" role="menuitem" class="is-danger" :disabled="Boolean(mutatingId)" @click="openDelete(sessionMenu.session)">
+        <div v-if="menuDeleteTargets().length" class="bp-overview-menu-divider" role="separator"></div>
+        <button v-if="menuDeleteTargets().length" type="button" role="menuitem" class="is-danger" :disabled="Boolean(mutatingId)" @click="openDelete(sessionMenu.session, menuDeleteTargets())">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h16M9 7V5h6v2M7 7l1 13h8l1-13M10 11v5m4-5v5"/></svg>
-          删除对话
+          {{ menuTargetCount() > 1 ? `删除 ${menuDeleteTargets().length} 个对话` : '删除对话' }}
         </button>
       </template>
     </div>
@@ -3398,7 +3413,8 @@ watch(transcriptRef, (element, previous) => {
       <form @submit.prevent="saveDelete">
         <header class="bm-modal-header"><h2 id="chat-delete-title">删除对话</h2></header>
         <div class="bm-modal-body">
-          <p class="bp-chat-fork-hint">将删除《{{ deleteTarget?.title || '这段对话' }}》。{{ deleteTarget?.source === 'kimi' ? 'Kimi 会话会同时从本地会话存储中删除，' : deleteTarget?.source === 'opencode' ? 'OpenCode 会话会同时从本地会话存储中删除，' : '' }}操作不可撤销。</p>
+          <p v-if="deleteTargets.length > 1" class="bp-chat-fork-hint">将删除选中的 {{ deleteTargets.length }} 个对话。{{ deleteTargets.some(item => item.source === 'kimi') ? 'Kimi 会话会同时从本地会话存储中删除，' : '' }}{{ deleteTargets.some(item => item.source === 'opencode') ? 'OpenCode 会话会同时从本地会话存储中删除，' : '' }}操作不可撤销。</p>
+          <p v-else class="bp-chat-fork-hint">将删除《{{ deleteTarget?.title || '这段对话' }}》。{{ deleteTarget?.source === 'kimi' ? 'Kimi 会话会同时从本地会话存储中删除，' : deleteTarget?.source === 'opencode' ? 'OpenCode 会话会同时从本地会话存储中删除，' : '' }}操作不可撤销。</p>
           <p v-if="deleteError" class="bp-error" role="alert">{{ deleteError }}</p>
         </div>
         <footer class="bm-modal-footer">
