@@ -53,7 +53,7 @@ Bundled runtime resources are intentionally git-ignored and must exist locally f
 ## Release flow
 
 - Repo: `https://github.com/runfengyang/BongProject` (owner `runfengyang`, default branch `main`).
-- `scripts/release.sh` / `npm run release -- 1.0.0 "notes"`:
+- `scripts/release.sh` / `npm run release -- 1.0.1 "notes"`:
   - requires a clean working tree;
   - `npm version <ver> --no-git-tag-version`, builds the release zip via `npm run build:release:mac`, commits `package.json`/`package-lock.json`, pushes `main`;
   - `gh release create v<ver> --target main --title "BongProject v<ver>" ... dist-electron/BongProject-<ver>-arm64-mac.zip`.
@@ -78,7 +78,7 @@ Files:
   - Hidden unless a newer release is available, a download/install is in progress, or the panel was opened manually.
   - On mount reads version, subscribes to `update:progress` + `update:open`, runs a check after 1.5s and every 30 minutes; menu event opens panel and force-checks.
   - Pill text: `更新` / `下载中 N%` / `正在解压` / `正在安装`; panel shows version, notes, `下载更新` and `查看 Release`; no-release/personal-build/error states are displayed.
-- Initial v1.0.0 release: `https://github.com/runfengyang/BongProject/releases/tag/v1.0.0`, asset `BongProject-1.0.0-arm64-mac.zip`.
+- Current release v1.0.1: `https://github.com/runfengyang/BongProject/releases/tag/v1.0.1`, asset `BongProject-1.0.1-arm64-mac.zip` (v1.0.0 release was deleted when v1.0.1 shipped).
 
 If you bump the update endpoint/owner, update `REPO_OWNER` / `REPO_NAME` in `update-service.js` and the release docs together.
 
