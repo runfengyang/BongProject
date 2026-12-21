@@ -720,6 +720,14 @@ const jumpMarks = computed(() => transcript.value
     label: String(item.message.content || userSkills(item.message)[0]?.name || userFileAttachments(item.message)[0]?.name || '附件消息').replace(/\s+/g, ' ').slice(0, 60)
   })))
 const activeJumpSeq = ref(0)
+const jumpPanelOpen = ref(false)
+const jumpPanelRef = ref(null)
+function openJumpPanel() {
+  jumpPanelOpen.value = true
+  nextTick(() => {
+    jumpPanelRef.value?.querySelector('.bp-chat-jump-item.is-active')?.scrollIntoView({ block: 'nearest' })
+  })
+}
 const transcriptSwitch = ref(false)
 const listSwitch = ref(false)
 const listSwitchFrom = ref('right')
@@ -3013,10 +3021,11 @@ watch(transcriptRef, (element, previous) => {
         <span>{{ notice }}</span>
         <button type="button" class="bp-chat-notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
       </div>
-      <nav v-if="(selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息">
-        <button v-for="mark in jumpMarks" :key="mark.seq" type="button" class="bp-chat-jump" :class="{ active: mark.seq === activeJumpSeq }" :aria-label="mark.label || '跳转到消息'" @click="jumpToSeq(mark.seq)">
-          <span>{{ mark.label || '消息' }}</span>
-        </button>
+      <nav v-if="(selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息" @mouseenter="openJumpPanel" @mouseleave="jumpPanelOpen = false">
+        <button v-for="mark in jumpMarks" :key="mark.seq" type="button" class="bp-chat-jump" :class="{ active: mark.seq === activeJumpSeq }" :aria-label="mark.label || '跳转到消息'" @click="jumpToSeq(mark.seq)"></button>
+        <div v-if="jumpPanelOpen" ref="jumpPanelRef" class="bp-chat-jump-panel" role="menu" aria-label="跳转到消息" @wheel.stop>
+          <button v-for="mark in jumpMarks" :key="`p-${mark.seq}`" type="button" role="menuitem" class="bp-chat-jump-item" :class="{ 'is-active': mark.seq === activeJumpSeq }" :title="mark.label" @click="jumpToSeq(mark.seq)">{{ mark.label || '消息' }}</button>
+        </div>
       </nav>
       <div class="bp-chat-thread-wrap">
         <div ref="thread" class="bp-chat-thread" :class="{ 'is-switching': transcriptSwitch, 'from-left': threadSwitchFrom === 'left', 'is-scrolled': threadScrolled }" @scroll.passive="onThreadScroll" @wheel.passive="cancelRestoreThreadPosition" @pointerdown="cancelRestoreThreadPosition" @click="handleThreadClick" @copy="handleThreadCopy" @contextmenu.prevent="openThreadMenu">
@@ -4636,10 +4645,15 @@ watch(transcriptRef, (element, previous) => {
 /* Working row / latest pill / empty */
 .bp-kimi-working-row { padding: 2px 0 4px; }
 .bp-kimi-working-row.is-static { display: none; }
-.bp-chat-jumps { left: 6px; gap: 4px; }
+.bp-chat-jumps { left: 6px; gap: 4px; padding-right: 12px; }
 .bp-chat-jump { width: 12px; height: 3px; border-radius: 2px; background: rgba(23, 24, 26, .18); transition: width .14s ease, background .14s ease; }
 .bp-chat-jump:hover, .bp-chat-jump.active { width: 20px; background: var(--ink); }
-.bp-chat-jump span { border-radius: 7px; background: var(--ink); color: #fff; font-size: 10px; box-shadow: 0 6px 18px rgba(23, 24, 26, .18); }
+.bp-chat-jump span { display: none; }
+.bp-chat-jump-panel { position: absolute; left: 26px; top: 50%; z-index: 6; display: flex; flex-direction: column; gap: 1px; width: min(300px, calc(100vw - 80px)); max-height: min(440px, 62vh); padding: 8px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; -ms-overflow-style: none; border: 1px solid var(--edge); border-radius: 16px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); transform: translateY(-50%); animation: bp-chat-menu-in .16s var(--ease-settle); }
+.bp-chat-jump-panel::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.bp-chat-jump-item { flex: none; max-width: 100%; padding: 8px 12px; border: 0; border-radius: 9px; background: transparent; color: #6f737a; font-family: var(--font-ui); font-size: 12.5px; line-height: 1.35; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; transition: background .12s ease, color .12s ease; }
+.bp-chat-jump-item:hover { background: rgba(23, 24, 26, .045); color: var(--ink); }
+.bp-chat-jump-item.is-active { background: var(--surface-2, #f2f2f0); color: #2f7cf6; font-weight: 500; }
 .bp-chat-latest { bottom: 126px; display: flex; align-items: center; gap: 5px; height: 30px; padding: 0 12px; border: 1px solid var(--edge); border-radius: 999px; background: #fff; color: var(--ink-2); box-shadow: 0 8px 22px -10px rgba(23, 24, 26, .25), 0 1px 2px rgba(23, 24, 26, .03); font-size: 10.5px; font-weight: 500; transform: translateX(-50%); transition: background .14s, border-color .14s, color .14s, transform .2s var(--ease-spring); }
 .bp-chat-latest:hover { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); }
 .bp-chat-latest:active { transform: translateX(-50%) scale(.95); }
