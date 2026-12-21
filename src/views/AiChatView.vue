@@ -286,7 +286,7 @@ const quickSwitchSessions = computed(() => {
   const source = activeSource.value
   const sort = (a, b) => Number(b.is_pinned || 0) - Number(a.is_pinned || 0) || Number(b.updated_at || 0) - Number(a.updated_at || 0)
   return sessions.value
-    .filter(item => item.source === source && item.agent_kind !== 'sub' && item.id !== selectedId.value)
+    .filter(item => item.source === source && item.agent_kind !== 'sub' && !item.is_archived && item.id !== selectedId.value)
     .sort(sort)
 })
 function closeQuickSwitch(restoreFocus = false) {
@@ -3013,7 +3013,7 @@ watch(transcriptRef, (element, previous) => {
         <span>{{ notice }}</span>
         <button type="button" class="bp-chat-notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
       </div>
-      <nav v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi' && (selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息">
+      <nav v-if="(selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息">
         <button v-for="mark in jumpMarks" :key="mark.seq" type="button" class="bp-chat-jump" :class="{ active: mark.seq === activeJumpSeq }" :aria-label="mark.label || '跳转到消息'" @click="jumpToSeq(mark.seq)">
           <span>{{ mark.label || '消息' }}</span>
         </button>
@@ -3245,7 +3245,7 @@ watch(transcriptRef, (element, previous) => {
         <span class="bp-chat-quick-title">{{ item.title }}</span>
         <time class="bp-chat-quick-time">{{ formatRelative(item.updated_at) }}</time>
       </button>
-      <p v-if="!quickSwitchSessions.length" class="bp-chat-quick-empty">没有其他对话</p>
+      <p v-if="!quickSwitchSessions.length" class="bp-chat-quick-empty">没有其他进行中的对话</p>
     </div>
 
     <ChatEmojiPicker v-if="emojiPicker.open" :x="emojiPicker.x" :y="emojiPicker.y" :current="emojiPicker.session?.emoji || ''" @pick="pickEmoji" @remove="removeEmoji" @close="closeEmojiPicker" />

@@ -2092,7 +2092,13 @@ function createWindow() {
   window.webContents.on('will-navigate', event => event.preventDefault())
   window.webContents.on('context-menu', (_event, params) => {
     if (!params.isEditable) return
-    Menu.buildFromTemplate(editableContextMenuTemplate(params.editFlags)).popup({ window })
+    const contents = window.webContents
+    Menu.buildFromTemplate(editableContextMenuTemplate(params.editFlags, {
+      misspelledWord: params.misspelledWord,
+      dictionarySuggestions: params.dictionarySuggestions,
+      replaceMisspelling: suggestion => contents.replaceMisspelling(suggestion),
+      addToDictionary: word => contents.session.addWordToSpellCheckerDictionary(word)
+    })).popup({ window })
   })
   window.once('ready-to-show', () => window.show())
   let titlebarHoverSince = 0
