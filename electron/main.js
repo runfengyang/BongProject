@@ -41,6 +41,7 @@ const voice = require('./services/voice-service')
 const updateService = require('./services/update-service')
 
 app.setName('BongProject')
+app.setAboutPanelOptions({ applicationName: 'BongProject', applicationVersion: app.getVersion(), copyright: "Copyright © 2026 Ason's BongBong", credits: 'Ason\'s BongBong' })
 const isMcpServerMode = process.argv.includes('--mcp-server')
 app.on('second-instance', () => {
   if (!mainWindow || mainWindow.isDestroyed()) return
@@ -54,6 +55,70 @@ if (dataDir) {
   fs.mkdirSync(directory, { recursive: true })
   app.setPath('userData', directory)
 }
+// 对话地址 bongproject://project/<id>/chat?session=<id>：点击后在应用里打开对应项目与对话。
+// 隔离测试 profile（--user-data-dir）与 --mcp-server 不注册系统协议，避免污染本机默认处理器。
+const DEEP_LINK_SCHEME = 'bongproject'
+if (!dataDir && !isMcpServerMode) {
+  try {
+    if (process.defaultApp) {
+      if (process.argv.length >= 2) app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME, process.execPath, [path.resolve(process.argv[1])])
+    } else {
+      app.setAsDefaultProtocolClient(DEEP_LINK_SCHEME)
+    }
+  } catch { /* 注册失败时仍可复制地址 */ }
+}
+const DEEP_LINK_SECTIONS = new Set(['workbench', 'assets', 'detail', 'literature', 'notes', 'chat', 'tasks'])
+function parseDeepLink(raw) {
+  const value = String(raw || '').trim()
+  if (!value.toLowerCase().startsWith(`${DEEP_LINK_SCHEME}:`)) return null
+  try {
+    const url = new URL(value)
+    const parts = url.pathname.split('/').filter(Boolean).map(part => decodeURIComponent(part))
+    const host = url.hostname.toLowerCase()
+    const projectRaw = host === 'project' || host === 'projects' ? parts[0] : host
+    const sectionRaw = host === 'project' || host === 'projects' ? parts[1] : parts[0]
+    const projectId = Number(projectRaw)
+    if (!Number.isSafeInteger(projectId) || projectId <= 0) return null
+    const section = DEEP_LINK_SECTIONS.has(sectionRaw) ? sectionRaw : 'assets'
+    const session = String(url.searchParams.get('session') || '')
+    return { projectId, section, ...(session ? { session } : {}) }
+  } catch { return null }
+}
+const pendingDeepLinks = []
+function openDeepLink(raw) {
+  const target = parseDeepLink(raw)
+  if (!target) return false
+  const send = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:open-deep-link', target)
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    pendingDeepLinks.push(target)
+    if (app.isReady()) createWindow()
+    return true
+  }
+  focusMainWindow()
+  if (mainWindow.webContents.isLoadingMainFrame()) mainWindow.webContents.once('did-finish-load', send)
+  else send()
+  return true
+}
+function handleDeepLinkArgs(argv = []) {
+  for (const arg of argv) {
+    if (typeof arg === 'string' && arg.toLowerCase().startsWith(`${DEEP_LINK_SCHEME}:`)) openDeepLink(arg)
+  }
+}
+function flushPendingDeepLinks() {
+  if (!pendingDeepLinks.length || !mainWindow || mainWindow.isDestroyed()) return
+  const targets = pendingDeepLinks.splice(0, pendingDeepLinks.length)
+  const send = () => {
+    for (const target of targets) mainWindow?.webContents.send('app:open-deep-link', target)
+  }
+  if (mainWindow.webContents.isLoadingMainFrame()) mainWindow.webContents.once('did-finish-load', send)
+  else send()
+}
+app.on('open-url', (event, url) => {
+  event.preventDefault()
+  openDeepLink(url)
+})
 let mainWindow
 let database
 let backupService
@@ -1610,9 +1675,22 @@ function setupHandlers() {
     database.getProject(projectId)
     return chatService.listSessions(projectId, query)
   })
-  receive('chat:session', (projectId, sessionId) => {
+  receive('chat:session', (projectId, sessionId, options) => {
     database.getProject(projectId)
-    return chatService.getSession(projectId, sessionId)
+    return chatService.getSession(projectId, sessionId, options || {})
+  })
+  receive('chat:sessionBefore', (projectId, sessionId, beforeSeq, limit) => {
+    database.getProject(projectId)
+    return chatService.getSessionBefore(projectId, sessionId, beforeSeq, limit)
+  })
+  receive('chat:copyAddress', (projectId, sessionId) => {
+    database.getProject(projectId)
+    const row = chatService.getSourceSession(projectId, sessionId)
+    if (!row) throw new Error('没有找到这条对话')
+    const key = String(row.source_session_id || row.id || '')
+    const address = `${DEEP_LINK_SCHEME}://project/${Number(projectId)}/chat${key ? `?session=${encodeURIComponent(key)}` : ''}`
+    clipboard.writeText(address)
+    return { address }
   })
   receive('chat:tokenTodayTotal', () => chatService.todayTokenTotal())
   receive('chat:tokenUsage', projectId => {
@@ -2040,6 +2118,7 @@ function createWindow() {
     appRoot: path.join(__dirname, '..')
   })
   window.on('closed', () => { clearInterval(titlebarHoverTimer); activeBrowserProjectId = null; darklineWebService?.dispose(); darklineWebService = null; browserService?.dispose(); browserService = null; mainWindow = null })
+  window.webContents.once('did-finish-load', flushPendingDeepLinks)
   window.loadFile(path.join(__dirname, '../dist/renderer/index.html')).then(() => {
     if (!window.isDestroyed() && !window.isVisible()) window.show()
   }).catch(error => {
@@ -2243,6 +2322,8 @@ function showAbout() {
 
 本地项目管理工作台：项目、资产索引、工作台、文献库、便签、任务、AI 对话与 PDF/OCR。
 
+Copyright © 2026 Ason's BongBong
+
 数据目录: ${app.getPath('userData')}`
   })
 }
@@ -2306,7 +2387,8 @@ if (isMcpServerMode) {
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
+    handleDeepLinkArgs(argv)
     if (!mainWindow) return createWindow()
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.focus()
@@ -2361,6 +2443,10 @@ if (!app.requestSingleInstanceLock()) {
       profileDir: path.join(app.getPath('userData'), 'opencode-kernel'),
       mediaDir: path.join(app.getPath('userData'), 'opencode-media'),
       resolveBinary: () => opencodeUpdater.binaryPath(),
+      mcpServer: {
+        command: app.isPackaged ? [app.getPath('exe'), '--mcp-server'] : [process.execPath, app.getAppPath(), '--mcp-server'],
+        environment: { BONGPROJECT_USER_DATA: app.getPath('userData') }
+      },
       onEvent: (sessionId, frame) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('kimi:event', { sessionId, frame, source: 'opencode' })
         if (!sessionId && frame?.type === 'session' && frame.turn_ended && frame.session?.id) scheduleOpenCodeSync(frame.session.id)

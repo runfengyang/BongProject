@@ -339,6 +339,7 @@ let projectSyncTimer = null
 let unsubscribeProject = null
 let unsubscribeBrowserOpen = null
 let unsubscribeTrayChat = null
+let unsubscribeDeepLink = null
 let unsubscribeTrayProject = null
 let unsubscribeTrayNewChat = null
 async function openBrowserRequest({ projectId, url, scope }) {
@@ -426,6 +427,13 @@ async function openNewChatFromTray() {
   await nextTick()
   requestNewChat()
 }
+async function openDeepLink(payload) {
+  const projectId = Number(payload?.projectId)
+  if (!Number.isSafeInteger(projectId) || projectId <= 0) return
+  const section = String(payload?.section || 'assets')
+  const session = String(payload?.session || '')
+  await router.push({ name: 'Project', params: { id: projectId, section }, query: session ? { session } : {} }).catch(() => {})
+}
 async function openProjectFromTray(payload) {
   if (payload?.overview) {
     await router.push('/').catch(() => {})
@@ -508,6 +516,7 @@ onMounted(() => {
   unsubscribeProject = window.electronAPI?.onProjectDbChange?.(scheduleProjectSync) || null
   unsubscribeBrowserOpen = window.electronAPI?.browser?.onOpen(openBrowserRequest) || null
   unsubscribeTrayChat = window.electronAPI?.tray?.onOpenChat?.(openChatFromTray) || null
+  unsubscribeDeepLink = window.electronAPI?.onOpenDeepLink?.(payload => { openDeepLink(payload).catch(() => {}) }) || null
   unsubscribeTrayProject = window.electronAPI?.tray?.onOpenProject?.(openProjectFromTray) || null
   unsubscribeTrayNewChat = window.electronAPI?.tray?.onNewChat?.(() => { openNewChatFromTray().catch(() => {}) }) || null
   projectStore.load().then(scheduleTraySync).catch(() => {})
@@ -519,6 +528,7 @@ onUnmounted(() => {
   unsubscribeProject?.()
   unsubscribeBrowserOpen?.()
   unsubscribeTrayChat?.()
+  unsubscribeDeepLink?.()
   unsubscribeTrayProject?.()
   unsubscribeTrayNewChat?.()
   window.removeEventListener('dragover', preventFileDrop)

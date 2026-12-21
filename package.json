@@ -98,6 +98,14 @@
   "build": {
     "appId": "com.bongproject.app",
     "productName": "BongProject",
+    "protocols": [
+      {
+        "name": "BongProject",
+        "schemes": [
+          "bongproject"
+        ]
+      }
+    ],
     "files": [
       "dist/renderer/**/*",
       "electron/**/*",
@@ -112,7 +120,8 @@
       ],
       "identity": "-",
       "extendInfo": {
-        "NSMicrophoneUsageDescription": "BongProject 需要使用麦克风把语音转成对话文字"
+        "NSMicrophoneUsageDescription": "BongProject 需要使用麦克风把语音转成对话文字",
+        "NSHumanReadableCopyright": "Copyright © 2026 Ason's BongBong"
       },
       "entitlements": "build/entitlements.mac.plist",
       "entitlementsInherit": "build/entitlements.mac.plist"

@@ -274,6 +274,7 @@ class OpenCodeKernelService {
     this.profileDir = options.profileDir || path.join(this.home, '.bongproject', 'opencode-kernel')
     this.mediaDir = options.mediaDir || path.join(this.profileDir, 'media')
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {}
+    this.mcpServer = options.mcpServer && Array.isArray(options.mcpServer.command) ? options.mcpServer : null
     this.resolveBinary = typeof options.resolveBinary === 'function' ? options.resolveBinary : resolveBundledBinary
     this.fetchImpl = options.fetch || globalThis.fetch
     this.child = null
@@ -482,7 +483,24 @@ class OpenCodeKernelService {
       changed = true
     }
     if (this.migrateCustomProviderAttachments(config)) changed = true
+    if (this.ensureMcpConfig(config)) changed = true
     if (changed) this.writeConfigFile(config)
+  }
+
+  // bongproject MCP（项目/文献/资产/PDF 编辑等）随 App 启动写入 profile 配置，每个 OpenCode 会话自动挂载。
+  ensureMcpConfig(config) {
+    const entry = this.mcpServer
+    if (!entry || !Array.isArray(entry.command) || !entry.command.length) return false
+    const desired = { type: 'local', command: entry.command.map(String), enabled: true }
+    if (entry.environment && Object.keys(entry.environment).length) desired.environment = { ...entry.environment }
+    if (!config.mcp || typeof config.mcp !== 'object' || Array.isArray(config.mcp)) config.mcp = {}
+    const current = config.mcp.bongproject
+    const same = current && typeof current === 'object' && current.type === desired.type && current.enabled === true
+      && JSON.stringify(current.command || []) === JSON.stringify(desired.command)
+      && JSON.stringify(current.environment || {}) === JSON.stringify(desired.environment || {})
+    if (same) return false
+    config.mcp.bongproject = { ...(current && typeof current === 'object' ? current : {}), ...desired }
+    return true
   }
 
   profileEnv() {
@@ -1522,7 +1540,7 @@ class OpenCodeKernelService {
       case 'session.compaction.failed': {
         const live = this.live.get(String(sessionId || ''))
         this.emitFor(sessionId, { type: 'agent', status: live?.executing ? 'running' : 'idle', compacting: false, session_id: sessionId })
-        this.emitTurnsRefresh(sessionId).catch(() => {})
+        this.emitTurnsRefresh(sessionId, { pageSize: 12 }).catch(() => {})
         return
       }
       case 'shell.created': {
@@ -1676,9 +1694,9 @@ class OpenCodeKernelService {
     })
   }
 
-  async emitTurnsRefresh(sessionId) {
+  async emitTurnsRefresh(sessionId, options = {}) {
     try {
-      const data = await this.getTurns(sessionId, { agentId: 'main' })
+      const data = await this.getTurns(sessionId, { agentId: 'main', ...options })
       this.emitFor(sessionId, { type: 'turns', turn_id: '', turns: data.turns || [] })
     } catch { /* ignore */ }
   }
@@ -2370,6 +2388,34 @@ class OpenCodeKernelService {
     return items
   }
 
+  // 只取最近 maxTurns 个完整回合（从最新往前翻页，遇到更早的一条 user 消息即停）。
+  // 大对话（1.4 万条消息 ~40MB）订阅时全量拉取会阻塞主进程和渲染进程 1s 以上，初始只发尾部。
+  async fetchMessagesTail(sessionId, maxTurns = 12, maxMessages = 2400) {
+    const items = []
+    let cursor = ''
+    for (let page = 0; page < 100; page += 1) {
+      const query = cursor ? { limit: 200, cursor } : { order: 'desc', limit: 200 }
+      const payload = await this.request('GET', `/api/session/${encodeURIComponent(sessionId)}/message`, { query, timeout: 20000 })
+      const batch = Array.isArray(payload?.data) ? payload.data : []
+      let cut = items.length + batch.length > maxMessages ? Math.max(0, maxMessages - items.length) : -1
+      let users = 0
+      for (let index = 0; index < batch.length && (cut < 0 || index < cut); index += 1) {
+        if (batch[index]?.type !== 'user') continue
+        users += 1
+        if (users > maxTurns) { cut = index; break }
+      }
+      if (cut >= 0) {
+        items.push(...batch.slice(0, cut))
+        break
+      }
+      items.push(...batch)
+      cursor = payload?.cursor?.next || ''
+      if (!cursor) break
+    }
+    items.reverse()
+    return items
+  }
+
   async ensureCachedMedia(fileId, base64, mime, name) {
     const key = String(fileId)
     if (this.mediaFiles.has(key)) return this.mediaFiles.get(key)
@@ -2575,11 +2621,18 @@ class OpenCodeKernelService {
     return turns
   }
 
+  // pageSize / tail：只取最近 N 个回合（尾部的 ordinal 从 1 重新编号，只用于排序；
+  // 历史/实时消息去重按 metadata.turnId，不依赖 ordinal）。不传则保持全量。
   async getTurns(sessionId, options = {}) {
     const target = this.resolveTarget(sessionId, options.agentId)
-    const messages = await this.fetchMessages(target)
+    const limit = Number(options.pageSize)
+    const tail = options.tail === true || (Number.isInteger(limit) && limit > 0)
+    const messages = tail
+      ? await this.fetchMessagesTail(target, Number.isInteger(limit) && limit > 0 ? Math.min(limit, 100) : 12)
+      : await this.fetchMessages(target)
     let turns = await this.convertMessagesToTurns(messages, { sessionId: target })
-    if (Number.isInteger(options.beforeOrdinal)) {
+    if (tail && turns.length && !(turns[0].items || []).some(item => item.type === 'user_message')) turns = turns.slice(1)
+    if (!tail && Number.isInteger(options.beforeOrdinal)) {
       turns = turns.filter(turn => Number(turn.ordinal) < Number(options.beforeOrdinal))
     }
     return { turns }
@@ -3350,7 +3403,7 @@ class OpenCodeKernelService {
   async emitInitialState(sessionId, agentIds) {
     for (const agentId of agentIds) {
       try {
-        const data = await this.getTurns(sessionId, { agentId })
+        const data = await this.getTurns(sessionId, { agentId: agentId === 'main' ? 'main' : agentId, pageSize: 12 })
         this.emitFor(sessionId, { type: 'turns', turn_id: '', turns: data.turns || [], ...(agentId !== 'main' ? { agent_id: agentId } : {}) })
         if (agentId !== 'main') {
           const side = await this.getSession(agentId).catch(() => null)

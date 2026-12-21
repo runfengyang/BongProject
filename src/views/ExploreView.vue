@@ -397,11 +397,20 @@ onBeforeUnmount(() => {
 
     <dialog ref="failDialog" class="bm-modal bp-dialog bp-explore-dialog" aria-labelledby="explore-fail-title">
       <form @submit.prevent="confirmFail">
-        <header class="bm-modal-header"><h2 id="explore-fail-title">标记探索失败</h2></header>
+        <header class="bm-modal-header">
+          <div class="bp-explore-dialog-heading">
+            <span class="bp-explore-dialog-mark" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6M15 9l-6 6"/></svg>
+            </span>
+            <div>
+              <h2 id="explore-fail-title">标记探索失败</h2>
+              <p class="bp-explore-dialog-target">{{ failTarget?.name }}</p>
+            </div>
+          </div>
+        </header>
         <div class="bm-modal-body bp-fields">
-          <p class="bp-explore-dialog-target">{{ failTarget?.name }}</p>
-          <label>失败原因 <select v-model="failReason" class="bm-form-control"><option v-for="reason in REASONS" :key="reason">{{ reason }}</option></select></label>
-          <label>补充说明 <textarea v-model="failNote" class="bm-form-control" rows="3" maxlength="500" placeholder="选填，写清楚结论和复现条件" /></label>
+          <label><span class="bp-explore-dialog-label">失败原因</span><select v-model="failReason" class="bm-form-control"><option v-for="reason in REASONS" :key="reason">{{ reason }}</option></select></label>
+          <label><span class="bp-explore-dialog-label">补充说明 <em>选填</em></span><textarea v-model="failNote" class="bm-form-control" rows="3" maxlength="500" placeholder="写清楚结论和复现条件，方便以后翻回来时快速回忆" /></label>
           <p v-if="error" class="bp-error" role="alert">{{ error }}</p>
         </div>
         <footer class="bm-modal-footer"><button type="button" class="bm-btn bm-btn-ghost" :disabled="pending" @click="failDialog.close()">取消</button><button class="bm-btn bm-btn-primary bp-explore-danger-solid" :disabled="pending">{{ pending ? '保存中…' : '标记失败' }}</button></footer>
@@ -524,7 +533,31 @@ onBeforeUnmount(() => {
 .bp-explore-menu-item.danger:hover { background: color-mix(in srgb, var(--bm-accent-danger) 9%, transparent); }
 .bp-explore-menu-divider { height: 1px; margin: 4px 7px; background: rgb(0 0 0 / .08); }
 @keyframes bp-explore-menu-in { from { opacity: 0; transform: scale(.97) translateY(-3px); } to { opacity: 1; transform: none; } }
-.bp-explore-dialog-target { color: var(--bm-text-primary); font-size: 13px; font-weight: 650; }
+.bp-dialog.bp-explore-dialog { width: min(92vw, 500px); max-width: 500px; padding: 0; overflow: hidden; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 8%, transparent); border-radius: 18px; background: var(--bm-bg-card); box-shadow: 0 24px 64px -12px rgb(15 15 15 / .28), 0 4px 14px rgb(15 15 15 / .06); }
+.bp-explore-dialog::backdrop { background: rgb(15 15 15 / .34); backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); }
+.bp-explore-dialog .bm-modal-header { padding: 20px 22px 12px; border-bottom: 0; }
+.bp-explore-dialog-heading { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.bp-explore-dialog-mark { display: grid; place-items: center; width: 36px; height: 36px; flex: none; border-radius: 11px; background: color-mix(in srgb, var(--bm-accent-danger) 11%, transparent); color: var(--bm-accent-danger); }
+.bp-explore-dialog-mark svg { width: 18px; height: 18px; }
+.bp-explore-dialog-heading h2 { margin: 0; color: var(--bm-text-primary); font: 650 17px/1.3 var(--bm-font-ui); letter-spacing: -.015em; }
+.bp-explore-dialog-target { margin: 3px 0 0; overflow: hidden; color: var(--bm-text-secondary); font-size: 12.5px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
+.bp-explore-dialog .bm-modal-body { padding: 4px 22px 18px; }
+.bp-explore-dialog .bp-fields { gap: 14px; }
+.bp-explore-dialog .bp-fields label { gap: 7px; color: var(--bm-text-secondary); font: 500 12.5px var(--bm-font-ui); }
+.bp-explore-dialog-label { display: inline-flex; align-items: baseline; gap: 5px; }
+.bp-explore-dialog-label em { color: var(--bm-text-tertiary); font-size: 11px; font-style: normal; font-weight: 400; }
+.bp-explore-dialog .bm-form-control { width: 100%; min-height: 40px; padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 12%, transparent); border-radius: 10px; background: var(--bm-bg-card); color: var(--bm-text-primary); font: 400 13px/1.5 var(--bm-font-ui); font-weight: 400; box-shadow: none; transition: border-color 140ms ease, box-shadow 140ms ease; }
+.bp-explore-dialog .bm-form-control::placeholder { color: var(--bm-text-tertiary); }
+.bp-explore-dialog .bm-form-control:focus { outline: none; border-color: color-mix(in srgb, var(--bm-text-primary) 26%, transparent); box-shadow: 0 0 0 3px rgb(13 13 13 / .06); }
+.bp-explore-dialog textarea.bm-form-control { min-height: 92px; resize: vertical; }
+.bp-explore-dialog select.bm-form-control { appearance: none; padding-right: 34px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2385847e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; }
+.bp-explore-dialog .bm-modal-footer { gap: 8px; padding: 0 22px 20px; border-top: 0; }
+.bp-explore-dialog .bm-btn { min-height: 38px; padding: 0 17px; border: 0; border-radius: 999px; font: 500 13px var(--bm-font-ui); white-space: nowrap; }
+.bp-explore-dialog .bm-btn-ghost { background: transparent; color: var(--bm-text-secondary); }
+.bp-explore-dialog .bm-btn-ghost:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.bp-explore-dialog .bp-explore-danger-solid { background: var(--bm-accent-danger) !important; border-color: transparent !important; color: #fff; box-shadow: 0 4px 12px -4px color-mix(in srgb, var(--bm-accent-danger) 55%, transparent); }
+.bp-explore-dialog .bp-explore-danger-solid:hover:not(:disabled) { filter: brightness(.94); }
+.bp-explore-dialog .bm-btn:disabled { opacity: .5; }
 @media (max-width: 1120px) { .bp-explore-table th:nth-child(4), .bp-explore-table td:nth-child(4), .bp-explore-table th:nth-child(5), .bp-explore-table td:nth-child(5) { display: none; } .bp-explore-table th:nth-child(1) { width: 24%; } .bp-explore-table th:nth-child(2) { width: 30%; } }
 @media (max-width: 820px) { .bp-explore-stats { grid-template-columns: 1fr 1fr; } .bp-explore-table th:nth-child(6), .bp-explore-table td:nth-child(6) { display: none; } }
 .bp-explore-embedded { width: 100%; }

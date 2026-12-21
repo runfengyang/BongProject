@@ -889,13 +889,37 @@ class ChatService {
       .get(String(sessionId || ''), projectId) || null
   }
 
-  getSession(projectId, sessionId) {
+  getSession(projectId, sessionId, options = {}) {
     const session = this.db.prepare('SELECT * FROM chat_sessions WHERE id = ? AND project_id = ? AND parser_version = ?')
       .get(String(sessionId), projectId, CHAT_PARSER_VERSION)
     if (!session) throw new Error('没有找到这条对话，请刷新会话索引')
-    const messages = this.db.prepare('SELECT seq, role, content, created_at, tool_name, metadata_json FROM chat_messages WHERE session_id = ? ORDER BY seq').all(session.id)
+    const requested = Number(options.limit) || 0
+    const limit = requested > 0 ? Math.min(5000, requested) : 0
+    if (!limit) {
+      const messages = this.db.prepare('SELECT seq, role, content, created_at, tool_name, metadata_json FROM chat_messages WHERE session_id = ? ORDER BY seq').all(session.id)
+        .map(({ metadata_json, ...message }) => ({ ...message, metadata: parseMetadata(metadata_json) }))
+      return { ...session, title: session.custom_title || session.title, messages }
+    }
+    // 大对话只取尾部 N 条（1.4 万条消息 ~35MB IPC，切换会话会卡 1s 以上）；更早的由 chat:sessionBefore 按需加载。
+    const total = Number(this.db.prepare('SELECT COUNT(*) AS count FROM chat_messages WHERE session_id = ?').get(session.id)?.count) || 0
+    const messages = this.db.prepare('SELECT seq, role, content, created_at, tool_name, metadata_json FROM chat_messages WHERE session_id = ? ORDER BY seq DESC LIMIT ?').all(session.id, limit)
+      .reverse()
       .map(({ metadata_json, ...message }) => ({ ...message, metadata: parseMetadata(metadata_json) }))
-    return { ...session, title: session.custom_title || session.title, messages }
+    return { ...session, title: session.custom_title || session.title, messages, total_messages: total, hidden_earlier: Math.max(0, total - messages.length) }
+  }
+
+  getSessionBefore(projectId, sessionId, beforeSeq, limit = 600) {
+    const session = this.db.prepare('SELECT id FROM chat_sessions WHERE id = ? AND project_id = ? AND parser_version = ?')
+      .get(String(sessionId), projectId, CHAT_PARSER_VERSION)
+    if (!session) throw new Error('没有找到这条对话，请刷新会话索引')
+    const before = Number(beforeSeq)
+    if (!Number.isFinite(before)) return { messages: [], hidden_earlier: 0 }
+    const count = Math.max(1, Math.min(2000, Number(limit) || 600))
+    const rows = this.db.prepare('SELECT seq, role, content, created_at, tool_name, metadata_json FROM chat_messages WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?').all(session.id, before, count)
+      .reverse()
+      .map(({ metadata_json, ...message }) => ({ ...message, metadata: parseMetadata(metadata_json) }))
+    const remaining = Number(this.db.prepare('SELECT COUNT(*) AS count FROM chat_messages WHERE session_id = ? AND seq < ?').get(session.id, rows.length ? rows[0].seq : before)?.count) || 0
+    return { messages: rows, hidden_earlier: remaining }
   }
 
   cascadeArchive(projectId, ids, archived) {

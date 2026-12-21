@@ -317,7 +317,8 @@ const electronAPI = {
     return () => ipcRenderer.removeListener('chat:index', listener)
   },
   listChats: (projectId, query) => ipcRenderer.invoke('chat:sessions', projectId, query),
-  getChat: (projectId, sessionId) => ipcRenderer.invoke('chat:session', projectId, sessionId),
+  getChat: (projectId, sessionId, options) => ipcRenderer.invoke('chat:session', projectId, sessionId, options || {}),
+  getChatBefore: (projectId, sessionId, beforeSeq, limit) => ipcRenderer.invoke('chat:sessionBefore', projectId, sessionId, beforeSeq, limit),
   chatTokenUsage: projectId => ipcRenderer.invoke('chat:tokenUsage', projectId),
   chatTokenTodayTotal: () => ipcRenderer.invoke('chat:tokenTodayTotal'),
   readQuotas: () => ipcRenderer.invoke('quota:read'),
@@ -326,6 +327,7 @@ const electronAPI = {
   updateChat: (projectId, sessionId, changes) => ipcRenderer.invoke('chat:update', projectId, sessionId, changes),
   updateChats: (projectId, sessionIds, changes) => ipcRenderer.invoke('chat:updateMany', projectId, sessionIds, changes),
   copyChatPath: (projectId, sessionId) => ipcRenderer.invoke('chat:copyPath', projectId, sessionId),
+  copyChatAddress: (projectId, sessionId) => ipcRenderer.invoke('chat:copyAddress', projectId, sessionId),
   revealChat: (projectId, sessionId) => ipcRenderer.invoke('chat:reveal', projectId, sessionId),
   exportChat: (projectId, sessionId) => ipcRenderer.invoke('chat:export', projectId, sessionId),
   resolveChatFile: (projectId, sessionId, href) => ipcRenderer.invoke('chat:file', projectId, sessionId, href),
@@ -487,6 +489,11 @@ const electronAPI = {
     const listener = (_event, pos) => callback(pos || {})
     ipcRenderer.on('app:nav-float-menu', listener)
     return () => ipcRenderer.removeListener('app:nav-float-menu', listener)
+  },
+  onOpenDeepLink: callback => {
+    const listener = (_event, payload) => callback(payload || {})
+    ipcRenderer.on('app:open-deep-link', listener)
+    return () => ipcRenderer.removeListener('app:open-deep-link', listener)
   },
   onNavFloatAction: callback => {
     const listener = (_event, payload) => callback(payload || {})
