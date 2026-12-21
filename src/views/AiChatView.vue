@@ -740,14 +740,29 @@ function jumpBarStyle(index) {
   if (distance > 3) return undefined
   return { width: `${[22, 18, 15, 13][distance]}px` }
 }
+function scrollJumpItemIntoView(index) {
+  const panel = jumpPanelRef.value
+  if (!panel || index < 0) return
+  const item = panel.querySelectorAll('.bp-chat-jump-item')[index]
+  if (!item) return
+  const top = item.offsetTop
+  const bottom = top + item.offsetHeight
+  if (top < panel.scrollTop + 6) panel.scrollTop = Math.max(0, top - 8)
+  else if (bottom > panel.scrollTop + panel.clientHeight - 6) panel.scrollTop = bottom - panel.clientHeight + 8
+}
 function openJumpPanel() {
   clearTimeout(jumpCloseTimer)
   if (jumpPanelOpen.value) return
   jumpPanelOpen.value = true
   nextTick(() => {
-    jumpPanelRef.value?.querySelector('.bp-chat-jump-item.is-active')?.scrollIntoView({ block: 'nearest' })
+    const active = jumpMarks.value.findIndex(mark => mark.seq === activeJumpSeq.value)
+    scrollJumpItemIntoView(active >= 0 ? active : 0)
   })
 }
+watch(jumpFocusIndex, index => {
+  if (!jumpPanelOpen.value || index < 0) return
+  nextTick(() => scrollJumpItemIntoView(index))
+})
 function scheduleCloseJumpPanel() {
   clearTimeout(jumpCloseTimer)
   jumpCloseTimer = window.setTimeout(() => {
@@ -1083,6 +1098,7 @@ function canScrollBy(element, deltaY) {
 
 function onThreadWheel(event) {
   if (!event.deltaY || event.ctrlKey) return
+  jumpScrollLockUntil = 0
   cancelRestoreThreadPosition()
   const root = thread.value
   if (!root) return
@@ -1101,12 +1117,14 @@ function updateActiveJump() {
   const element = thread.value
   const marks = jumpMarks.value
   if (!element || !marks.length) return
+  if (Date.now() < jumpScrollLockUntil) return
+  const zoom = Number(chatZoom.value) || 1
   const top = element.getBoundingClientRect().top
   let current = marks[0].seq
   for (const mark of marks) {
     const target = element.querySelector(`[data-jump-seq="${mark.seq}"]`)
     if (!target) continue
-    if (target.getBoundingClientRect().top - top <= 80) current = mark.seq
+    if ((target.getBoundingClientRect().top - top) / zoom <= 80) current = mark.seq
     else break
   }
   activeJumpSeq.value = current
@@ -1116,14 +1134,19 @@ function prefersReducedMotion() {
   return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
 }
 
+let jumpScrollLockUntil = 0
 function jumpToSeq(seq) {
   const element = thread.value
   if (!element) return
   const target = element.querySelector(`[data-jump-seq="${seq}"]`)
   if (!target) return
-  const top = target.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop - 16
-  element.scrollTo({ top: Math.max(0, top), behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+  const zoom = Number(chatZoom.value) || 1
+  const visualOffset = target.getBoundingClientRect().top - element.getBoundingClientRect().top
+  const top = visualOffset / zoom + element.scrollTop - 16
   activeJumpSeq.value = seq
+  jumpScrollLockUntil = Date.now() + (prefersReducedMotion() ? 0 : 700)
+  element.scrollTo({ top: Math.max(0, top), behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+  if (prefersReducedMotion()) updateActiveJump()
 }
 
 const earlierLoading = ref(false)
@@ -3069,9 +3092,9 @@ watch(transcriptRef, (element, previous) => {
         <button type="button" class="bp-chat-notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
       </div>
       <nav v-if="(selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息" @pointerenter="openJumpPanel" @pointerleave="scheduleCloseJumpPanel">
-        <button v-for="(mark, index) in jumpMarks" :key="mark.seq" type="button" class="bp-chat-jump" :class="{ active: mark.seq === activeJumpSeq, 'is-focus': jumpFocusIndex === index }" :style="jumpBarStyle(index)" :aria-label="mark.label || '跳转到消息'" @pointerenter="jumpHoverIndex = index" @click="jumpToSeq(mark.seq)"></button>
+        <button v-for="(mark, index) in jumpMarks" :key="mark.seq" type="button" class="bp-chat-jump" :class="{ active: mark.seq === activeJumpSeq, 'is-focus': jumpFocusIndex === index }" :style="jumpBarStyle(index)" :aria-label="mark.label || '跳转到消息'" @pointerenter="jumpHoverIndex = index; jumpHoverSeq = 0" @click="jumpToSeq(mark.seq)"></button>
         <div v-if="jumpPanelOpen" ref="jumpPanelRef" class="bp-chat-jump-panel" role="menu" aria-label="跳转到消息" @wheel.stop @pointerenter="jumpHoverSeq = 0" @pointerleave="jumpHoverSeq = 0">
-          <button v-for="(mark, index) in jumpMarks" :key="`p-${mark.seq}`" type="button" role="menuitem" class="bp-chat-jump-item" :class="{ 'is-active': mark.seq === activeJumpSeq, 'is-preview': mark.seq === jumpHoverSeq }" :title="mark.label" @pointerenter="jumpHoverSeq = mark.seq" @click="jumpToSeq(mark.seq)">{{ mark.label || '消息' }}</button>
+          <button v-for="(mark, index) in jumpMarks" :key="`p-${mark.seq}`" type="button" role="menuitem" class="bp-chat-jump-item" :class="{ 'is-active': mark.seq === activeJumpSeq, 'is-preview': index === jumpFocusIndex }" :title="mark.label" @pointerenter="jumpHoverSeq = mark.seq" @click="jumpToSeq(mark.seq)">{{ mark.label || '消息' }}</button>
         </div>
       </nav>
       <div class="bp-chat-thread-wrap">
@@ -4698,7 +4721,8 @@ watch(transcriptRef, (element, previous) => {
 .bp-kimi-working-row.is-static { display: none; }
 .bp-chat-jumps { left: 6px; gap: 4px; padding-right: 12px; }
 .bp-chat-jumps::before { content: ''; position: absolute; inset: -14px -16px -14px -10px; }
-.bp-chat-jump { width: 12px; height: 3px; border-radius: 2px; background: rgba(23, 24, 26, .18); transition: width .2s cubic-bezier(.22, 1, .36, 1), background .18s ease; }
+.bp-chat-jump { position: relative; width: 12px; height: 3px; border-radius: 2px; background: rgba(23, 24, 26, .18); transition: width .2s cubic-bezier(.22, 1, .36, 1), background .18s ease; }
+.bp-chat-jump::after { content: ''; position: absolute; left: -8px; right: -8px; top: -3.5px; bottom: -3.5px; }
 .bp-chat-jump:hover, .bp-chat-jump.active, .bp-chat-jump.is-focus { width: 20px; background: var(--ink); }
 .bp-chat-jump span { display: none; }
 .bp-chat-jump-panel { position: absolute; left: 26px; top: 50%; z-index: 6; display: flex; flex-direction: column; gap: 1px; width: min(300px, calc(100vw - 80px)); max-height: min(320px, 46vh); padding: 8px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none !important; -ms-overflow-style: none; border: 1px solid var(--edge); border-radius: 16px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); transform: translateY(-50%); animation: bp-chat-menu-in .16s var(--ease-settle); }
