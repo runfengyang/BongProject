@@ -2105,7 +2105,7 @@ function createWindow() {
   let titlebarHoverArmed = true
   const titlebarHoverTimer = setInterval(() => {
     if (window.isDestroyed()) return
-    if (!window.isVisible() || !window.isFocused() || window.isFullScreen()) {
+    if (!window.isVisible() || window.isMinimized() || !window.isFocused() || window.isFullScreen()) {
       titlebarHoverSince = 0
       titlebarHoverArmed = true
       return

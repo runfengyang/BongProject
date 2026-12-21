@@ -723,11 +723,38 @@ const jumpMarks = computed(() => transcript.value
 const activeJumpSeq = ref(0)
 const jumpPanelOpen = ref(false)
 const jumpPanelRef = ref(null)
+const jumpHoverIndex = ref(-1)
+const jumpHoverSeq = ref(0)
+let jumpCloseTimer = 0
+const jumpFocusIndex = computed(() => {
+  if (jumpHoverSeq.value) {
+    const index = jumpMarks.value.findIndex(mark => mark.seq === jumpHoverSeq.value)
+    if (index >= 0) return index
+  }
+  return jumpHoverIndex.value
+})
+function jumpBarStyle(index) {
+  const focus = jumpFocusIndex.value
+  if (focus < 0) return undefined
+  const distance = Math.abs(index - focus)
+  if (distance > 3) return undefined
+  return { width: `${[22, 18, 15, 13][distance]}px` }
+}
 function openJumpPanel() {
+  clearTimeout(jumpCloseTimer)
+  if (jumpPanelOpen.value) return
   jumpPanelOpen.value = true
   nextTick(() => {
     jumpPanelRef.value?.querySelector('.bp-chat-jump-item.is-active')?.scrollIntoView({ block: 'nearest' })
   })
+}
+function scheduleCloseJumpPanel() {
+  clearTimeout(jumpCloseTimer)
+  jumpCloseTimer = window.setTimeout(() => {
+    jumpPanelOpen.value = false
+    jumpHoverIndex.value = -1
+    jumpHoverSeq.value = 0
+  }, 160)
 }
 const transcriptSwitch = ref(false)
 const listSwitch = ref(false)
@@ -1741,6 +1768,10 @@ function onDocumentPointerDown(event) {
   if (fileMenu.value.visible && !(event.target instanceof Element && event.target.closest('.bp-chat-file-menu'))) closeFileMenu()
   if (headMenu.value.visible && !(event.target instanceof Element && event.target.closest('.bp-chat-head-menu'))) closeHeadMenu()
   if (quickSwitchOpen.value && !(event.target instanceof Element && (event.target.closest('.bp-chat-quick-switch') || event.target.closest('.bp-chat-head-title')))) closeQuickSwitch()
+  if (selectedIds.value.length > 1 && !(event.target instanceof Element && event.target.closest('.bp-chat-row, .bp-chat-menu, .bp-chat-thread-menu'))) {
+    selectedIds.value = selectedId.value ? [selectedId.value] : []
+    selectionAnchorId.value = selectedId.value || ''
+  }
   if (!sessionMenu.value.visible) return
   if (menuPopover.value?.contains(event.target) || menuTrigger?.contains(event.target)) return
   closeSessionMenu(false)
@@ -2830,6 +2861,7 @@ onBeforeUnmount(() => {
   offChatIndex?.()
   offChatIndex = null
   if (!activeChatViews.size) kimi.closeSession()
+  clearTimeout(jumpCloseTimer)
   cancelAnimationFrame(jumpFrame)
   if (selectionRaf) { cancelAnimationFrame(selectionRaf); selectionRaf = 0 }
 })
@@ -3036,10 +3068,10 @@ watch(transcriptRef, (element, previous) => {
         <span>{{ notice }}</span>
         <button type="button" class="bp-chat-notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
       </div>
-      <nav v-if="(selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息" @mouseenter="openJumpPanel" @mouseleave="jumpPanelOpen = false">
-        <button v-for="mark in jumpMarks" :key="mark.seq" type="button" class="bp-chat-jump" :class="{ active: mark.seq === activeJumpSeq }" :aria-label="mark.label || '跳转到消息'" @click="jumpToSeq(mark.seq)"></button>
-        <div v-if="jumpPanelOpen" ref="jumpPanelRef" class="bp-chat-jump-panel" role="menu" aria-label="跳转到消息" @wheel.stop>
-          <button v-for="mark in jumpMarks" :key="`p-${mark.seq}`" type="button" role="menuitem" class="bp-chat-jump-item" :class="{ 'is-active': mark.seq === activeJumpSeq }" :title="mark.label" @click="jumpToSeq(mark.seq)">{{ mark.label || '消息' }}</button>
+      <nav v-if="(selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息" @pointerenter="openJumpPanel" @pointerleave="scheduleCloseJumpPanel">
+        <button v-for="(mark, index) in jumpMarks" :key="mark.seq" type="button" class="bp-chat-jump" :class="{ active: mark.seq === activeJumpSeq, 'is-focus': jumpFocusIndex === index }" :style="jumpBarStyle(index)" :aria-label="mark.label || '跳转到消息'" @pointerenter="jumpHoverIndex = index" @click="jumpToSeq(mark.seq)"></button>
+        <div v-if="jumpPanelOpen" ref="jumpPanelRef" class="bp-chat-jump-panel" role="menu" aria-label="跳转到消息" @wheel.stop @pointerenter="jumpHoverSeq = 0" @pointerleave="jumpHoverSeq = 0">
+          <button v-for="(mark, index) in jumpMarks" :key="`p-${mark.seq}`" type="button" role="menuitem" class="bp-chat-jump-item" :class="{ 'is-active': mark.seq === activeJumpSeq, 'is-preview': mark.seq === jumpHoverSeq }" :title="mark.label" @pointerenter="jumpHoverSeq = mark.seq" @click="jumpToSeq(mark.seq)">{{ mark.label || '消息' }}</button>
         </div>
       </nav>
       <div class="bp-chat-thread-wrap">
@@ -3070,7 +3102,10 @@ watch(transcriptRef, (element, previous) => {
                     </div>
                     <div v-if="item.message.metadata.images?.length" class="bp-chat-attachments">
                       <template v-for="(image, index) in item.message.metadata.images" :key="imageKey(item.message, index)">
-                        <img v-if="image.src && !brokenImages[imageKey(item.message, index)]" :src="image.src" :alt="image.name" loading="lazy" @error="markImageBroken(item.message, index)" @click.stop="openImagePreview(image)" @contextmenu.prevent.stop="openImageMenu($event, image)">
+                        <span v-if="image.src && !brokenImages[imageKey(item.message, index)]" class="bp-chat-attachment">
+                          <img :src="image.src" :alt="image.name" loading="lazy" @error="markImageBroken(item.message, index)" @click.stop="openImagePreview(image)" @contextmenu.prevent.stop="openImageMenu($event, image)">
+                          <em class="bp-chat-attachment-index" :aria-label="`第 ${index + 1} 张图片`">{{ index + 1 }}</em>
+                        </span>
                         <span v-else class="bp-chat-attachment-fallback">{{ image.name }}</span>
                       </template>
                     </div>
@@ -4662,14 +4697,17 @@ watch(transcriptRef, (element, previous) => {
 .bp-kimi-working-row { padding: 2px 0 4px; }
 .bp-kimi-working-row.is-static { display: none; }
 .bp-chat-jumps { left: 6px; gap: 4px; padding-right: 12px; }
-.bp-chat-jump { width: 12px; height: 3px; border-radius: 2px; background: rgba(23, 24, 26, .18); transition: width .14s ease, background .14s ease; }
-.bp-chat-jump:hover, .bp-chat-jump.active { width: 20px; background: var(--ink); }
+.bp-chat-jumps::before { content: ''; position: absolute; inset: -14px -16px -14px -10px; }
+.bp-chat-jump { width: 12px; height: 3px; border-radius: 2px; background: rgba(23, 24, 26, .18); transition: width .2s cubic-bezier(.22, 1, .36, 1), background .18s ease; }
+.bp-chat-jump:hover, .bp-chat-jump.active, .bp-chat-jump.is-focus { width: 20px; background: var(--ink); }
 .bp-chat-jump span { display: none; }
-.bp-chat-jump-panel { position: absolute; left: 26px; top: 50%; z-index: 6; display: flex; flex-direction: column; gap: 1px; width: min(300px, calc(100vw - 80px)); max-height: min(440px, 62vh); padding: 8px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; -ms-overflow-style: none; border: 1px solid var(--edge); border-radius: 16px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); transform: translateY(-50%); animation: bp-chat-menu-in .16s var(--ease-settle); }
-.bp-chat-jump-panel::-webkit-scrollbar { display: none; width: 0; height: 0; }
+.bp-chat-jump-panel { position: absolute; left: 26px; top: 50%; z-index: 6; display: flex; flex-direction: column; gap: 1px; width: min(300px, calc(100vw - 80px)); max-height: min(320px, 46vh); padding: 8px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none !important; -ms-overflow-style: none; border: 1px solid var(--edge); border-radius: 16px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); transform: translateY(-50%); animation: bp-chat-menu-in .16s var(--ease-settle); }
+.bp-chat-jump-panel::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
 .bp-chat-jump-item { flex: none; max-width: 100%; padding: 8px 12px; border: 0; border-radius: 9px; background: transparent; color: #6f737a; font-family: var(--font-ui); font-size: 12.5px; line-height: 1.35; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; transition: background .12s ease, color .12s ease; }
-.bp-chat-jump-item:hover { background: rgba(23, 24, 26, .045); color: var(--ink); }
+.bp-chat-jump-item:hover, .bp-chat-jump-item.is-preview { background: rgba(23, 24, 26, .045); color: var(--ink); }
 .bp-chat-jump-item.is-active { background: var(--surface-2, #f2f2f0); color: #2f7cf6; font-weight: 500; }
+.bp-chat-attachment { position: relative; display: block; min-width: 0; }
+.bp-chat-attachment-index { position: absolute; right: 7px; bottom: 7px; display: grid; place-items: center; min-width: 22px; height: 22px; padding: 0 6px; border-radius: 999px; background: rgba(23, 24, 26, .72); color: #fff; font: 600 11.5px/1 var(--font-mono); font-style: normal; letter-spacing: 0; pointer-events: none; box-shadow: 0 2px 6px rgba(23, 24, 26, .25); }
 .bp-chat-latest { bottom: 126px; display: flex; align-items: center; gap: 5px; height: 30px; padding: 0 12px; border: 1px solid var(--edge); border-radius: 999px; background: #fff; color: var(--ink-2); box-shadow: 0 8px 22px -10px rgba(23, 24, 26, .25), 0 1px 2px rgba(23, 24, 26, .03); font-size: 10.5px; font-weight: 500; transform: translateX(-50%); transition: background .14s, border-color .14s, color .14s, transform .2s var(--ease-spring); }
 .bp-chat-latest:hover { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); }
 .bp-chat-latest:active { transform: translateX(-50%) scale(.95); }

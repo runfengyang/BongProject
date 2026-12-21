@@ -778,6 +778,10 @@ function isImageAttachment(item) {
   return Boolean(item) && (item.kind === 'image' || String(item.mediaType || '').startsWith('image/'))
 }
 
+function attachmentImageNumber(index) {
+  return attachments.value.slice(0, index + 1).filter(isImageAttachment).length
+}
+
 function previewAttachment(item) {
   const src = String(item?.previewUrl || '')
   if (!src) return
@@ -1166,6 +1170,7 @@ onBeforeUnmount(() => {
             <img v-if="item.previewUrl" :src="item.previewUrl" :alt="item.name" draggable="false">
             <span v-else class="bp-kimi-attachment-kind">图片</span>
           </button>
+          <em class="bp-kimi-attachment-index" :aria-label="`第 ${attachmentImageNumber(index)} 张图片`">{{ attachmentImageNumber(index) }}</em>
           <span class="bp-kimi-attachment-tools">
             <button type="button" class="bp-kimi-attachment-tool is-mention" :title="`引用 ${item.name}`" :aria-label="`引用 ${item.name}`" @click.stop="mentionAttachment(item)">@</button>
             <button type="button" class="bp-kimi-attachment-tool is-remove" :title="`移除 ${item.name}`" :aria-label="`移除 ${item.name}`" @click.stop="store.removeAttachment(index)">
@@ -1405,6 +1410,7 @@ onBeforeUnmount(() => {
 .bp-kimi-attachment-thumb { display: grid; place-items: center; width: 100%; height: 100%; padding: 0; border: 0; border-radius: inherit; background: transparent; color: var(--bm-text-muted); cursor: zoom-in; }
 .bp-kimi-attachment.is-image .bp-kimi-attachment-thumb img { display: block; width: 100%; height: 100%; border-radius: 0; object-fit: cover; }
 .bp-kimi-attachment.is-image .bp-kimi-attachment-kind { font-size: 10px; }
+.bp-kimi-attachment-index { position: absolute; right: 4px; bottom: 4px; z-index: 2; display: grid; place-items: center; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 999px; background: rgba(23, 24, 26, .72); color: #fff; font: 600 9.5px/1 var(--font-mono, ui-monospace); font-style: normal; pointer-events: none; }
 .bp-kimi-attachment-tools { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 5px; background: rgb(0 0 0 / .34); opacity: 0; pointer-events: none; transition: opacity 120ms ease; }
 .bp-kimi-attachment.is-image:hover .bp-kimi-attachment-tools, .bp-kimi-attachment.is-image:focus-within .bp-kimi-attachment-tools { opacity: 1; }
 .bp-kimi-attachment-tool { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 8px; background: rgb(24 24 24 / .78); color: #fff; font: 600 13px/1 var(--bm-font-data, var(--bm-font-body)); cursor: pointer; transition: background 120ms ease, scale 120ms ease; pointer-events: auto; }

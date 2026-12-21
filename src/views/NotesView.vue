@@ -1727,6 +1727,10 @@ function handleKeydown(event) {
   if (handleZoomKey(event)) return
   if (event.key === 'Escape') {
     closeNoteContextMenu()
+    if (selectedNoteIds.value.length > 1) {
+      selectedNoteIds.value = []
+      noteSelectionAnchorId.value = ''
+    }
     if (showCategoryManager.value) closeCategoryManager()
     return
   }
@@ -1738,6 +1742,10 @@ function handleKeydown(event) {
 function handleDocumentClick(event) {
   if (noteContextMenu.value.visible && !event.target?.closest?.('.note-context-menu')) {
     closeNoteContextMenu()
+  }
+  if (selectedNoteIds.value.length && !event.target?.closest?.('.note-item') && !event.target?.closest?.('.note-context-menu')) {
+    selectedNoteIds.value = []
+    noteSelectionAnchorId.value = ''
   }
 }
 function handleContextMenuDismiss(event) {
@@ -2755,6 +2763,8 @@ textarea {
   padding: 10px 11px;
   border-radius: var(--np-r-inner);
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
   transition: background 150ms ease, opacity 220ms ease;
 }
 

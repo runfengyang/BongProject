@@ -32,12 +32,28 @@ class NavFloatWindow {
     this.ratio = this.readRatio()
     this.state = { visible: false, running: false, accent: '#2e6e8e', errorCount: 0, doneCount: 0, active: false, title: '' }
     this.handlers = null
+    this.mainMinimized = false
     this.layoutListener = () => this.layout()
+    this.minimizeListener = () => {
+      this.mainMinimized = true
+      this.closeMenu()
+      const win = this.win
+      if (win && !win.isDestroyed() && win.isVisible()) win.hide()
+    }
+    this.restoreListener = () => {
+      this.mainMinimized = false
+      const main = this.mainWindow
+      if (!main || main.isDestroyed()) return
+      this.layout()
+      const win = this.win
+      if (this.state.visible && win && !win.isDestroyed() && this.loaded && !win.isVisible()) win.showInactive()
+    }
     mainWindow.on('resize', this.layoutListener)
     mainWindow.on('move', this.layoutListener)
     mainWindow.on('enter-full-screen', this.layoutListener)
     mainWindow.on('leave-full-screen', this.layoutListener)
-    mainWindow.on('restore', this.layoutListener)
+    mainWindow.on('minimize', this.minimizeListener)
+    mainWindow.on('restore', this.restoreListener)
     mainWindow.on('show', this.layoutListener)
     mainWindow.on('closed', () => this.destroy())
     this.registerIpc()
@@ -126,7 +142,7 @@ class NavFloatWindow {
   openMenu(size) {
     const win = this.win
     const main = this.mainWindow
-    if (!win || win.isDestroyed() || !main || main.isDestroyed() || !this.loaded) return
+    if (!win || win.isDestroyed() || !main || main.isDestroyed() || !this.loaded || this.mainMinimized) return
     const menuWidth = Math.max(80, Math.round(Number(size?.width) || 128))
     const menuHeight = Math.max(24, Math.round(Number(size?.height) || 40))
     if (!this.menuOpen) this.buttonBounds = { ...win.getBounds() }
@@ -279,6 +295,7 @@ class NavFloatWindow {
     const win = this.win
     const main = this.mainWindow
     if (!win || win.isDestroyed() || !main || main.isDestroyed()) return
+    if (this.mainMinimized || main.isMinimized()) return
     if (this.menuOpen) { this.closeMenu(); return }
     const content = main.getContentBounds()
     const { width, height } = this.size
@@ -304,7 +321,9 @@ class NavFloatWindow {
   }
 
   show() {
-    if (!this.state.visible) return
+    if (!this.state.visible || this.mainMinimized) return
+    const main = this.mainWindow
+    if (main && !main.isDestroyed() && main.isMinimized()) return
     const win = this.ensureWindow()
     if (!win || !this.loaded) return
     if (this.menuOpen) return
@@ -325,7 +344,7 @@ class NavFloatWindow {
     this.state = next
     if (next.visible) {
       if (!this.win || this.win.isDestroyed()) this.ensureWindow()
-      if (this.loaded) this.show()
+      if (this.loaded && !this.mainMinimized) this.show()
     } else if (this.win && !this.win.isDestroyed() && this.win.isVisible()) {
       this.closeMenu()
       this.win.hide()
@@ -341,7 +360,8 @@ class NavFloatWindow {
       main.removeListener('move', this.layoutListener)
       main.removeListener('enter-full-screen', this.layoutListener)
       main.removeListener('leave-full-screen', this.layoutListener)
-      main.removeListener('restore', this.layoutListener)
+      main.removeListener('minimize', this.minimizeListener)
+      main.removeListener('restore', this.restoreListener)
       main.removeListener('show', this.layoutListener)
     }
     if (this.handlers) {
