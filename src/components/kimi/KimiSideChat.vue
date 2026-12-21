@@ -25,10 +25,8 @@ const composerInput = ref(null)
 const stickToBottom = ref(true)
 const localError = ref('')
 const sending = ref(false)
-const SIDE_RAIL_KEY = 'bongproject:side-rail-expanded'
-const railExpanded = ref((() => {
-  try { return localStorage.getItem(SIDE_RAIL_KEY) === '1' } catch { return false }
-})())
+// 侧边对话小侧栏每次打开都默认收起，手动展开只在本次面板打开期间生效
+const railExpanded = ref(false)
 const historyMenu = ref({ visible: false, x: 0, y: 0, entry: null })
 const editingHistory = ref({ id: '', label: '' })
 const copiedKey = ref('')
@@ -263,7 +261,6 @@ function compactSummary(message) {
 
 function toggleRail() {
   railExpanded.value = !railExpanded.value
-  try { localStorage.setItem(SIDE_RAIL_KEY, railExpanded.value ? '1' : '0') } catch { /* ignore */ }
   if (!railExpanded.value) closeHistoryMenu()
 }
 
