@@ -2493,6 +2493,7 @@ class OpenCodeKernelService {
     const turns = []
     let current = null
     let ordinal = 0
+    let lastContextTokens = 0
     const ensureTurn = message => {
       if (current) return current
       const id = String(message?.id || `pre_${options.sessionId || 'session'}`)
@@ -2539,6 +2540,10 @@ class OpenCodeKernelService {
         const turn = ensureTurn(message)
         const created = Number(message.time?.created) || turn.started_at || Date.now()
         const content = Array.isArray(message.content) ? message.content : []
+        if (message.tokens && typeof message.tokens === 'object') {
+          const used = (Number(message.tokens.input) || 0) + (Number(message.tokens.cache?.read) || 0) + (Number(message.tokens.cache?.write) || 0)
+          if (used > 0) lastContextTokens = used
+        }
         // 实时事件里的 item_id 用同类型序号（text/reasoning 各自从 0 计数），历史转换必须用同一套编号，
         // 否则订阅中途刷新时同一段话会以 index 编号和 ordinal 编号各出现一次（重复语句）。
         const typeOrdinals = { text: 0, reasoning: 0 }
@@ -2610,12 +2615,15 @@ class OpenCodeKernelService {
       if (message.type === 'compaction') {
         const turn = ensureTurn(message)
         if (message.status === 'completed' && message.summary) {
+          const compactTokens = message.tokens && typeof message.tokens === 'object' ? message.tokens : {}
+          const promptTokens = (Number(compactTokens.input) || 0) + (Number(compactTokens.cache?.read) || 0) + (Number(compactTokens.cache?.write) || 0)
           turn.items.push({
             item_id: String(message.id),
             type: 'system',
             summary: String(message.summary),
-            tokens_before: Number(message.tokens?.input) || 0,
-            tokens_after: Number(message.tokens?.output) || 0,
+            tokens_before: lastContextTokens || promptTokens,
+            tokens_after: Number(compactTokens.output) || 0,
+            compaction_reason: String(message.reason || ''),
             compacted_count: 0,
             created_at: Number(message.time?.created) || null
           })
@@ -2752,7 +2760,7 @@ class OpenCodeKernelService {
             }
           })
         } else if (item.type === 'system' && item.summary) {
-          messages.push({ role: 'compaction', content: String(item.summary), createdAt: created, metadata: { turnId: turn.turn_id, tokensBefore: Number(item.tokens_before) || 0, tokensAfter: Number(item.tokens_after) || 0, compactedCount: Number(item.compacted_count) || 0 } })
+          messages.push({ role: 'compaction', content: String(item.summary), createdAt: created, metadata: { turnId: turn.turn_id, tokensBefore: Number(item.tokens_before) || 0, tokensAfter: Number(item.tokens_after) || 0, compactionReason: String(item.compaction_reason || ''), compactedCount: Number(item.compacted_count) || 0 } })
         }
       }
       if (turn.error?.message) {
@@ -3280,6 +3288,8 @@ class OpenCodeKernelService {
       return { tokens: { used, max }, groups: [] }
     }
     const limit = Number(usage.window?.limit) || 0
+    const trigger = Number(usage.window?.compactionTrigger) || 0
+    const reserve = Number(usage.window?.reserve) || 0
     const used = Number(usage.estimatedTotal ?? usage.window?.measured) || 0
     const buckets = Array.isArray(usage.buckets) ? usage.buckets : []
     const roleMap = { system: 'system', tools: 'definition', definition: 'definition', baseline: 'system', skills: 'skill', cm_catalog: 'definition', chat: 'user', user: 'user', assistant: 'assistant', messages: 'user', prompt: 'system', other: 'unknown' }
@@ -3289,7 +3299,7 @@ class OpenCodeKernelService {
       tokens: Number(bucket.tokens) || 0
     }))
     return {
-      tokens: { used, max: limit },
+      tokens: { used, max: limit, trigger, reserve },
       compaction: { count: Number(usage.compactionCount) || 0, compacted: Boolean(usage.compacted) },
       groups
     }

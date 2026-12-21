@@ -909,7 +909,7 @@ onBeforeUnmount(() => {
           <details v-else-if="item.type === 'compaction'" class="bp-side-compaction" @toggle="onGroupToggle(item, $event)">
             <summary>
               <span class="bp-side-compaction-copy">
-                <span class="bp-side-compaction-title">已自动压缩上下文</span>
+                <span class="bp-side-compaction-title">{{ item.message.metadata?.compactionReason === 'manual' ? '已手动压缩上下文' : '已自动压缩上下文' }}</span>
                 <span v-if="compactSummary(item.message)" class="bp-side-compaction-meta">{{ compactSummary(item.message) }}</span>
               </span>
               <svg class="bp-side-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m9 6 6 6-6 6"/></svg>

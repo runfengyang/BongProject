@@ -213,6 +213,7 @@ export function turnsToMessages(turns = []) {
             ...turnMetadata,
             tokensBefore: Number(item.tokens_before) || 0,
             tokensAfter: Number(item.tokens_after) || 0,
+            compactionReason: String(item.compaction_reason || ''),
             compactedCount: Number(item.compacted_count) || 0
           }
         })

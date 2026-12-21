@@ -3208,7 +3208,7 @@ watch(transcriptRef, (element, previous) => {
               <details v-else-if="item.type === 'compaction'" class="bp-chat-msg bp-chat-compaction" @toggle="onGroupToggle(item, $event)">
                 <summary>
                   <span class="bp-chat-compaction-copy">
-                    <span class="bp-chat-compaction-title">已自动压缩上下文</span>
+                    <span class="bp-chat-compaction-title">{{ item.message.metadata?.compactionReason === 'manual' ? '已手动压缩上下文' : '已自动压缩上下文' }}</span>
                     <span v-if="compactSummary(item.message)" class="bp-chat-compaction-meta">{{ compactSummary(item.message) }}</span>
                   </span>
                   <svg class="bp-chat-activity-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m9 6 6 6-6 6"/></svg>

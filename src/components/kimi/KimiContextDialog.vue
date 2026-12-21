@@ -67,9 +67,15 @@ const percentText = computed(() => {
   if (value < 10) return value.toFixed(1).replace(/\.0$/, '')
   return String(Math.round(value))
 })
-const reserved = computed(() => (max.value > RESERVED_TOKENS ? RESERVED_TOKENS : 0))
+const kernelReserve = computed(() => {
+  const value = Number(summary.value?.tokens?.reserve)
+  return Number.isFinite(value) && value > 0 ? value : 0
+})
+const reserved = computed(() => kernelReserve.value || (max.value > RESERVED_TOKENS ? RESERVED_TOKENS : 0))
 const kernelThresholdPct = computed(() => {
   if (max.value <= 0) return AUTO_COMPACT_RATIO * 100
+  const trigger = Number(summary.value?.tokens?.trigger)
+  if (Number.isFinite(trigger) && trigger > 0) return Math.min(100, (trigger / max.value) * 100)
   const ratioLimit = max.value * AUTO_COMPACT_RATIO
   const reservedLimit = reserved.value > 0 ? max.value - reserved.value : max.value
   return (Math.min(ratioLimit, reservedLimit) / max.value) * 100
