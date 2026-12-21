@@ -48,6 +48,7 @@ impl Db {
 
     pub fn init(&self) -> Result<()> {
         let conn = self.open()?;
+        conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -131072;")?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         crate::core::library::ensure_search_index(&conn)?;
@@ -417,6 +418,10 @@ CREATE INDEX IF NOT EXISTS library_journal ON library_papers(journal_code);
 CREATE INDEX IF NOT EXISTS library_year ON library_papers(year);
 CREATE INDEX IF NOT EXISTS library_title_key ON library_papers(title_key);
 CREATE INDEX IF NOT EXISTS library_doi ON library_papers(doi);
+CREATE INDEX IF NOT EXISTS library_open_access ON library_papers(open_access);
+CREATE INDEX IF NOT EXISTS library_sort_newest ON library_papers((year IS NULL), year DESC, title COLLATE NOCASE, journal_code, field, open_access);
+CREATE INDEX IF NOT EXISTS library_sort_oldest ON library_papers((year IS NULL), year ASC, title COLLATE NOCASE, journal_code, field, open_access);
+CREATE INDEX IF NOT EXISTS library_sort_title ON library_papers(title COLLATE NOCASE, journal_code, field, open_access);
 
 CREATE TABLE IF NOT EXISTS library_paper_authors (
   paper_id TEXT NOT NULL,

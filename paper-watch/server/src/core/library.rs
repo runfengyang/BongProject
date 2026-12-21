@@ -2,6 +2,7 @@ use crate::core::db::{get_meta, set_meta, Db};
 use crate::core::journals::{journal_field, journal_issn};
 use crate::core::text::{name_key, now_iso, title_key};
 use anyhow::{bail, Context, Result};
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1232,7 +1233,215 @@ fn where_clause(filter: &LibraryFilter, fts_active: bool) -> (String, Vec<Box<dy
 pub fn list(conn: &Connection, filter: &LibraryFilter) -> Result<LibraryPage> {
     let page = filter.page.unwrap_or(1).max(1);
     let page_size = filter.page_size.unwrap_or(50).clamp(1, 200);
+    let query_text = filter
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|query| !query.is_empty());
+    let rr_scope = filter.rr_only.unwrap_or(false) || filter.scope.as_deref() == Some("rr");
+    if rr_scope || query_text.is_some() {
+        return list_legacy(conn, filter, page, page_size);
+    }
+    list_fast(conn, filter, page, page_size)
+}
 
+fn disabled_journal_codes(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT code FROM journals WHERE enabled = 0")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn push_disabled_filter(
+    sql: &mut String,
+    column: &str,
+    disabled: &[String],
+    args: &mut Vec<SqlValue>,
+) {
+    if disabled.is_empty() {
+        return;
+    }
+    let placeholders = vec!["?"; disabled.len()].join(", ");
+    sql.push_str(&format!(" AND {column} NOT IN ({placeholders})"));
+    for code in disabled {
+        args.push(SqlValue::Text(code.clone()));
+    }
+}
+
+fn list_fast(
+    conn: &Connection,
+    filter: &LibraryFilter,
+    page: i64,
+    page_size: i64,
+) -> Result<LibraryPage> {
+    let disabled = disabled_journal_codes(conn)?;
+    let offset = (page - 1) * page_size;
+    let branch_limit = offset + page_size;
+    let journal = filter
+        .journal
+        .as_ref()
+        .filter(|value| !value.is_empty() && *value != "all");
+    let field = filter
+        .field
+        .as_ref()
+        .filter(|value| !value.is_empty() && *value != "all");
+    let open_access = filter.open_access.unwrap_or(false);
+
+    let mut lib_where = String::from(" WHERE 1 = 1");
+    let mut lib_args: Vec<SqlValue> = Vec::new();
+    push_disabled_filter(&mut lib_where, "lp.journal_code", &disabled, &mut lib_args);
+    if let Some(journal) = journal {
+        lib_where.push_str(" AND lp.journal_code = ?");
+        lib_args.push(SqlValue::Text(journal.clone()));
+    }
+    if let Some(field) = field {
+        lib_where.push_str(" AND lp.field = ?");
+        lib_args.push(SqlValue::Text(field.clone()));
+    }
+    if let Some(year) = filter.year_from {
+        lib_where.push_str(" AND lp.year >= ?");
+        lib_args.push(SqlValue::Integer(year));
+    }
+    if let Some(year) = filter.year_to {
+        lib_where.push_str(" AND lp.year <= ?");
+        lib_args.push(SqlValue::Integer(year));
+    }
+    if open_access {
+        lib_where.push_str(" AND lp.open_access = 1");
+    }
+
+    let include_rr = filter.scope.as_deref() != Some("library")
+        && !open_access
+        && filter.year_from.is_none()
+        && filter.year_to.is_none();
+    let mut rr_where = String::from(" WHERE p.upstream_present = 1");
+    let mut rr_args: Vec<SqlValue> = Vec::new();
+    if include_rr {
+        push_disabled_filter(&mut rr_where, "p.journal", &disabled, &mut rr_args);
+        rr_where.push_str(
+            " AND NOT EXISTS (SELECT 1 FROM library_papers lp2
+               WHERE lp2.title_key = p.title_key AND lp2.journal_code = p.journal)",
+        );
+        if let Some(journal) = journal {
+            rr_where.push_str(" AND p.journal = ?");
+            rr_args.push(SqlValue::Text(journal.clone()));
+        }
+        if let Some(field) = field {
+            rr_where.push_str(" AND p.journal IN (SELECT j.code FROM journals j WHERE j.field = ?)");
+            rr_args.push(SqlValue::Text(field.clone()));
+        }
+    }
+
+    let sort = filter.sort.as_deref();
+    let (lib_order, outer_order) = match sort {
+        Some("oldest") => (
+            "(lp.year IS NULL), lp.year ASC, lp.title COLLATE NOCASE ASC",
+            "(c.year IS NULL), c.year ASC, c.title COLLATE NOCASE ASC",
+        ),
+        Some("title") => ("lp.title COLLATE NOCASE ASC", "c.title COLLATE NOCASE ASC"),
+        _ => (
+            "(lp.year IS NULL), lp.year DESC, lp.title COLLATE NOCASE ASC",
+            "(c.year IS NULL), c.year DESC, c.title COLLATE NOCASE ASC",
+        ),
+    };
+
+    let count_sql = format!("SELECT COUNT(*) FROM library_papers lp{lib_where}");
+    let lib_count: i64 = {
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            lib_args.iter().map(|value| value as &dyn rusqlite::ToSql).collect();
+        conn.query_row(&count_sql, refs.as_slice(), |row| row.get(0))?
+    };
+
+    if include_rr {
+        let count_rr_sql = format!("SELECT COUNT(*) FROM papers p{rr_where}");
+        let rr_count: i64 = {
+            let refs: Vec<&dyn rusqlite::ToSql> =
+                rr_args.iter().map(|value| value as &dyn rusqlite::ToSql).collect();
+            conn.query_row(&count_rr_sql, refs.as_slice(), |row| row.get(0))?
+        };
+        let lib_keys = format!(
+            "SELECT lp.rowid AS rid, lp.year AS year, lp.title AS title
+             FROM library_papers lp{lib_where} ORDER BY {lib_order} LIMIT ?"
+        );
+        let rr_keys = format!(
+            "SELECT p.row_id AS rid, p.title AS title FROM papers p{rr_where} ORDER BY p.title COLLATE NOCASE ASC LIMIT ?"
+        );
+        let keys_sql = format!(
+            "SELECT c.source, c.rid FROM (
+               SELECT 0 AS source, rid, year, title FROM ({lib_keys})
+               UNION ALL
+               SELECT 1 AS source, rid, NULL AS year, title FROM ({rr_keys})
+             ) c ORDER BY {outer_order} LIMIT ? OFFSET ?"
+        );
+        let mut args = lib_args;
+        args.push(SqlValue::Integer(branch_limit));
+        args.extend(rr_args);
+        args.push(SqlValue::Integer(branch_limit));
+        args.push(SqlValue::Integer(page_size));
+        args.push(SqlValue::Integer(offset));
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            args.iter().map(|value| value as &dyn rusqlite::ToSql).collect();
+        let mut stmt = conn.prepare(&keys_sql)?;
+        let keys = stmt
+            .query_map(refs.as_slice(), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut items = Vec::with_capacity(keys.len());
+        let lib_detail_sql = format!("SELECT {ROW_COLUMNS} FROM library_papers lp WHERE lp.rowid = ?");
+        for (source, rid) in keys {
+            if source == 1 {
+                let row = conn.query_row(
+                    "SELECT 'rr:' || p.row_id, p.title, p.authors_json, substr(p.evidence_excerpt, 1, 700),
+                            COALESCE(NULLIF(p.journal_name, ''), p.journal), p.journal, NULL, '', 0, 0, p.status, p.row_id
+                     FROM papers p WHERE p.row_id = ?",
+                    [rid],
+                    row_from_query,
+                )?;
+                items.push(row);
+            } else {
+                let row = conn.query_row(&lib_detail_sql, [rid], row_from_query)?;
+                items.push(row);
+            }
+        }
+        return Ok(LibraryPage {
+            items,
+            total: lib_count + rr_count,
+            page,
+            page_size,
+        });
+    }
+
+    let lib_select = format!(
+        "SELECT lp.id AS id, lp.title AS title, lp.authors_json AS authors_json, substr(lp.abstract, 1, 700) AS abstract,
+                lp.journal AS journal, lp.journal_code AS journal_code, lp.year AS year, lp.doi AS doi,
+                lp.open_access AS open_access, (lp.pdf_path != '') AS has_pdf,
+                (SELECT p.status FROM papers p WHERE p.title_key = lp.title_key AND p.journal = lp.journal_code AND p.upstream_present = 1 ORDER BY p.row_id DESC LIMIT 1) AS rr_status,
+                (SELECT p.row_id FROM papers p WHERE p.title_key = lp.title_key AND p.journal = lp.journal_code AND p.upstream_present = 1 ORDER BY p.row_id DESC LIMIT 1) AS rr_row_id
+         FROM library_papers lp{lib_where} ORDER BY {lib_order} LIMIT ? OFFSET ?"
+    );
+    let mut args = lib_args;
+    args.push(SqlValue::Integer(page_size));
+    args.push(SqlValue::Integer(offset));
+    let refs: Vec<&dyn rusqlite::ToSql> =
+        args.iter().map(|value| value as &dyn rusqlite::ToSql).collect();
+    let mut stmt = conn.prepare(&lib_select)?;
+    let items = stmt
+        .query_map(refs.as_slice(), row_from_query)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(LibraryPage {
+        items,
+        total: lib_count,
+        page,
+        page_size,
+    })
+}
+
+fn list_legacy(
+    conn: &Connection,
+    filter: &LibraryFilter,
+    page: i64,
+    page_size: i64,
+) -> Result<LibraryPage> {
     let fts = filter
         .query
         .as_deref()
@@ -1384,8 +1593,8 @@ pub fn stats(conn: &Connection) -> Result<LibraryStats> {
     let open_access: i64 =
         conn.query_row("SELECT COUNT(*) FROM library_papers WHERE open_access = 1", [], |row| row.get(0))?;
     let rr_linked: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM library_papers lp WHERE EXISTS
-         (SELECT 1 FROM papers p WHERE p.title_key = lp.title_key AND p.journal = lp.journal_code AND p.upstream_present = 1)",
+        "SELECT COUNT(*) FROM (SELECT DISTINCT title_key, journal FROM papers WHERE upstream_present = 1) k
+         JOIN library_papers lp ON lp.title_key = k.title_key AND lp.journal_code = k.journal",
         [],
         |row| row.get(0),
     )?;
