@@ -840,10 +840,13 @@ class ChatService {
   }
 
   needsOpenCodeSync(sourceId, updatedAt) {
-    const row = this.db.prepare('SELECT updated_at, parser_version FROM chat_sessions WHERE id = ?').get(`opencode:${String(sourceId || '')}`)
+    const id = `opencode:${String(sourceId || '')}`
+    const row = this.db.prepare('SELECT updated_at, parser_version FROM chat_sessions WHERE id = ?').get(id)
     if (!row) return true
     if (Number(row.parser_version || 0) !== CHAT_PARSER_VERSION) return true
-    return Number(row.updated_at || 0) !== Number(updatedAt || 0)
+    if (Number(row.updated_at || 0) !== Number(updatedAt || 0)) return true
+    const staleCompaction = this.db.prepare("SELECT 1 AS hit FROM chat_messages WHERE session_id = ? AND role = 'compaction' AND metadata_json NOT LIKE ? LIMIT 1").get(id, '%"compactionReason"%')
+    return Boolean(staleCompaction)
   }
 
   upsertOpenCodeSession(session, messages = [], usageRows = []) {
