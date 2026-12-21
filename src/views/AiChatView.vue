@@ -513,7 +513,7 @@ const windowed = computed(() => {
 })
 const windowedMessages = computed(() => windowed.value.messages)
 const selectedHiddenEarlier = ref(0)
-const hiddenMessageCount = computed(() => windowed.value.hiddenCount + selectedHiddenEarlier.value)
+const hiddenMessageCount = computed(() => draftMode.value ? 0 : windowed.value.hiddenCount + selectedHiddenEarlier.value)
 const transcript = computed(() => buildChatTranscript(windowedMessages.value))
 // 只有“最后一条是助手消息且正在运行”时才在文字末尾画光标；停在工具行上时不画。
 const streamingKey = computed(() => {
@@ -2283,6 +2283,8 @@ async function beginDraft() {
   selectedId.value = ''
   selected.value = null
   selectedIds.value = []
+  selectedHiddenEarlier.value = 0
+  messageWindow.value = MESSAGE_WINDOW
   notice.value = ''
   draftSnapshot.value = null
   await kimi.startDraft({ cwd: root, roots: kimiRoots.value.length ? kimiRoots.value : [root], projectId: props.projectId, owner: draftOwnerId })
