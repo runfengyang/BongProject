@@ -125,7 +125,7 @@ class ScreenshotService {
     // 从托盘/后台触发时不激活本应用：记录当前最近前台应用，交互结束（或取消）后还原，
     // 避免把 BongProject 主窗口唤到最前面；从应用内（侧栏按钮）触发时保持原来的聚焦行为。
     const appWasActive = Boolean(BrowserWindow.getFocusedWindow())
-    const session = { shots: [], windows: [], focusShot: null, composePending: null, closing: false, capture: null, appWasActive, activated: false, prevFrontPromise: null }
+    const session = { shots: [], windows: [], focusShot: null, composePending: null, closing: false, capture: null, captureDone: false, focusRequested: false, appWasActive, activated: false, prevFrontPromise: null }
     if (!appWasActive) session.prevFrontPromise = runFrontAppHelper({ action: 'front' })
     this.session = session
 
@@ -151,8 +151,9 @@ class ScreenshotService {
       return cursor.x >= b.x && cursor.x < b.x + b.width && cursor.y >= b.y && cursor.y < b.y + b.height
     }) || session.shots[0]
 
-    // 先发起冻结屏幕的抓取，再建遮罩窗口：抓到的画面里不会出现遮罩，窗口也能并行创建，
-    // 遮罩先以透明状态立刻显示（直接看到实时桌面），截图到达后再盖上冻结画面。
+    // 先发起冻结屏幕的抓取，再建遮罩窗口：抓到的画面里不会出现遮罩，窗口也能并行创建。
+    // 抓取途中的遮罩只能无焦点显示（showInactive），等帧到齐后再聚焦：抓取进行中若让遮罩
+    // 窗口成为焦点窗口，macOS 的屏幕缩略图会漏掉本应用自己的主窗口（主页面像被隐藏）。
     session.capture = this.captureFrames(session).then(count => {
       if (this.session !== session) return count
       if (!count && !session.shots.some(shot => shot.frameReady)) {
@@ -164,6 +165,14 @@ class ScreenshotService {
       // 抓取完成后才开启内容保护：提前开启会让 desktopCapturer 拿到空画面
       for (const shot of session.shots) {
         try { if (shot.win && !shot.win.isDestroyed()) shot.win.setContentProtection(true) } catch { /* ignore */ }
+      }
+      session.captureDone = true
+      for (const shot of session.shots) {
+        if (shot.shown) this.revealOverlay(session, shot)
+      }
+      if (session.focusRequested && session.focusShot && session.focusShot.win && !session.focusShot.win.isDestroyed()) {
+        if (!session.appWasActive) session.activated = true
+        try { session.focusShot.win.focus() } catch { /* ignore */ }
       }
       return count
     }).catch(() => 0)
@@ -343,21 +352,39 @@ class ScreenshotService {
   onOverlayShown(event) {
     const shot = this.shotForSender(event.sender)
     if (!shot || !this.session || shot.win.isDestroyed()) return
+    const session = this.session
     shot.shown = true
-    if (this.session.appWasActive && this.session.focusShot === shot) {
-      shot.win.show()
-      shot.win.focus()
-      try { shot.win.moveTop() } catch { /* ignore */ }
-    } else {
-      shot.win.showInactive()
+    // 抓取还没完成时只做无焦点显示：抓取途中让遮罩成为焦点窗口会让 macOS 的
+    // 屏幕缩略图漏掉本应用主窗口；帧到齐后再由 revealOverlay 接手聚焦。
+    if (!session.captureDone) {
+      try { shot.win.showInactive() } catch { /* ignore */ }
+      return
     }
+    this.revealOverlay(session, shot)
+  }
+
+  revealOverlay(session, shot) {
+    if (!session || !shot || !shot.win || shot.win.isDestroyed() || session.closing) return
+    if (session.appWasActive && session.focusShot === shot) {
+      try { shot.win.show(); shot.win.focus(); shot.win.moveTop() } catch { /* ignore */ }
+      return
+    }
+    try {
+      if (!shot.win.isVisible()) shot.win.showInactive()
+      shot.win.moveTop()
+    } catch { /* ignore */ }
   }
 
   onOverlayFocus(event) {
     const shot = this.shotForSender(event.sender)
     if (!shot || !this.session || shot.win.isDestroyed()) return
-    this.session.focusShot = shot
-    if (!this.session.appWasActive) this.session.activated = true
+    const session = this.session
+    session.focusShot = shot
+    if (!session.captureDone) {
+      session.focusRequested = true
+      return
+    }
+    if (!session.appWasActive) session.activated = true
     try { shot.win.focus() } catch { /* ignore */ }
   }
 
@@ -374,6 +401,10 @@ class ScreenshotService {
   focusOverlay() {
     const session = this.session
     if (!session) return
+    if (!session.captureDone) {
+      session.focusRequested = true
+      return
+    }
     const target = (session.focusShot && session.focusShot.win && !session.focusShot.win.isDestroyed()) ? session.focusShot.win : session.shots.find(shot => shot.win && !shot.win.isDestroyed())?.win
     if (!target) return
     if (session.appWasActive) {
@@ -488,6 +519,7 @@ class ScreenshotService {
 
   async deliver(image, action = 'both') {
     const session = this.session
+    if (!session) return
     if (!image || image.isEmpty()) {
       await this.finishSession(session)
       return
@@ -497,25 +529,28 @@ class ScreenshotService {
     if (action === 'copy' || action === 'both') {
       try { clipboard.writeImage(image) } catch { /* 剪贴板不可用时仍尝试保存文件 */ }
     }
+    if (action !== 'save' && action !== 'both') {
+      await this.finishSession(session, { notify: { ok: true, action: 'copy', width: size.width, height: size.height } })
+      return
+    }
+    // 遮罩窗口是 screen-saver 层级：先收起遮罩再弹保存面板，否则面板被遮住、看起来像卡死。
+    // 保存位置由用户决定：每次都弹系统保存面板，记住上次选过的文件夹作为下次起点。
+    session.finishing = true
+    this.teardown(session)
+    if (!session.appWasActive) session.activated = true
     let savedPath = ''
-    let saveCanceled = false
-    if (action === 'save' || action === 'both') {
-      // 保存位置由用户决定：每次都弹系统保存面板，记住上次选过的文件夹作为下次起点。
-      if (session && !session.appWasActive) session.activated = true
-      const target = await this.pickSavePath(Boolean(session?.appWasActive))
-      if (target) {
-        try {
-          await fsp.mkdir(path.dirname(target), { recursive: true })
-          await fsp.writeFile(target, png)
-          savedPath = target
-          this.rememberSaveDir(path.dirname(target))
-        } catch { /* 写入失败按未保存处理 */ }
-      } else {
-        saveCanceled = true
-      }
+    let saveFailed = false
+    const target = await this.pickSavePath(Boolean(session.appWasActive))
+    if (target) {
+      try {
+        await fsp.mkdir(path.dirname(target), { recursive: true })
+        await fsp.writeFile(target, png)
+        savedPath = target
+        this.rememberSaveDir(path.dirname(target))
+      } catch { saveFailed = true }
     }
     if (action === 'save' && !savedPath) {
-      await this.finishSession(session, saveCanceled ? {} : { notify: { ok: false, error: '无法保存截图文件' } })
+      await this.finishSession(session, saveFailed ? { notify: { ok: false, error: '无法保存截图文件' } } : {})
       return
     }
     const notify = savedPath
@@ -567,11 +602,13 @@ class ScreenshotService {
     this.finishSession(session).catch(() => { /* ignore */ })
   }
 
-  // 后台（托盘）触发时的收尾：先把最前面的应用还给用户，再收起遮罩；
+  // 后台（托盘）触发时的收尾：先把最前面的应用还给用户，再确认遮罩已收起；
   // 应用内触发时维持原行为——把主窗口重新聚焦。
   async finishSession(session, options = {}) {
-    if (!session || session.closing || session.finishing) return
+    if (!session || session.done) return
+    session.done = true
     session.finishing = true
+    this.teardown(session)
     if (!session.appWasActive && session.activated) {
       try {
         const prev = await session.prevFrontPromise
@@ -580,17 +617,14 @@ class ScreenshotService {
         }
       } catch { /* 恢复失败时保持现状 */ }
     }
-    if (this.session !== session) return
-    this.endSession()
     if (session.appWasActive) this.focusMainWindow()
     if (options.notify) this.notify(options.notify)
   }
 
-  endSession() {
-    const session = this.session
+  teardown(session) {
     if (!session) return
     session.closing = true
-    this.session = null
+    if (this.session === session) this.session = null
     if (session.composePending) {
       clearTimeout(session.composePending.timer)
       session.composePending.reject(new Error('已取消'))
@@ -601,6 +635,10 @@ class ScreenshotService {
         if (shot.win && !shot.win.isDestroyed()) shot.win.destroy()
       } catch { /* ignore */ }
     }
+  }
+
+  endSession() {
+    this.teardown(this.session)
   }
 
   focusMainWindow() {

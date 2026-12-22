@@ -1417,9 +1417,10 @@
           rx = left >= 4 ? left : clamp(localSel.x + localSel.width - rw, 4, Math.max(4, W - rw - 4))
         }
         let ry = clamp(localSel.y, 4, Math.max(4, H - rh - 4))
+        // 选区高度小于右侧工具栏时，工具栏仍贴在选区右侧；和底部工具栏重叠时往上让，不要跳到下面去。
         if (rx < bx + bw && rx + rw > bx && ry < by + totalH && ry + rh > by) {
-          const below = by + totalH + 8
-          if (below + rh <= H - 4) ry = below
+          const above = by - rh - 8
+          if (above >= 4) ry = above
         }
         right.style.left = `${rx}px`
         right.style.top = `${ry}px`
