@@ -2188,6 +2188,10 @@ onUnmounted(() => {
   --np-edge: rgba(23, 24, 26, 0.08);
   --np-edge-strong: rgba(23, 24, 26, 0.14);
   --np-line-soft: rgba(23, 24, 26, 0.055);
+  --np-primary-bg: color-mix(in srgb, var(--bm-accent-blue) 18%, #fff);
+  --np-primary-bg-hover: color-mix(in srgb, var(--bm-accent-blue) 28%, #fff);
+  --np-primary-text: color-mix(in srgb, var(--bm-accent-blue) 46%, #17181a);
+  --np-primary-border: color-mix(in srgb, var(--bm-accent-blue) 26%, transparent);
   --np-ok: #15803d;
   --np-ok-soft: #e9f5ee;
   --np-ember: #b8431c;
@@ -2429,8 +2433,8 @@ textarea {
   align-items: center;
   justify-content: center;
   padding: 0;
-  background: var(--np-ink);
-  color: #fff;
+  background: var(--np-primary-bg);
+  color: var(--np-primary-text);
   border: 0;
   border-radius: var(--np-r-pill);
   cursor: pointer;
@@ -2452,8 +2456,8 @@ textarea {
 }
 
 .btn-new:hover {
-  background: #2e2f33;
-  color: #fff;
+  background: var(--np-primary-bg-hover);
+  color: var(--np-ink);
   box-shadow: none;
   animation: none;
   transform: none;
@@ -3295,8 +3299,8 @@ textarea {
   padding: 0 14px;
   border: 0;
   border-radius: var(--np-r-pill);
-  background: var(--np-ink);
-  color: #fff;
+  background: var(--np-primary-bg);
+  color: var(--np-primary-text);
   font-family: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -3309,7 +3313,8 @@ textarea {
 }
 
 .btn-add-category:hover:not(:disabled) {
-  background: #2e2f33;
+  background: var(--np-primary-bg-hover);
+  color: var(--np-ink);
 }
 
 .btn-add-category:active:not(:disabled) {
@@ -3457,8 +3462,8 @@ textarea {
   height: 34px;
   margin-top: 8px;
   padding: 0 14px;
-  background: var(--np-ink);
-  color: #fff;
+  background: var(--np-primary-bg);
+  color: var(--np-primary-text);
   border: 0;
   border-radius: var(--np-r-pill);
   font-size: 12.5px;
@@ -3483,9 +3488,8 @@ textarea {
 }
 
 .btn-create:hover {
-  background: #2e2f33;
-  color: #fff;
-  border-color: transparent;
+  background: var(--np-primary-bg-hover);
+  color: var(--np-ink);
   box-shadow: none;
   animation: none;
   transform: none;
@@ -4603,14 +4607,14 @@ textarea {
 }
 
 .note-btn.is-primary {
-  border-color: transparent;
-  background: var(--np-ink);
-  color: #fff;
+  border: 0;
+  background: var(--np-primary-bg);
+  color: var(--np-primary-text);
 }
 
 .note-btn.is-primary:hover {
-  background: #2e2f33;
-  color: #fff;
+  background: var(--np-primary-bg-hover);
+  color: var(--np-ink);
 }
 
 .save-status-text.state-conflict {

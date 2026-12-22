@@ -20,6 +20,8 @@ const activeTag = ref('')
 const onlyAttached = ref(false)
 const attachmentFilter = ref('')
 const query = ref('')
+const searchInput = ref(null)
+const detailMoreOpen = ref(false)
 const COLUMN_DEFS = [
   { key: 'title', label: '标题', min: 0.18 },
   { key: 'authors', label: '作者', min: 0.10 },
@@ -42,6 +44,7 @@ function loadColumnWidths() {
   }
 }
 const columnWidths = ref(loadColumnWidths())
+const columnTemplate = computed(() => COLUMN_DEFS.map(column => `minmax(0, ${(columnWidths.value[column.key] * 100).toFixed(3)}fr)`).join(' '))
 const sortKey = ref('title')
 const sortDir = ref('asc')
 const selectedId = ref(null)
@@ -127,6 +130,11 @@ let lastClickedId = null
 function itemAttachments(item) {
   return Array.isArray(item?.attachments) ? item.attachments : []
 }
+function attachmentsOf(item) {
+  const list = itemAttachments(item)
+  if (list.length) return list
+  return item?.attachment_name ? [{ id: 0, path: item.attachment_path, name: item.attachment_name }] : []
+}
 function pdfAttachmentsOf(item) {
   const list = itemAttachments(item)
   const rows = list.length ? list : (item?.attachment_name ? [{ id: 0, path: item.attachment_path, name: item.attachment_name }] : [])
@@ -156,7 +164,7 @@ function sortBy(key) {
   sortDir.value = key === 'year' || key === 'updated' ? 'desc' : 'asc'
 }
 function startColumnResize(key, event) {
-  const table = event.currentTarget?.closest?.('table')
+  const table = event.currentTarget?.closest?.('.bp-lit-headrow, table')
   if (!table) return
   const index = COLUMN_DEFS.findIndex(column => column.key === key)
   const neighbor = COLUMN_DEFS[index + 1] || COLUMN_DEFS[index - 1]
@@ -264,14 +272,24 @@ function closeQuickClassify() {
 function onDocumentClick(event) {
   if (menu.value.visible && !event.target.closest('.bp-lit-context-menu')) closeMenu()
   if (quickClassify.value.visible && !event.target.closest('[data-quick-classify], .bp-lit-quickmenu')) closeQuickClassify()
+  if (detailMoreOpen.value && !event.target.closest('.bp-lit-more-wrap')) detailMoreOpen.value = false
 }
 function onDocumentKeydown(event) {
   if (event.key === 'Escape') {
     closeMenu()
     closeQuickClassify()
+    detailMoreOpen.value = false
   }
   if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return
-  if (String(event.key).toLowerCase() !== 'c') return
+  const key = String(event.key).toLowerCase()
+  if (key === 'f') {
+    if (!viewActive) return
+    event.preventDefault()
+    searchInput.value?.focus()
+    searchInput.value?.select?.()
+    return
+  }
+  if (key !== 'c') return
   copySelection(event)
 }
 function copySelection(event) {
@@ -296,9 +314,17 @@ function copySelection(event) {
 function onDocumentScroll() {
   if (menu.value.visible) closeMenu()
   if (quickClassify.value.visible) closeQuickClassify()
+  if (detailMoreOpen.value) detailMoreOpen.value = false
 }
 
-async function copyText(value) {
+function cleanDoi(value) {
+  return String(value || '').replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').replace(/^doi:\s*/i, '').trim()
+}
+function doiLink(value) {
+  const doi = cleanDoi(value)
+  return doi ? `https://doi.org/${encodeURI(doi)}` : ''
+}
+async function copyText(value, message = '已复制链接。') {
   const text = String(value || '').trim()
   if (!text) return
   try {
@@ -311,7 +337,7 @@ async function copyText(value) {
     document.execCommand('copy')
     area.remove()
   }
-  flash('已复制链接。')
+  flash(message)
 }
 
 async function exportItemsBib(ids) {
@@ -358,8 +384,12 @@ function menuCopyLink() {
   const item = menu.value.item
   closeMenu()
   if (!item) return
-  const doi = String(item.doi || '').replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').replace(/^doi:\s*/i, '').trim()
-  copyText(doi ? `https://doi.org/${encodeURI(doi)}` : item.url)
+  copyText(doiLink(item.doi) || item.url)
+}
+function menuEditItem() {
+  const item = menu.value.item
+  closeMenu()
+  if (item) openEditor(item)
 }
 function removeMenuItem() {
   const item = menu.value.item
@@ -458,6 +488,12 @@ function onPdfSaved(result) {
 }
 
 const selected = computed(() => items.value.find(item => item.id === selectedId.value))
+const selectedLink = computed(() => {
+  const url = String(selected.value?.url || '').trim()
+  if (!url) return ''
+  const doi = doiLink(selected.value?.doi).replace(/\/$/, '').toLowerCase()
+  return doi && url.replace(/\/$/, '').toLowerCase() === doi ? '' : url
+})
 const dragTargetName = computed(() => items.value.find(item => item.id === dragTargetId.value)?.title || '')
 const activeCollectionId = computed(() => Number.isSafeInteger(activeCollection.value) ? activeCollection.value : null)
 const activeCollectionName = computed(() => {
@@ -620,6 +656,7 @@ function resetState() {
   newCollection.value = ''
   collectionError.value = ''
   detailError.value = ''
+  detailMoreOpen.value = false
   editorError.value = ''
   saving.value = false
   clearTimeout(noticeTimer)
@@ -1128,6 +1165,14 @@ async function attachFile() {
     busy.value = ''
   }
 }
+function detailAttachmentAction(action) {
+  detailMoreOpen.value = false
+  const item = selected.value
+  if (!item) return
+  if (action === 'open' || action === 'preview' || action === 'reveal') openAttachment(action)
+  else if (action === 'attach') attachFile()
+  else if (action === 'detach') detachAttachmentFor(item, attachmentsOf(item)[0] || null)
+}
 function openPdfTools() {
   if (!selected.value) return
   const attachment = selected.value.attachments?.[0]
@@ -1168,7 +1213,7 @@ watch(filtered, list => {
 watch(tagCounts, list => {
   if (activeTag.value && !list.some(tag => tag.name === activeTag.value)) activeTag.value = ''
 })
-watch(selectedId, () => { detailError.value = '' })
+watch(selectedId, () => { detailError.value = ''; detailMoreOpen.value = false })
 watch(columnWidths, value => {
   try { localStorage.setItem(COLUMN_WIDTH_KEY, JSON.stringify(value)) } catch { /* 本地存储不可用时仅保留本次布局 */ }
 }, { deep: true })
@@ -1214,145 +1259,202 @@ onBeforeUnmount(() => {
       <small v-if="dragKind !== 'bib'">BibTeX 可直接松手导入</small>
     </div>
 
-    <aside class="bp-panel bp-lit-rail" aria-label="文献分类">
-      <header class="bp-panel-head bp-lit-rail-top"><h2>文献库</h2></header>
-      <div class="bp-lit-rail-body">
-        <button type="button" class="bp-lit-nav" :class="{ active: activeCollection === 'all' }" :aria-pressed="activeCollection === 'all'" @click="selectCollection('all')"><span aria-hidden="true">▤</span><span class="bp-lit-nav-name">全部文献</span><small>{{ items.length }}</small></button>
-        <button type="button" class="bp-lit-nav" :class="{ active: activeCollection === 'unfiled', 'drag-over': litDropTarget === 'unfiled' }" :aria-pressed="activeCollection === 'unfiled'" @click="selectCollection('unfiled')" @dragover="onLiteratureTargetOver($event, 'unfiled')" @dragleave="onLiteratureTargetLeave($event, 'unfiled')" @drop.stop.prevent="onLiteratureTargetDrop($event, 'unfiled')"><span aria-hidden="true">◌</span><span class="bp-lit-nav-name">未分类</span><small>{{ unfiledCount }}</small></button>
-        <div class="bp-lit-separator"></div>
-        <div class="bp-lit-rail-head"><p class="bp-eyebrow">分类</p><button type="button" class="bp-icon-btn" aria-label="新建分类" title="新建分类" @click="toggleCollectionForm">＋</button></div>
-        <form v-if="addingCollection" class="bp-lit-add" @submit.prevent="addCollection" @keydown.esc.prevent="cancelCollection">
-          <input ref="collectionInput" v-model="newCollection" class="bm-form-control" maxlength="80" placeholder="分类名称" />
-          <button type="submit" class="bm-btn bm-btn-primary" :disabled="!!busy">创建</button>
-        </form>
-        <p v-if="collectionError" class="bp-error bp-lit-rail-error" role="alert">{{ collectionError }}</p>
-        <div class="bp-lit-collections">
-          <div v-for="collection in collections" :key="collection.id" class="bp-lit-collection" :class="{ active: activeCollection === collection.id, 'drag-over': litDropTarget === collection.id }" @dragover="onLiteratureTargetOver($event, collection.id)" @dragleave="onLiteratureTargetLeave($event, collection.id)" @drop.stop.prevent="onLiteratureTargetDrop($event, collection.id)">
-            <button type="button" class="bp-lit-nav" :class="{ 'drag-over': litDropTarget === collection.id }" :aria-pressed="activeCollection === collection.id" @click="selectCollection(collection.id)"><span class="bp-lit-nav-name">{{ collection.name }}</span><small>{{ collection.item_count }}</small></button>
-            <button type="button" class="bp-lit-delete" :aria-label="`删除分类 ${collection.name}`" :title="`删除分类「${collection.name}」，文献不会删除`" :disabled="!!busy" @click.stop="removeCollection(collection)">×</button>
+    <aside class="bp-lit-rail" aria-label="文献分类与标签">
+      <div class="bp-lit-seg" :class="{ 'is-unfiled': activeCollection === 'unfiled' }">
+        <span class="bp-lit-seg-thumb" aria-hidden="true"></span>
+        <button type="button" :class="{ on: activeCollection === 'all' }" :aria-pressed="activeCollection === 'all'" @click="selectCollection('all')"><span>全部</span><b>{{ items.length }}</b></button>
+        <button type="button" :class="{ on: activeCollection === 'unfiled' }" :aria-pressed="activeCollection === 'unfiled'" @click="selectCollection('unfiled')"><span>未分类</span><b>{{ unfiledCount }}</b></button>
+      </div>
+      <div class="bp-lit-rail-scroll">
+        <section class="bp-lit-rail-section">
+          <div class="bp-lit-sec-head">
+            <span>分类</span>
+            <button type="button" class="bp-lit-rail-add" aria-label="新建分类" title="新建分类" @click="toggleCollectionForm">
+              <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
           </div>
-          <p v-if="!collections.length && !addingCollection" class="bp-lit-rail-empty">还没有分类</p>
-        </div>
-        <template v-if="tagCounts.length">
-          <div class="bp-lit-separator"></div>
-          <div class="bp-lit-rail-head"><p class="bp-eyebrow">标签</p><button v-if="activeTag" type="button" class="bp-lit-clear" @click="activeTag = ''">清除</button></div>
-          <div class="bp-lit-tags"><button v-for="tag in tagCounts" :key="tag.name" type="button" class="bp-lit-tag" :class="{ active: activeTag === tag.name, 'is-related': relatedTags.has(tag.name.toLocaleLowerCase()) }" :aria-pressed="activeTag === tag.name" @click="selectTag(tag.name)">{{ tag.name }} <span>{{ tag.count }}</span></button></div>
-        </template>
+          <form v-if="addingCollection" class="bp-lit-add" @submit.prevent="addCollection" @keydown.esc.prevent="cancelCollection">
+            <input ref="collectionInput" v-model="newCollection" class="bm-form-control" maxlength="80" placeholder="分类名称" />
+            <button type="submit" class="bp-lit-btn is-primary sm" :disabled="!!busy">创建</button>
+          </form>
+          <p v-if="collectionError" class="bp-error bp-lit-rail-error" role="alert">{{ collectionError }}</p>
+          <div class="bp-lit-collections">
+            <div v-for="collection in collections" :key="collection.id" class="bp-lit-collection" :class="{ active: activeCollection === collection.id, 'drag-over': litDropTarget === collection.id }" @dragover="onLiteratureTargetOver($event, collection.id)" @dragleave="onLiteratureTargetLeave($event, collection.id)" @drop.stop.prevent="onLiteratureTargetDrop($event, collection.id)">
+              <button type="button" class="bp-lit-nav" :aria-pressed="activeCollection === collection.id" @click="selectCollection(collection.id)"><i class="bp-lit-col-dot" aria-hidden="true"></i><span class="bp-lit-nav-name">{{ collection.name }}</span><small>{{ collection.item_count }}</small></button>
+              <button type="button" class="bp-lit-delete" :aria-label="`删除分类 ${collection.name}`" :title="`删除分类「${collection.name}」，文献不会删除`" :disabled="!!busy" @click.stop="removeCollection(collection)">
+                <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+              </button>
+            </div>
+            <p v-if="!collections.length && !addingCollection" class="bp-lit-rail-empty">还没有分类</p>
+          </div>
+        </section>
+        <div v-if="tagCounts.length" class="bp-lit-rule"></div>
+        <section v-if="tagCounts.length" class="bp-lit-rail-section">
+          <div class="bp-lit-sec-head">
+            <span>标签</span>
+            <button v-if="activeTag" type="button" class="bp-lit-clear" @click="activeTag = ''">清除</button>
+          </div>
+          <div class="bp-lit-tags">
+            <button v-for="tag in tagCounts" :key="tag.name" type="button" class="bp-lit-tag" :class="{ active: activeTag === tag.name, 'is-related': relatedTags.has(tag.name.toLocaleLowerCase()) }" :aria-pressed="activeTag === tag.name" @click="selectTag(tag.name)">{{ tag.name }} <span>{{ tag.count }}</span></button>
+          </div>
+        </section>
       </div>
     </aside>
 
-    <section class="bp-panel bp-lit-list" aria-labelledby="lit-list-title">
-      <header class="bp-panel-head">
-        <div class="bp-panel-title"><div><h2 id="lit-list-title">{{ activeCollectionName }}</h2></div></div>
-        <div class="bp-actions"><button type="button" class="bm-btn bm-btn-ghost" :disabled="!!busy" @click="importBib">导入 BibTeX</button><button type="button" class="bm-btn bm-btn-primary" @click="openEditor()">＋ 添加文献</button></div>
+    <section class="bp-lit-list" aria-labelledby="lit-list-title">
+      <header class="bp-lit-list-head">
+        <div class="bp-lit-list-title">
+          <h2 id="lit-list-title">{{ activeCollectionName }}</h2>
+          <span class="bp-lit-count">{{ filtered.length }} 篇</span>
+        </div>
+        <div class="bp-lit-tools">
+          <label class="bp-lit-search" for="lit-search-input">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+            <input id="lit-search-input" ref="searchInput" v-model="query" type="search" placeholder="搜索" aria-label="搜索标题、作者、期刊、DOI、标签" />
+          </label>
+          <button type="button" class="bp-lit-tool" :class="{ 'is-on': onlyAttached }" title="仅有附件" aria-label="仅有附件" :aria-pressed="onlyAttached" @click="onlyAttached = !onlyAttached">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 11.5-7.1 7.1a4.2 4.2 0 0 1-5.9-5.9l7.3-7.3a2.8 2.8 0 0 1 4 4l-7.3 7.3a1.4 1.4 0 0 1-2-2l6.4-6.4"/></svg>
+          </button>
+          <button type="button" class="bp-lit-tool" title="导入 BibTeX" aria-label="导入 BibTeX" :disabled="!!busy" @click="importBib">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4"/><path d="m7.5 9.5 4.5-4.5 4.5 4.5"/><path d="M4.5 15.5v2.5a1.5 1.5 0 0 0 1.5 1.5h12a1.5 1.5 0 0 0 1.5-1.5v-2.5"/></svg>
+          </button>
+          <button type="button" class="bp-lit-tool is-primary" title="添加文献" aria-label="添加文献" @click="openEditor()">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+        </div>
       </header>
-      <div class="bp-lit-filters">
-        <input v-model="query" type="search" class="bm-form-control bp-search" placeholder="搜索标题、作者、期刊、DOI、标签" aria-label="搜索文献" />
-        <button type="button" class="bp-chip-btn bp-lit-only" :aria-pressed="onlyAttached" @click="onlyAttached = !onlyAttached">仅有附件</button>
-        <button v-if="attachmentFilter" type="button" class="bp-chip-btn bp-lit-only" :aria-pressed="true" @click="attachmentFilter = ''">附件：{{ attachmentFilter.toUpperCase() }} ×</button>
-      </div>
       <div v-if="error || loadError || busy || notice" class="bp-lit-messages">
         <p v-if="error" class="bp-error" role="alert">{{ error }}</p>
         <p v-if="loadError" class="bp-error" role="alert">{{ loadError }}</p>
         <p v-if="busy" class="bp-notice" role="status">{{ busy }}</p>
         <p v-if="notice" class="bp-notice" role="status">{{ notice }}</p>
       </div>
-      <div v-if="activeTag" class="bp-lit-active-tag">标签：<strong>{{ activeTag }}</strong><button type="button" @click="activeTag = ''">清除</button></div>
-      <div v-if="filtered.length" class="bp-lit-table-wrap" tabindex="0" role="region" aria-labelledby="lit-list-title">
-        <table class="bp-lit-table">
-          <colgroup>
-            <col v-for="column in COLUMN_DEFS" :key="column.key" :class="`bp-lit-col-${column.key}`" :style="{ width: `${(columnWidths[column.key] * 100).toFixed(3)}%` }">
-          </colgroup>
-          <thead>
-            <tr>
-              <th v-for="column in COLUMN_DEFS" :key="column.key" :class="`bp-lit-col-${column.key}`" scope="col" tabindex="0" :aria-sort="sortKey === column.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'" @click="sortBy(column.key)" @keydown.enter.prevent="sortBy(column.key)" @keydown.space.prevent="sortBy(column.key)">
-                <span class="bp-lit-th-label">{{ column.label }}<em v-if="sortKey === column.key" class="bp-lit-sort-mark">{{ sortDir === 'asc' ? '↑' : '↓' }}</em></span>
-                <span class="bp-lit-col-resize" role="separator" aria-orientation="vertical" title="拖动调整列宽" @pointerdown.stop.prevent="startColumnResize(column.key, $event)" @click.stop @dblclick.stop></span>
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            <template v-for="item in filtered" :key="item.id">
-              <tr :class="{ selected: selectedId === item.id, 'multi-selected': selectedIds.has(item.id), 'drag-target': dragTargetId === item.id, 'is-dragging': litDragIds.includes(item.id) }" draggable="true" tabindex="0" @click="onItemClick($event, item)" @keydown.enter="onItemClick($event, item)" @contextmenu.prevent="openItemMenu($event, item)" @dragstart="onLiteratureDragStart($event, item)" @dragend="onLiteratureDragEnd" @dragover.stop="onRowDragOver($event, item)" @dragleave="onRowDragLeave($event, item)" @drop.stop.prevent="onRowDrop($event, item)">
-                <th scope="row">
-                  <div class="bp-lit-title-line">
-                    <button v-if="item.attachment_name" type="button" class="bp-lit-disclosure" :class="{ open: isExpanded(item.id) }" :aria-expanded="isExpanded(item.id)" :aria-label="isExpanded(item.id) ? '折叠附件' : '展开附件'" @click.stop="toggleExpanded(item)">
-                      <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-                    </button>
-                    <span class="bp-lit-title" :title="item.title">{{ item.title }}</span>
-                    <button v-if="item.attachment_name" type="button" class="bp-lit-filetag bp-lit-filetag-btn" :title="`筛选附件类型：${attachmentExtension(item.attachment_name)}`" @click.stop="toggleAttachmentFilter(attachmentExtension(item.attachment_name))">{{ attachmentExtension(item.attachment_name) }}</button>
-                    <span v-if="itemAttachments(item).length > 1" class="bp-lit-attach-count" :title="`${itemAttachments(item).length} 个附件`">{{ itemAttachments(item).length }}</span>
-                  </div>
-                </th>
-                <td class="bp-lit-col-authors" :title="item.authors || '—'">{{ item.authors || '—' }}</td>
-                <td class="bp-mono bp-lit-year bp-lit-col-year">{{ item.year || '—' }}</td>
-                <td class="bp-lit-col-journal" :title="item.journal || '—'">{{ item.journal || '—' }}</td>
-                <td class="bp-mono bp-lit-updated bp-lit-col-updated">{{ updatedDate(item.updated_at) }}</td>
-              </tr>
-              <template v-if="isExpanded(item.id)">
-                <tr v-for="attachment in itemAttachments(item)" :key="`${item.id}:${attachment.id || attachment.path}`" class="bp-lit-attach-row" @click="selectAttachment(item, attachment)" @contextmenu.prevent="openAttachmentMenu($event, item, attachment)">
-                  <td colspan="5">
-                    <div class="bp-lit-attach-line">
-                      <button type="button" class="bp-lit-filetag bp-lit-filetag-btn" :title="`筛选附件类型：${attachmentExtension(attachment.name)}`" @click.stop="toggleAttachmentFilter(attachmentExtension(attachment.name))">{{ attachmentExtension(attachment.name) }}</button>
-                      <button type="button" class="bp-lit-attach-name" :title="attachment.name" @click.stop="openAttachmentFor(item, attachment)">{{ attachment.name }}</button>
-                      <span class="bp-lit-attach-date bp-mono">{{ dateTime(attachment.updated_at || item.updated_at) }}</span>
-                      <span class="spacer"></span>
-                      <button type="button" class="bp-lit-attach-action" @click.stop="openAttachmentFor(item, attachment)">打开</button>
-                      <button v-if="attachmentExtension(attachment.name).toLowerCase() === 'pdf'" type="button" class="bp-lit-attach-action" @click.stop="openPdfAttachmentFor(item, attachment)">PDF 工具</button>
-                      <button type="button" class="bp-lit-attach-action is-danger" @click.stop="detachAttachmentFor(item, attachment)">移除</button>
-                    </div>
-                  </td>
-                </tr>
-              </template>
-            </template>
-          </tbody>
-        </table>
+      <div v-if="activeTag || onlyAttached || attachmentFilter" class="bp-lit-active-filters">
+        <button v-if="activeTag" type="button" class="bp-lit-filter-chip" @click="activeTag = ''">标签：<b>{{ activeTag }}</b> ×</button>
+        <button v-if="onlyAttached" type="button" class="bp-lit-filter-chip" @click="onlyAttached = false">仅有附件 ×</button>
+        <button v-if="attachmentFilter" type="button" class="bp-lit-filter-chip" @click="attachmentFilter = ''">附件：{{ attachmentFilter.toUpperCase() }} ×</button>
+        <button type="button" class="bp-lit-filter-clear" @click="clearFilters">清除筛选</button>
+      </div>
+      <div v-if="filtered.length" class="bp-lit-list-body" :style="{ '--lit-cols': columnTemplate }" tabindex="0" role="region" aria-labelledby="lit-list-title">
+        <div class="bp-lit-headrow">
+          <div v-for="column in COLUMN_DEFS" :key="column.key" class="bp-lit-hcell" :class="[`bp-lit-col-${column.key}`, { 'is-sorted': sortKey === column.key }]">
+            <button type="button" class="bp-lit-hcell-btn" :aria-sort="sortKey === column.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'" @click="sortBy(column.key)">
+              {{ column.label }}
+              <span v-if="sortKey === column.key" class="bp-lit-sort-mark" aria-hidden="true">{{ sortDir === 'asc' ? '▲' : '▼' }}</span>
+            </button>
+            <span class="bp-lit-col-resize" role="separator" aria-orientation="vertical" title="拖动调整列宽" @pointerdown.stop.prevent="startColumnResize(column.key, $event)" @click.stop></span>
+          </div>
+        </div>
+        <div class="bp-lit-rows">
+          <div v-for="(item, index) in filtered" :key="item.id" class="bp-lit-lgroup" :style="{ '--i': index }">
+            <div class="bp-lit-lrow" :class="{ selected: selectedId === item.id, 'multi-selected': selectedIds.has(item.id), 'drag-target': dragTargetId === item.id, 'is-dragging': litDragIds.includes(item.id) }" draggable="true" tabindex="0" @click="onItemClick($event, item)" @keydown.enter="onItemClick($event, item)" @contextmenu.prevent="openItemMenu($event, item)" @dragstart="onLiteratureDragStart($event, item)" @dragend="onLiteratureDragEnd" @dragover.stop="onRowDragOver($event, item)" @dragleave="onRowDragLeave($event, item)" @drop.stop.prevent="onRowDrop($event, item)">
+              <div class="bp-lit-lc bp-lit-lc-title">
+                <button v-if="attachmentsOf(item).length" type="button" class="bp-lit-chev" :class="{ open: isExpanded(item.id) }" :aria-expanded="isExpanded(item.id)" :aria-label="isExpanded(item.id) ? '折叠附件' : '展开附件'" @click.stop="toggleExpanded(item)">
+                  <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                </button>
+                <span v-else class="bp-lit-chev is-ghost" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+                </span>
+                <span class="bp-lit-title" :title="item.title">{{ item.title }}</span>
+              </div>
+              <div class="bp-lit-lc bp-lit-lc-authors" :title="item.authors || '—'">{{ item.authors || '—' }}</div>
+              <div class="bp-lit-lc bp-lit-lc-year bp-mono">{{ item.year || '—' }}</div>
+              <div class="bp-lit-lc bp-lit-lc-journal" :title="item.journal || '—'">{{ item.journal || '—' }}</div>
+              <div class="bp-lit-lc bp-lit-lc-updated bp-mono">{{ updatedDate(item.updated_at) }}</div>
+            </div>
+            <div v-if="isExpanded(item.id)" class="bp-lit-lattach">
+              <div class="bp-lit-attach-strip">
+                <button v-for="attachment in attachmentsOf(item)" :key="attachment.id || attachment.path" type="button" class="bp-lit-attach-file" :title="`打开 ${attachment.name}`" @click.stop="openAttachmentFor(item, attachment)" @contextmenu.prevent.stop="openAttachmentMenu($event, item, attachment)">{{ attachment.name }}</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
       <div v-else-if="loading" class="bp-empty bp-lit-empty"><p>正在读取文献库…</p></div>
-      <div v-else-if="loadError" class="bp-empty bp-lit-empty"><span class="bp-empty-icon" aria-hidden="true">▤</span><h3>无法读取文献库</h3><button type="button" class="bm-btn bm-btn-ghost" @click="load">重试</button></div>
+      <div v-else-if="loadError" class="bp-empty bp-lit-empty">
+        <span class="bp-empty-icon" aria-hidden="true">▤</span>
+        <h3>无法读取文献库</h3>
+        <button type="button" class="bp-lit-btn" @click="load">重试</button>
+      </div>
       <div v-else class="bp-empty bp-lit-empty">
         <span class="bp-empty-icon" aria-hidden="true">▤</span>
         <h3>{{ emptyTitle }}</h3>
         <p v-if="emptyHint">{{ emptyHint }}</p>
-        <button v-if="emptyAction === 'add'" type="button" class="bm-btn bm-btn-primary" @click="openEditor()">{{ emptyAddLabel }}</button>
-        <button v-else-if="emptyAction === 'clear'" type="button" class="bm-btn bm-btn-ghost" @click="clearFilters">清除筛选</button>
+        <button v-if="emptyAction === 'add'" type="button" class="bp-lit-btn is-primary" @click="openEditor()">{{ emptyAddLabel }}</button>
+        <button v-else-if="emptyAction === 'clear'" type="button" class="bp-lit-btn" @click="clearFilters">清除筛选</button>
       </div>
-      <footer class="bp-lit-foot"><span>本地文献库 · 共 {{ items.length }} 条</span><span>{{ filtered.length }} 条显示 · {{ attachedCount }} 个附件</span></footer>
+      <footer class="bp-lit-foot"><span>共 {{ items.length }} 条</span><span>{{ filtered.length }} 条显示 · {{ attachedCount }} 个附件</span></footer>
     </section>
 
-    <aside class="bp-panel bp-lit-detail" aria-labelledby="lit-detail-title">
+    <aside class="bp-lit-detail" aria-label="文献详情" @contextmenu.prevent="selected && openItemMenu($event, selected)">
       <template v-if="selected">
-        <header class="bp-panel-head bp-lit-detail-head"><div class="bp-panel-title"><h2 id="lit-detail-title">{{ selected.title }}</h2></div></header>
-        <div class="bp-lit-detail-body">
-          <div class="bp-lit-detail-actions"><button type="button" class="bm-btn bm-btn-ghost bp-lit-quickclass-open" data-quick-classify :disabled="!!busy" @click.stop="openQuickClassify($event, selected)">分类</button><button type="button" class="bm-btn bm-btn-ghost" :disabled="!!busy" @click="openEditor(selected)">编辑</button><button type="button" class="bm-btn bm-btn-ghost bp-danger-text" :disabled="!!busy" @click="removeItem">删除</button></div>
-          <p class="bp-lit-authors">{{ selected.authors || '未填写作者' }}</p>
-          <p class="bp-lit-venue">{{ selected.year || '—' }}<span v-if="selected.journal"> · {{ selected.journal }}</span></p>
-          <div v-if="collectionsOf(selected).length || tagsOf(selected).length" class="bp-lit-chiprow">
-            <button v-for="collection in collectionsOf(selected)" :key="collection.id" type="button" class="bp-lit-chip" @click="selectCollection(collection.id)">{{ collection.name }}</button>
-            <button v-for="tag in tagsOf(selected)" :key="tag" type="button" class="bp-lit-chip is-tag" :aria-pressed="activeTag === tag" @click="selectTag(tag)"># {{ tag }}</button>
+        <div class="bp-lit-detail-scroll">
+          <div :key="selected.id" class="bp-lit-detail-inner">
+            <h2 id="lit-detail-title" class="bp-lit-detail-title">{{ selected.title }}</h2>
+            <p class="bp-lit-detail-authors">{{ selected.authors || '未填写作者' }}</p>
+            <p class="bp-lit-detail-venue"><span class="bp-lit-venue-year bp-mono">{{ selected.year || '—' }}</span><i aria-hidden="true">·</i><span>{{ selected.journal || '—' }}</span></p>
+            <div v-if="collectionsOf(selected).length || tagsOf(selected).length" class="bp-lit-chips">
+              <button v-for="collection in collectionsOf(selected)" :key="collection.id" type="button" class="bp-lit-chip bp-lit-chip-col" @click="selectCollection(collection.id)"><i aria-hidden="true"></i>{{ collection.name }}</button>
+              <button v-for="tag in tagsOf(selected)" :key="tag" type="button" class="bp-lit-chip bp-lit-chip-tag" :class="{ 'is-on': activeTag === tag }" :aria-pressed="activeTag === tag" @click="selectTag(tag)"># {{ tag }}</button>
+            </div>
+            <div class="bp-lit-meta">
+              <div v-if="selected.doi" class="bp-lit-meta-row">
+                <span class="bp-lit-meta-label">DOI</span>
+                <button type="button" class="bp-lit-meta-value bp-lit-meta-link bp-mono" title="点击复制 DOI" @click="copyText(doiLink(selected.doi), '已复制 DOI。')">{{ selected.doi }}</button>
+              </div>
+              <div v-if="selectedLink" class="bp-lit-meta-row">
+                <span class="bp-lit-meta-label">链接</span>
+                <button type="button" class="bp-lit-meta-value bp-lit-meta-link" :title="`点击复制链接：${selectedLink}`" @click="copyText(selectedLink, '已复制链接。')">{{ selectedLink }}</button>
+              </div>
+              <div class="bp-lit-meta-row">
+                <span class="bp-lit-meta-label">最后更新</span>
+                <span class="bp-lit-meta-value bp-mono">{{ dateTime(selected.updated_at) }}</span>
+              </div>
+            </div>
+            <section class="bp-lit-sec">
+              <h3>摘要</h3>
+              <div class="bp-lit-text" :class="{ 'is-empty': !selected.abstract }">{{ selected.abstract || '暂无摘要' }}</div>
+            </section>
+            <section class="bp-lit-sec">
+              <h3>笔记</h3>
+              <div class="bp-lit-text" :class="{ 'is-empty': !selected.notes }">{{ selected.notes || '暂无笔记' }}</div>
+            </section>
+            <section class="bp-lit-sec">
+              <h3>附件</h3>
+              <template v-if="attachmentsOf(selected).length">
+                <div v-for="attachment in attachmentsOf(selected)" :key="attachment.id || attachment.path" class="bp-lit-filecard" @contextmenu.prevent.stop="openAttachmentMenu($event, selected, attachment)">
+                  <span class="bp-lit-file-name" :title="attachment.name">{{ attachment.name }}</span>
+                </div>
+                <div class="bp-lit-attach-actions">
+                  <button type="button" class="bp-lit-btn is-primary" :disabled="!!busy" @click="openInWorkbench()">工作台</button>
+                  <button v-if="itemHasPdf(selected)" type="button" class="bp-lit-btn" :disabled="!!busy" @click="openInCloneWorkbench(selected)">分身</button>
+                  <button v-if="itemHasPdf(selected)" type="button" class="bp-lit-btn bp-pdf-tool" aria-label="编辑 PDF" title="编辑 PDF：标注、页面整理、导出、OCR" :disabled="!!busy" @click="openPdfTools">编辑 PDF</button>
+                  <div class="bp-lit-more-wrap">
+                    <button type="button" class="bp-lit-btn" aria-haspopup="menu" :aria-expanded="detailMoreOpen" @click.stop="detailMoreOpen = !detailMoreOpen">更多</button>
+                    <div v-if="detailMoreOpen" class="bp-lit-more-menu" role="menu" @click.stop>
+                      <button type="button" role="menuitem" class="bp-lit-more-item" @click="detailAttachmentAction('open')">打开原件</button>
+                      <button type="button" role="menuitem" class="bp-lit-more-item" @click="detailAttachmentAction('preview')">快速预览</button>
+                      <button type="button" role="menuitem" class="bp-lit-more-item" @click="detailAttachmentAction('reveal')">在 Finder 显示</button>
+                      <button type="button" role="menuitem" class="bp-lit-more-item" @click="detailAttachmentAction('attach')">添加附件</button>
+                      <div class="bp-lit-more-sep" role="separator"></div>
+                      <button type="button" role="menuitem" class="bp-lit-more-item is-danger" @click="detailAttachmentAction('detach')">移除附件</button>
+                    </div>
+                  </div>
+                </div>
+              </template>
+              <template v-else>
+                <div class="bp-lit-detail-empty"><span>未链接附件</span><button type="button" class="bp-lit-btn sm" :disabled="!!busy" @click="attachFile">添加附件</button></div>
+              </template>
+              <p v-if="detailError" class="bp-error" role="alert">{{ detailError }}</p>
+            </section>
           </div>
-          <dl class="bp-lit-fields">
-            <div v-if="selected.doi"><dt>DOI</dt><dd><button type="button" class="bp-lit-link" @click="openDoi">{{ selected.doi }}</button></dd></div>
-            <div v-if="selected.url"><dt>链接</dt><dd><button type="button" class="bp-lit-link" :title="selected.url" @click="openExternal(selected.url)">{{ selected.url }}</button></dd></div>
-            <div><dt>最后更新</dt><dd class="bp-mono">{{ dateTime(selected.updated_at) }}</dd></div>
-          </dl>
-          <section class="bp-lit-block"><h3>摘要</h3><p :class="{ 'is-empty': !selected.abstract }">{{ selected.abstract || '暂无摘要' }}</p></section>
-          <section class="bp-lit-block"><h3>笔记</h3><p :class="{ 'is-empty': !selected.notes }">{{ selected.notes || '暂无笔记' }}</p></section>
-          <section class="bp-lit-attachment">
-            <h3>附件</h3>
-            <template v-if="itemAttachments(selected).length">
-              <div v-for="attachment in itemAttachments(selected)" :key="attachment.id || attachment.path" class="bp-lit-attachment-file" @contextmenu.prevent="openAttachmentMenu($event, selected, attachment)"><button type="button" class="bp-lit-filetag bp-lit-filetag-btn" :title="`筛选附件类型：${attachmentExtension(attachment.name)}`" @click.stop="toggleAttachmentFilter(attachmentExtension(attachment.name))">{{ attachmentExtension(attachment.name) }}</button><span class="bp-lit-file" :title="attachment.name">{{ attachment.name }}</span></div>
-              <div class="bp-lit-attachment-actions"><button type="button" class="bm-btn bm-btn-primary" :disabled="!!busy" @click="openInWorkbench()">在工作台打开</button><button v-if="attachmentExtension(selected.attachment_name).toLowerCase() === 'pdf'" type="button" class="bm-btn bm-btn-ghost bp-pdf-tool" aria-label="编辑 PDF" title="编辑 PDF：标注、页面整理、导出、OCR" :disabled="!!busy" @click="openPdfTools">编辑</button><button type="button" class="bm-btn bm-btn-ghost" :disabled="!!busy" @click="openAttachment('open')">打开原件</button><button type="button" class="bm-btn bm-btn-ghost" :disabled="!!busy" @click="openAttachment('preview')">快速预览</button><button type="button" class="bm-btn bm-btn-ghost" :disabled="!!busy" @click="openAttachment('reveal')">在 Finder 显示</button><button type="button" class="bm-btn bm-btn-ghost" :disabled="!!busy" @click="attachFile">添加附件</button></div>
-            </template>
-            <template v-else>
-              <p class="bp-empty-text">未链接附件</p>
-              <button type="button" class="bm-btn bm-btn-ghost" :disabled="!!busy" @click="attachFile">链接附件</button>
-            </template>
-            <p v-if="detailError" class="bp-error" role="alert">{{ detailError }}</p>
-          </section>
         </div>
       </template>
-      <div v-else class="bp-empty bp-lit-empty"><span class="bp-empty-icon" aria-hidden="true">▤</span><h3>选择一条文献</h3><p>查看作者、摘要、笔记和附件。</p></div>
+      <div v-else class="bp-empty bp-lit-empty">
+        <span class="bp-empty-icon" aria-hidden="true">▤</span>
+        <h3>选择一条文献</h3>
+        <p>查看作者、摘要、笔记和附件。</p>
+      </div>
     </aside>
   </div>
 
@@ -1400,6 +1502,7 @@ onBeforeUnmount(() => {
       </template>
       <template v-else-if="menu.item">
         <button type="button" class="bp-overview-menu-item" @click="menuOpenQuickClassify">添加分类…</button>
+        <button type="button" class="bp-overview-menu-item" @click="menuEditItem">编辑文献</button>
         <div class="bp-overview-menu-divider"></div>
         <button v-if="itemAttachments(menu.item).length" type="button" class="bp-overview-menu-item" @click="menuOpenAttachment('open')">打开附件</button>
         <button v-if="itemAttachments(menu.item).length" type="button" class="bp-overview-menu-item" @click="menuOpenWorkbench">在工作台打开</button>

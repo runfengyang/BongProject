@@ -35,6 +35,9 @@
   --bm-accent-teal: #057e5a;
   --bm-accent-orange: #ff5e2b;
   --bm-accent-yellow: #d9a400;
+  /* 主操作按钮：主题强调色的低饱和色系 */
+  --bm-primary: color-mix(in srgb, var(--bm-accent-blue) 38%, var(--bm-text-primary));
+  --bm-primary-hover: color-mix(in srgb, var(--bm-accent-blue) 48%, var(--bm-text-primary));
 
   /* Ben Design 12-color signal palette: only for small semantic marks */
   --bp-c1: #0092DD; --bp-c1-soft: #FFFCB9;
@@ -231,6 +234,9 @@ html[data-theme='mono'] {
   --bm-accent-teal: #444444;
   --bm-accent-orange: #525252;
   --bm-accent-yellow: #707070;
+  /* 黑白灰主题：主操作按钮为深灰 */
+  --bm-primary: #3f3f3f;
+  --bm-primary-hover: #2d2d2d;
 
   --bm-border-default: #dcdcdc;
   --bm-border-subtle: rgba(0, 0, 0, 0.07);
@@ -568,15 +574,16 @@ h5 { font-size: 1rem; font-weight: 600; }
 /* Primary Button */
 .bm-btn-primary {
   background:
-    linear-gradient(180deg, color-mix(in srgb, white 12%, transparent), transparent),
-    var(--bm-accent-blue);
-  border-color: var(--bm-accent-blue);
+    linear-gradient(180deg, color-mix(in srgb, white 10%, transparent), transparent),
+    var(--bm-primary);
+  border-color: var(--bm-primary);
   color: white;
-  box-shadow: 0 6px 16px color-mix(in srgb, var(--bm-accent-blue) 20%, transparent);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--bm-primary) 22%, transparent);
 }
 
 .bm-btn-primary:hover {
-  background: var(--bm-accent-blue-hover);
+  background: var(--bm-primary-hover);
+  border-color: var(--bm-primary-hover);
 }
 
 /* Secondary Button */

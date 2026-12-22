@@ -6,6 +6,7 @@ const { app, BrowserWindow, Menu, Tray, Notification, ipcMain, dialog, shell, cl
 const { DatabaseService, assetTypeLabel } = require('./services/database-service')
 const { BackupService } = require('./services/backup-service')
 const { AssetService } = require('./services/asset-service')
+const { listShareServices, shareWithService } = require('./services/share-service')
 const { LiteratureService } = require('./services/literature-service')
 const { PdfMarkService } = require('./services/pdf-mark-service')
 const { BongMasterService } = require('./services/bongmaster-service')
@@ -33,6 +34,7 @@ const { BrowserService } = require('./services/browser-service')
 const { BrowserSettingsService } = require('./services/browser-settings-service')
 const { ChromeImportService, browserConfig, mergeImportStates } = require('./services/chrome-import-service')
 const { PaperWatchService } = require('./services/paper-watch-service')
+const { ScreenshotService } = require('./services/screenshot-service')
 const { editableContextMenuTemplate } = require('./services/edit-context-menu')
 const { listenForBrowserOpens, normalizeExternalUrl } = require('./services/browser-bridge-service')
 const { listenForPdfEditRequests } = require('./services/pdf-edit-bridge-service')
@@ -40,9 +42,24 @@ const { ocrPdf, ocrText } = require('./services/pdf-ocr-service')
 const voice = require('./services/voice-service')
 const updateService = require('./services/update-service')
 
+const isMcpServerMode = process.argv.includes('--mcp-server')
+if (isMcpServerMode && process.env.ELECTRON_RUN_AS_NODE !== '1') {
+  // MCP 以纯 Node 方式（ELECTRON_RUN_AS_NODE）重新启动自己，不创建 NSApplication、不碰 Dock：
+  // 同 bundle 的 accessory 辅助进程会让 macOS 把 BongProject 的 Dock 图标当成未运行。
+  const { spawn } = require('node:child_process')
+  const script = path.join(app.getAppPath(), 'mcp', 'server.js')
+  const forwarded = process.argv.slice(2).filter(arg => arg !== '--mcp-server')
+  const child = spawn(process.execPath, [script, ...forwarded], {
+    stdio: 'inherit',
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
+  })
+  child.on('error', () => process.exit(1))
+  child.unref()
+  app.exit(0)
+  return
+}
 app.setName('BongProject')
 app.setAboutPanelOptions({ applicationName: 'BongProject', applicationVersion: app.getVersion(), copyright: "Copyright © 2026 Ason's BongBong", credits: 'Ason\'s BongBong' })
-const isMcpServerMode = process.argv.includes('--mcp-server')
 app.on('second-instance', () => {
   if (!mainWindow || mainWindow.isDestroyed()) return
   if (mainWindow.isMinimized()) mainWindow.restore()
@@ -151,6 +168,7 @@ let pdfEditBridge
 let browserSettings
 let browserImports = {}
 let paperWatch
+let screenshotService = null
 let activeBrowserProjectId = null
 let tray = null
 let trayState = { running: [], errors: [], done: [], recent: [] }
@@ -294,12 +312,26 @@ function openProjectInApp(item) {
   else send()
 }
 
+function startScreenshotFromMenu() {
+  if (!screenshotService) return
+  // 托盘菜单点击后 macOS 还要一点时间收起菜单，稍等再抓屏，避免把菜单拍进截图
+  setTimeout(() => {
+    screenshotService.start().then(result => {
+      if (result && result.ok === false && result.error && !result.permission) {
+        if (Notification.isSupported()) new Notification({ title: 'BongProject', body: result.error }).show()
+      }
+    }).catch(() => {})
+  }, 180)
+}
+
 function buildTrayMenu() {
   const running = trayState.running
   const errors = trayState.errors
   const done = trayState.done
   const recent = trayState.recent
   const menu = [
+    { label: '截图', click: () => startScreenshotFromMenu() },
+    { type: 'separator' },
     { label: '打开 BongProject', click: () => focusMainWindow() },
     { label: '项目概况', click: () => openProjectInApp({ overview: true }) }
   ]
@@ -484,8 +516,14 @@ async function syncArchiveToKernel(projectId, sessionIds, archived) {
     const apiId = row.source_session_id
     if (!apiId || apiId.includes(':')) continue
     const action = archived ? 'archiveSession' : 'restoreSession'
-    if (row.source === 'kimi' && kimiLive && !chatOpenCodeOnly()) await kimiLive[action](apiId)
-    else if (row.source === 'opencode' && opencodeKernel) await opencodeKernel[action](apiId)
+    // 本地导入/测试的会话可能不在内核里：先同步本地归档状态，内核不存在时静默忽略。
+    try {
+      if (row.source === 'kimi' && kimiLive && !chatOpenCodeOnly()) await kimiLive[action](apiId)
+      else if (row.source === 'opencode' && opencodeKernel) await opencodeKernel[action](apiId)
+    } catch (failure) {
+      const message = String(failure?.message || failure)
+      if (!/Session not found|not found|404/i.test(message)) throw failure
+    }
   }
 }
 
@@ -947,6 +985,8 @@ function setupHandlers() {
       changes: { fetch: [{ sourceId: result.sourceId, path: result.relativePath }] }
     }
   })
+  receive('asset:shareServices', paths => listShareServices(paths))
+  receive('asset:shareService', input => shareWithService(input))
   receive('asset:revealEntry', async (projectId, input) => {
     const source = assetService.source(projectId, input?.sourceId)
     const entry = input?.path && input.path !== '.' ? await assetService.resolveMutableEntry(projectId, input.sourceId, input.path) : null
@@ -1970,6 +2010,7 @@ function setupHandlers() {
   receive('kimi:interactions', sessionId => kernelForSession(sessionId).listInteractions(sessionId))
   receive('kimi:interaction:resolve', (sessionId, interactionId, body) => kernelForSession(sessionId).resolveInteraction(sessionId, interactionId, body))
   receive('kimi:task:command', (type, input) => (input?.sessionId ? kernelForSession(input.sessionId) : activeKernel()).taskCommand(type, input))
+  receive('screenshot:start', () => (screenshotService ? screenshotService.start() : { ok: false, error: '截图服务尚未就绪' }))
   receive('app:clipboard:readText', () => clipboard.readText())
   receive('app:clipboard:writeText', text => {
     clipboard.writeText(String(text ?? ''))
@@ -2147,36 +2188,6 @@ function createWindow() {
 }
 
 
-async function startMcpServerMode() {
-  const { createServices } = require('../mcp/context')
-  const { createMcpServer } = require('../mcp/server')
-  const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js')
-  const resources = process.resourcesPath || path.join(__dirname, '..')
-  const context = createServices({
-    userData: app.getPath('userData'),
-    dbPath: path.join(app.getPath('userData'), 'database.db'),
-    bongmasterPath: process.env.BONGMASTER_DB_PATH || path.join(app.getPath('appData'), 'bongmaster-vue', 'database.db'),
-    repoRoot: resources,
-    pdfEngineBinary: '',
-    ocrModels: path.join(resources, 'pdf-engine', 'models')
-  })
-  const server = createMcpServer(context)
-  let shuttingDown = false
-  const shutdown = async () => {
-    if (shuttingDown) return
-    shuttingDown = true
-    try { await server.close() } catch { /* ignore */ }
-    context.close()
-    app.exit(0)
-  }
-  process.on('SIGINT', shutdown)
-  process.on('SIGTERM', shutdown)
-  // 客户端退出后 stdin 会关闭；没有这一步，服务器进程会一直挂着占内存。
-  process.stdin.on('end', shutdown)
-  process.stdin.on('close', shutdown)
-  await server.connect(new StdioServerTransport())
-}
-
 function sendDataTransfer(payload) {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('data:transfer-progress', payload)
 }
@@ -2275,7 +2286,8 @@ function showMcpConfig() {
   const servers = {
     bongproject: {
       command: app.getPath('exe'),
-      args: ['--mcp-server'],
+      args: [path.join(app.getAppPath(), 'mcp', 'server.js')],
+      env: { ELECTRON_RUN_AS_NODE: '1' },
       toolTimeoutMs: 1800000
     }
   }
@@ -2375,34 +2387,6 @@ function buildAppMenu() {
   ])
 }
 
-if (isMcpServerMode) {
-  const hideDock = () => {
-    try { app.setActivationPolicy?.('accessory'); app.dock?.hide?.() } catch { /* ignore */ }
-  }
-  hideDock()
-  let readyAt = 0
-  let relaunchAt = 0
-  app.whenReady().then(() => {
-    hideDock()
-    readyAt = Date.now()
-    return startMcpServerMode()
-  }).catch(error => {
-    console.error('[MCP] Failed to start:', error)
-    app.exit(1)
-  })
-  // 后台 MCP 实例会让 macOS 认为 App 已在运行，点图标只会激活这个无窗口进程；
-  // 收到“重新打开”时补拉起一个正常的 GUI 实例（它自己用单实例锁去重）。
-  app.on('activate', () => {
-    hideDock()
-    if (!readyAt || Date.now() - readyAt < 5000) return
-    if (Date.now() - relaunchAt < 3000) return
-    relaunchAt = Date.now()
-    require('node:child_process').spawn(process.execPath, [], { detached: true, stdio: 'ignore' }).unref()
-    setTimeout(hideDock, 200)
-  })
-  return
-}
-
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
@@ -2463,8 +2447,13 @@ if (!app.requestSingleInstanceLock()) {
       mediaDir: path.join(app.getPath('userData'), 'opencode-media'),
       resolveBinary: () => opencodeUpdater.binaryPath(),
       mcpServer: {
-        command: app.isPackaged ? [app.getPath('exe'), '--mcp-server'] : [process.execPath, app.getAppPath(), '--mcp-server'],
-        environment: { BONGPROJECT_USER_DATA: app.getPath('userData') }
+        command: app.isPackaged
+          ? [app.getPath('exe'), path.join(app.getAppPath(), 'mcp', 'server.js')]
+          : [process.execPath, app.getAppPath(), '--mcp-server'],
+        environment: {
+          BONGPROJECT_USER_DATA: app.getPath('userData'),
+          ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: '1' } : {})
+        }
       },
       onEvent: (sessionId, frame) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('kimi:event', { sessionId, frame, source: 'opencode' })
@@ -2540,6 +2529,12 @@ if (!app.requestSingleInstanceLock()) {
       try { bongmaster.ensureProjectTags(database.listProjects().filter(item => Number(item.focus) === 1)) } catch { /* BongMaster 暂不可用时下次再补 */ }
     }
     Menu.setApplicationMenu(buildAppMenu())
+    const windowListHelper = [
+      app.isPackaged ? path.join(process.resourcesPath, 'screenshot-helper', 'window-list') : '',
+      path.join(app.getAppPath(), 'vendor', 'screenshot-helper', 'window-list')
+    ].find(candidate => candidate && fs.existsSync(candidate)) || ''
+    screenshotService = new ScreenshotService({ getMainWindow: () => mainWindow, helperPath: windowListHelper })
+    screenshotService.install()
     createWindow()
     createTray()
     setTimeout(function backfillAssetPinyin() {
@@ -2578,6 +2573,7 @@ function askKeepKimiKernel() {
   return choice === 0
 }
 app.on('will-quit', event => {
+  screenshotService?.dispose()
   workbenchWatch.dispose()
   learningService?.dispose()
   assetWatch?.dispose()

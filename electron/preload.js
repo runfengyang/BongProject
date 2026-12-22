@@ -119,6 +119,8 @@ const electronAPI = {
   renameAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:renameEntry', projectId, input),
   compressAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:compressEntry', projectId, input),
   revealAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:revealEntry', projectId, input),
+  shareServices: paths => ipcRenderer.invoke('asset:shareServices', paths),
+  shareService: input => ipcRenderer.invoke('asset:shareService', input),
   resolveAssetPath: (projectId, href, baseDir = '') => ipcRenderer.invoke('asset:resolvePath', projectId, href, baseDir),
   trashAssetEntry: (projectId, input) => ipcRenderer.invoke('asset:trashEntry', projectId, input),
   undoAssetOperation: (projectId, token) => ipcRenderer.invoke('asset:undoOperation', projectId, token),
@@ -190,6 +192,12 @@ const electronAPI = {
   writeClipboardText: text => ipcRenderer.invoke('app:clipboard:writeText', text),
   readClipboardFilePaths: () => ipcRenderer.invoke('app:clipboard:readFilePaths'),
   getAppVersion: () => ipcRenderer.invoke('update:version'),
+  startScreenshot: () => ipcRenderer.invoke('screenshot:start'),
+  onScreenshotDone: callback => {
+    const listener = (_event, payload) => callback(payload || {})
+    ipcRenderer.on('screenshot:done', listener)
+    return () => ipcRenderer.removeListener('screenshot:done', listener)
+  },
   checkForUpdates: force => ipcRenderer.invoke('update:check', Boolean(force)),
   downloadUpdate: () => ipcRenderer.invoke('update:download'),
   onUpdateProgress: callback => {

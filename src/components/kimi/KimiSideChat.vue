@@ -1294,8 +1294,8 @@ onBeforeUnmount(() => {
 .bp-side-voice-btn svg { width: 16px; height: 16px; }
 .bp-side-toolbar-spacer { flex: 1; }
 .bp-side-round { display: grid; place-items: center; width: 32px; height: 32px; flex: none; padding: 0; border: 0; border-radius: 50%; background: var(--bm-bg-hover); color: var(--bm-text-muted); transition: background .14s ease, color .14s ease; }
-.bp-side-round.is-send:not(:disabled) { background: #1f1f1f; color: #fff; }
-.bp-side-round.is-send:not(:disabled):hover { background: #3a3a3a; }
+.bp-side-round.is-send:not(:disabled) { background: var(--bm-primary); color: #fff; }
+.bp-side-round.is-send:not(:disabled):hover { background: var(--bm-primary-hover); }
 .bp-side-round.is-stop { background: #f6e8e4; color: #a13a2f; }
 .bp-side-round.is-stop:hover { background: #f0dbd5; }
 .bp-side-round.is-record-stop { background: color-mix(in srgb, var(--bm-text-primary) 9%, transparent); color: var(--bm-text-primary); }

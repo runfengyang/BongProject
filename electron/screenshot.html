@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'">
+  <title>Capture Area</title>
+  <link rel="stylesheet" href="screenshot.css">
+</head>
+<body>
+  <div id="stage" class="stage">
+    <img id="shot" class="shot" alt="" draggable="false">
+    <div id="shade" class="shade"></div>
+    <div id="snap" class="snap" hidden>
+      <span id="snapLabel" class="snap-label"></span>
+    </div>
+    <div id="crossX" class="cross cross-x" hidden></div>
+    <div id="crossY" class="cross cross-y" hidden></div>
+    <div id="sel" class="sel" hidden>
+      <div id="handles" class="handles" hidden>
+        <span class="handle" data-handle="nw"></span>
+        <span class="handle" data-handle="n"></span>
+        <span class="handle" data-handle="ne"></span>
+        <span class="handle" data-handle="e"></span>
+        <span class="handle" data-handle="se"></span>
+        <span class="handle" data-handle="s"></span>
+        <span class="handle" data-handle="sw"></span>
+        <span class="handle" data-handle="w"></span>
+      </div>
+    </div>
+    <div id="size" class="size" hidden></div>
+    <div id="helper" class="helper">
+      <div id="helperMain" class="helper-main">拖拽选择区域</div>
+      <div id="helperSub" class="helper-sub">
+        <span>吸附：</span><b id="snapState" class="snap-state">窗口</b><span>（Tab 切换）</span>
+      </div>
+    </div>
+    <div id="composeMask" class="compose-mask" hidden></div>
+  </div>
+  <script src="screenshot-annotate.js"></script>
+  <script src="screenshot.js"></script>
+</body>
+</html>

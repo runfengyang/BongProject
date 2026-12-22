@@ -131,8 +131,10 @@ async function dismissQuestion(item) {
         <strong>{{ item.request?.tool_name || '工具调用' }}</strong>
         <span v-if="item.request?.action" class="bp-kimi-interaction-action">{{ item.request.action }}</span>
       </header>
-      <pre v-if="displayInput(item.request?.tool_input_display)" class="bp-kimi-interaction-input">{{ displayInput(item.request.tool_input_display) }}</pre>
-      <input v-model="feedback[item.interaction_id]" class="bm-form-control" :placeholder="`可选：给 ${store.kernelLabel} 的反馈`" :disabled="busyId === item.interaction_id">
+      <div class="bp-kimi-interaction-scroll">
+        <pre v-if="displayInput(item.request?.tool_input_display)" class="bp-kimi-interaction-input">{{ displayInput(item.request.tool_input_display) }}</pre>
+        <input v-model="feedback[item.interaction_id]" class="bm-form-control" :placeholder="`可选：给 ${store.kernelLabel} 的反馈`" :disabled="busyId === item.interaction_id">
+      </div>
       <footer>
         <button type="button" class="bm-btn bm-btn-ghost" :disabled="busyId === item.interaction_id" @click="resolveApproval(item, 'rejected')">拒绝</button>
         <button type="button" class="bm-btn bm-btn-primary" :disabled="busyId === item.interaction_id" @click="resolveApproval(item, 'approved')">允许</button>
@@ -143,17 +145,19 @@ async function dismissQuestion(item) {
         <span class="bp-kimi-interaction-kind">{{ store.kernelLabel }} 想确认</span>
         <strong>{{ item.request?.questions?.[0]?.header || item.request?.questions?.[0]?.question || '需要你的选择' }}</strong>
       </header>
-      <div v-for="question in item.request?.questions || []" :key="question.id" class="bp-kimi-question">
-        <p class="bp-kimi-question-title">{{ question.question }}</p>
-        <p v-if="question.body" class="bp-kimi-question-body">{{ question.body }}</p>
-        <div class="bp-kimi-options">
-          <label v-for="option in question.options || []" :key="option.id" class="bp-kimi-option" :class="{ active: isSelected(item, question, option.id) }">
-            <input :type="question.multi_select ? 'checkbox' : 'radio'" :name="`q-${item.interaction_id}-${question.id}`" :checked="isSelected(item, question, option.id)" @change="toggleOption(item, question, option.id)">
-            <span class="bp-kimi-option-label">{{ option.label }}</span>
-            <span v-if="option.description" class="bp-kimi-option-desc">{{ option.description }}</span>
-          </label>
+      <div class="bp-kimi-interaction-scroll bp-kimi-question-list">
+        <div v-for="question in item.request?.questions || []" :key="question.id" class="bp-kimi-question">
+          <p class="bp-kimi-question-title">{{ question.question }}</p>
+          <p v-if="question.body" class="bp-kimi-question-body">{{ question.body }}</p>
+          <div class="bp-kimi-options">
+            <label v-for="option in question.options || []" :key="option.id" class="bp-kimi-option" :class="{ active: isSelected(item, question, option.id) }">
+              <input :type="question.multi_select ? 'checkbox' : 'radio'" :name="`q-${item.interaction_id}-${question.id}`" :checked="isSelected(item, question, option.id)" @change="toggleOption(item, question, option.id)">
+              <span class="bp-kimi-option-label">{{ option.label }}</span>
+              <span v-if="option.description" class="bp-kimi-option-desc">{{ option.description }}</span>
+            </label>
+          </div>
+          <input v-if="question.allow_other" v-model="selectionOf(item, question).other" class="bm-form-control bp-kimi-other" :placeholder="question.other_label || '其他答案'">
         </div>
-        <input v-if="question.allow_other" v-model="selectionOf(item, question).other" class="bm-form-control bp-kimi-other" :placeholder="question.other_label || '其他答案'">
       </div>
       <footer>
         <button type="button" class="bm-btn bm-btn-ghost" :disabled="busyId === item.interaction_id" @click="dismissQuestion(item)">跳过</button>
@@ -164,17 +168,19 @@ async function dismissQuestion(item) {
 </template>
 
 <style scoped>
-.bp-kimi-interactions { display: flex; flex-direction: column; gap: 7px; margin: 0 12px 8px; }
-.bp-kimi-interaction { display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border: 1px solid var(--bm-border-default); border-radius: 10px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-sm); }
+.bp-kimi-interactions { display: flex; flex-direction: column; gap: 7px; margin: 0 12px 8px; flex: 0 1 auto; min-height: 0; max-height: min(64vh, 660px); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.bp-kimi-interaction { display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border: 1px solid var(--bm-border-default); border-radius: 10px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-sm); flex: 0 1 auto; min-height: 0; }
+.bp-kimi-interaction-scroll { flex: 0 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.bp-kimi-question-list { max-height: min(44vh, 460px); padding-right: 2px; }
 .bp-kimi-interaction.is-approval { border-color: color-mix(in srgb, #f59e0b 55%, var(--bm-border-default)); }
 .bp-kimi-interaction.is-question { border-color: color-mix(in srgb, var(--bm-accent-blue) 45%, var(--bm-border-default)); }
-.bp-kimi-interaction header { display: flex; align-items: baseline; gap: 7px; min-width: 0; font-size: 12px; }
+.bp-kimi-interaction header { display: flex; align-items: baseline; gap: 7px; min-width: 0; flex: none; font-size: 12px; }
 .bp-kimi-interaction-kind { flex: none; padding: 1px 6px; border-radius: 999px; background: var(--bm-bg-hover); color: var(--bm-text-muted); font-size: 9px; }
 .bp-kimi-interaction header strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bp-kimi-interaction-action { color: var(--bm-text-muted); font: 9px var(--bm-font-data); }
 .bp-kimi-interaction-input { max-height: 140px; margin: 0; padding: 7px 8px; overflow: auto; border-radius: 6px; background: var(--bm-bg-sidebar); color: var(--bm-text-secondary); font: 10px/1.5 var(--bm-font-mono); white-space: pre-wrap; }
 .bp-kimi-interaction .bm-form-control { width: 100%; padding: 5px 7px; font-size: 11px; }
-.bp-kimi-interaction footer { display: flex; justify-content: flex-end; gap: 6px; }
+.bp-kimi-interaction footer { display: flex; justify-content: flex-end; gap: 6px; flex: none; }
 .bp-kimi-interaction-error { margin: 0; color: #b91c1c; font-size: 11px; }
 .bp-kimi-question + .bp-kimi-question { padding-top: 8px; border-top: 1px dashed var(--bm-border-subtle); }
 .bp-kimi-question-title { margin: 0 0 4px; color: var(--bm-text-primary); font-size: 12px; }

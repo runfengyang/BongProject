@@ -4,6 +4,7 @@ import QuotaSettingsDialog from './QuotaSettingsDialog.vue'
 import ArcRing from '../paper-watch/components/ArcRing.vue'
 import { useProjectStore } from '../stores/project-store'
 import { providerIcon, thirdPartyIcon } from '../utils/provider-icons.mjs'
+import { assignArchiveIcons } from '../utils/archive-icons.mjs'
 
 const api = window.electronAPI
 const projectStore = useProjectStore()
@@ -16,7 +17,6 @@ const spendDialog = ref(null)
 const archiveFlipped = ref(false)
 const archiveRange = ref('30d')
 const archiveHover = ref(-1)
-const selectedArchiveClient = ref('')
 const DEFAULT_REFRESH_MS = 5 * 60 * 1000
 let refreshMs = DEFAULT_REFRESH_MS
 let refreshTimer = null
@@ -241,14 +241,12 @@ function toggleArchive() {
 
 const archive = computed(() => quotas.value?.archive || null)
 
-const ARCHIVE_ICONS = { kimi: 'sparkles', codex: 'runs', hermes: 'link', dsh: 'doc', opencode: 'library' }
-
 const archiveRingEntries = computed(() => {
   const data = archive.value
   if (!data) return []
-  return (data.clients || [])
-    .filter(client => client.value > 0)
-    .map(client => ({ key: client.key, label: client.label, value: client.value, color: client.color, icon: ARCHIVE_ICONS[client.key] || 'book' }))
+  const clients = (data.clients || []).filter(client => client.value > 0)
+  const icons = assignArchiveIcons(clients.map(client => client.key))
+  return clients.map(client => ({ key: client.key, label: client.label, value: client.value, color: client.color, icon: icons[client.key] || 'book' }))
 })
 
 function archiveFormat(value) {
@@ -269,37 +267,20 @@ const archiveDateRange = computed(() => {
   return data ? `${data.firstDay} → ${data.lastDay} · ${data.days} 天` : ''
 })
 
-function selectArchiveClient(key) {
-  selectedArchiveClient.value = selectedArchiveClient.value === key ? '' : key
-  archiveHover.value = -1
-}
-
-function clearArchiveClient() {
-  selectedArchiveClient.value = ''
-  archiveHover.value = -1
-}
-
 function setArchiveRange(range) {
   archiveRange.value = range
   archiveHover.value = -1
 }
 
-const archiveClientLabel = computed(() => {
-  const key = selectedArchiveClient.value
-  if (!key) return ''
-  return archive.value?.clients?.find(client => client.key === key)?.label || key
-})
-
 const archivePoints = computed(() => {
   const data = archive.value
   if (!data) return []
   const raw = archiveRange.value === 'all' ? data.rhythm?.all : data.rhythm?.month
-  const selected = selectedArchiveClient.value
   return (raw || []).map(point => {
     const byClient = point.byClient || {}
     const segments = (data.clients || [])
       .map(client => ({ key: client.key, color: client.color, value: Number(byClient[client.key]) || 0 }))
-      .filter(segment => segment.value > 0 && (!selected || segment.key === selected))
+      .filter(segment => segment.value > 0)
     const total = segments.reduce((sum, segment) => sum + segment.value, 0)
     return { date: point.date, label: point.label || String(point.date || '').slice(5), total, segments }
   })
@@ -553,7 +534,6 @@ onBeforeUnmount(() => {
                 :base-unit="archiveRingUnit"
                 :format-value="archiveFormat"
                 aria-label="Token Monitor 档案按客户端支出环形图"
-                @select="selectArchiveClient"
               />
             </div>
             <div class="bp-archive-main">
@@ -566,10 +546,6 @@ onBeforeUnmount(() => {
               <div class="bp-archive-rhythm">
                 <div class="bp-rhythm-head">
                   <span class="bp-rhythm-title">支出节奏</span>
-                  <span v-if="archiveClientLabel" class="bp-rhythm-filter">
-                    {{ archiveClientLabel }}
-                    <button type="button" aria-label="清除客户端筛选" title="清除筛选" @click="clearArchiveClient">×</button>
-                  </span>
                   <span class="bp-rhythm-readout">{{ archiveReadout }}</span>
                   <span class="bp-archive-seg" role="tablist" aria-label="时间范围">
                     <button type="button" role="tab" :aria-selected="archiveRange === '30d'" :class="{ on: archiveRange === '30d' }" @click="setArchiveRange('30d')">30 天</button>
@@ -597,7 +573,6 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
-          <p class="bp-archive-note">数据来自 Token Monitor 本地档案（已收录至 BongProject 数据库）· 点击环形图图例可筛选客户端</p>
         </template>
         <p v-else class="bp-quota-empty">暂无 Token 档案数据</p>
       </section>
@@ -696,9 +671,6 @@ onBeforeUnmount(() => {
 .bp-archive-rhythm { padding: 8px 10px 7px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: color-mix(in srgb, var(--bm-bg-hover) 26%, var(--bm-bg-card)); }
 .bp-rhythm-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; color: var(--bm-text-muted); font-size: 10.5px; white-space: nowrap; }
 .bp-rhythm-title { color: var(--bm-text-secondary); font-weight: 650; }
-.bp-rhythm-filter { display: inline-flex; align-items: center; gap: 2px; padding: 1px 2px 1px 6px; border-radius: 999px; background: var(--bm-bg-hover); color: var(--bm-text-secondary); font: 10px var(--bm-font-data); }
-.bp-rhythm-filter button { width: 14px; height: 14px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--bm-text-muted); cursor: pointer; line-height: 1; }
-.bp-rhythm-filter button:hover { background: var(--bm-bg-card); color: var(--bm-text-primary); }
 .bp-rhythm-readout { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--bm-text-secondary); font: 550 10.5px var(--bm-font-data); }
 .bp-archive-seg { display: inline-flex; flex: none; padding: 2px; border-radius: 999px; background: var(--bm-bg-hover); }
 .bp-archive-seg button { height: 18px; padding: 0 8px; border: 0; border-radius: 999px; background: transparent; color: var(--bm-text-muted); font: 10px var(--bm-font-data); cursor: pointer; transition: background 180ms ease, color 180ms ease, box-shadow 180ms ease; }
@@ -711,7 +683,6 @@ onBeforeUnmount(() => {
 .bp-archive-bar.is-hot span { opacity: 1; }
 .bp-archive-bar.is-empty { opacity: .4; }
 .bp-archive-axis { display: flex; justify-content: space-between; margin-top: 3px; color: var(--bm-text-muted); font: 9.5px var(--bm-font-data); }
-.bp-archive-note { margin: 7px 2px 0; color: var(--bm-text-muted); font-size: 9.5px; }
 @keyframes bp-archive-grow { from { transform: scaleY(0); } to { transform: scaleY(1); } }
 @media (max-width: 1080px) { .bp-archive-body { grid-template-columns: 1fr; } .bp-archive-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (prefers-reduced-motion: reduce) { .bp-archive-bar span { animation: none; } }

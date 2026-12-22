@@ -774,6 +774,100 @@ function pickFiles(event) {
   event.target.value = ''
 }
 
+async function addPathAttachment(filePath, name = '') {
+  const target = String(filePath || '')
+  if (!target) return
+  const key = draftStorageKey.value
+  localError.value = ''
+  uploading.value += 1
+  try {
+    const added = await store.addAttachment({ filePath: target, name: name || target.split('/').pop() || '附件' })
+    if (draftStorageKey.value !== key && added) {
+      const index = (store.attachments || []).findIndex(item => item?.fileId === added.fileId)
+      if (index >= 0) store.removeAttachment(index)
+    }
+  } catch (failure) {
+    localError.value = errorMessage(failure)
+  } finally {
+    uploading.value -= 1
+  }
+}
+
+function folderReference(absPath) {
+  const raw = String(absPath || '').trim().replace(/\/+$/, '')
+  if (!raw.startsWith('/')) return ''
+  const root = String(workspaceRoot.value || '').trim().replace(/\/+$/, '')
+  if (root && raw.startsWith(`${root}/`)) {
+    const relative = raw.slice(root.length + 1)
+    if (relative) return relative
+  }
+  return raw
+}
+
+function insertFolderReference(absPath) {
+  const reference = folderReference(absPath)
+  if (!reference) return
+  appendMention(`${reference}/`)
+}
+
+async function resolveDroppedReference(payload) {
+  if (!payload || typeof payload !== 'object') return null
+  const type = String(payload.type || '')
+  if (type === 'asset') {
+    const direct = String(payload.absolute || '')
+    if (direct.startsWith('/')) return { kind: 'file', path: direct, name: String(payload.name || '') }
+    const assetId = Number(payload.assetId)
+    if (!Number.isSafeInteger(assetId) || assetId <= 0) return null
+    try {
+      const resolved = await window.electronAPI?.resolveWorkbenchFile?.(props.projectId, { type: 'asset', assetId })
+      if (resolved?.path) return { kind: 'file', path: resolved.path, name: String(resolved.name || payload.name || '') }
+    } catch { /* 资产已不可用时按无法附加处理 */ }
+    return null
+  }
+  if (type === 'dir') {
+    const target = String(payload.path || '')
+    return target.startsWith('/') ? { kind: 'dir', path: target, name: String(payload.name || '') } : null
+  }
+  if (type === 'local' || type === 'path') {
+    const target = String(payload.path || '').replace(/^file:\/\//, '')
+    return target.startsWith('/') ? { kind: 'file', path: target, name: String(payload.name || '') } : null
+  }
+  if (type === 'chat-file') {
+    const href = String(payload.path || '')
+    if (!href) return null
+    try {
+      const resolved = await window.electronAPI?.resolveChatFile?.(props.projectId, payload.sessionId || '', href)
+      const target = String(resolved?.absolute || '')
+      if (target.startsWith('/')) return { kind: 'file', path: target, name: String(resolved.name || '') }
+    } catch { /* 无法解析时忽略 */ }
+  }
+  return null
+}
+
+function readDroppedReference(event) {
+  const dataTransfer = event.dataTransfer
+  if (!dataTransfer) return null
+  const parse = value => {
+    try { return JSON.parse(value || 'null') } catch { return null }
+  }
+  const workbench = parse(dataTransfer.getData('application/x-bong-workbench-file'))
+  if (workbench && typeof workbench === 'object') return workbench
+  const local = parse(dataTransfer.getData('application/x-bong-local-asset'))
+  if (local?.localPath) return { type: local.kind === 'folder' ? 'dir' : 'local', path: local.localPath, name: local.name || '' }
+  return null
+}
+
+async function addDroppedFiles(files) {
+  for (const file of Array.from(files || [])) {
+    const target = window.electronAPI?.getDroppedFilePath?.(file) || ''
+    if (target && window.electronAPI?.inspectLocalPaths) {
+      const [info] = await window.electronAPI.inspectLocalPaths([target]).catch(() => [])
+      if (info?.isDirectory) { insertFolderReference(info.path); continue }
+    }
+    await addFiles([file])
+  }
+}
+
 function isImageAttachment(item) {
   return Boolean(item) && (item.kind === 'image' || String(item.mediaType || '').startsWith('image/'))
 }
@@ -813,10 +907,19 @@ function onPaste(event) {
   addFiles(files)
 }
 
-function onDrop(event) {
+async function onDrop(event) {
   dragging.value = false
+  const payload = readDroppedReference(event)
+  if (payload) {
+    event.preventDefault()
+    const entry = await resolveDroppedReference(payload)
+    if (!entry) { notify('无法附加这个项目'); return }
+    if (entry.kind === 'dir') insertFolderReference(entry.path)
+    else await addPathAttachment(entry.path, entry.name)
+    return
+  }
   const files = [...(event.dataTransfer?.files || [])]
-  if (files.length) { event.preventDefault(); addFiles(files) }
+  if (files.length) { event.preventDefault(); await addDroppedFiles(files) }
 }
 
 function onKeydown(event) {
@@ -1393,8 +1496,8 @@ onBeforeUnmount(() => {
 .bp-kimi-model-ring.is-busy { animation: bp-kimi-ring-spin 1.15s linear infinite; }
 @keyframes bp-kimi-ring-spin { to { transform: rotate(360deg); } }
 .bp-kimi-round { display: grid; place-items: center; width: 32px; height: 32px; flex: none; padding: 0; border: 0; border-radius: 50%; background: var(--bm-bg-hover); color: var(--bm-text-muted); transition: background 140ms ease, color 140ms ease; }
-.bp-kimi-round.is-send:not(:disabled) { background: #1f1f1f; color: #fff; }
-.bp-kimi-round.is-send:not(:disabled):hover { background: #3a3a3a; }
+.bp-kimi-round.is-send:not(:disabled) { background: var(--bm-primary); color: #fff; }
+.bp-kimi-round.is-send:not(:disabled):hover { background: var(--bm-primary-hover); }
 .bp-kimi-round.is-send:disabled { color: var(--bm-text-muted); }
 .bp-kimi-round.is-send svg { width: 16px; height: 16px; }
 .bp-kimi-round.is-stop { background: #f6e8e4; color: #a13a2f; }
@@ -1430,7 +1533,7 @@ onBeforeUnmount(() => {
 @keyframes bp-kimi-ghost-in { from { opacity: 0; } }
 .bp-kimi-textarea::placeholder { color: var(--bm-text-muted); }
 .bp-kimi-textarea:disabled { cursor: not-allowed; }
-.bp-kimi-send { display: grid; place-items: center; width: 32px; height: 32px; flex: none; margin-bottom: 2px; padding: 0; border: 0; border-radius: 50%; background: var(--bm-accent-blue); color: #fff; }
+.bp-kimi-send { display: grid; place-items: center; width: 32px; height: 32px; flex: none; margin-bottom: 2px; padding: 0; border: 0; border-radius: 50%; background: var(--bm-primary); color: #fff; }
 .bp-kimi-send:hover:not(:disabled) { filter: brightness(1.06); }
 .bp-kimi-send:disabled { background: var(--bm-bg-hover); color: var(--bm-text-muted); }
 .bp-kimi-send.is-stop { background: #dc2626; }

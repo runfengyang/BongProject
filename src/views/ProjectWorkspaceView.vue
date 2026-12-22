@@ -44,6 +44,7 @@ let railDragClickGuard = null
 let railDragClickTimer = null
 let unsubscribeProject = null
 let unsubscribeProjectLive = null
+let unsubscribeScreenshot = null
 let projectLiveTimer = null
 let workspaceResizeObserver = null
 const SPLIT_DIVIDER_WIDTH = 9
@@ -59,6 +60,23 @@ const SECTIONS = [
 
 function sectionLabel(id) {
   return SECTIONS.find(item => item.id === id)?.label || '其他'
+}
+function splitStorageKey(projectId) {
+  return `bongproject:workspace-split:${projectId}`
+}
+function saveSplitState() {
+  try {
+    localStorage.setItem(splitStorageKey(props.projectId), JSON.stringify({ section: cloneSection.value, ratio: splitRatio.value }))
+  } catch { /* 本地存储不可用时忽略 */ }
+}
+function restoreSplitState() {
+  let saved = null
+  try { saved = JSON.parse(localStorage.getItem(splitStorageKey(props.projectId)) || 'null') } catch { saved = null }
+  if (!saved || typeof saved !== 'object') return
+  const ratio = Number(saved.ratio)
+  splitRatio.value = Number.isFinite(ratio) ? Math.max(0.25, Math.min(0.75, ratio)) : 0.5
+  cloneSection.value = SECTIONS.some(item => item.id === saved.section) ? saved.section : ''
+  if (cloneSection.value) nextTick(measureCloneWidth)
 }
 const railMenuLabel = computed(() => sectionLabel(railMenu.value.section))
 const railMenuCanOpen = computed(() => !cloneSection.value)
@@ -206,17 +224,20 @@ function openClone(sectionId) {
   splitRatio.value = 0.5
   if (host) cloneWidth.value = Math.round(Math.max(0, host.clientWidth - SPLIT_DIVIDER_WIDTH) * 0.5)
   cloneSection.value = sectionId
+  saveSplitState()
 }
 function switchCloneTo(sectionId) {
   closeRailMenu()
   if (!cloneSection.value || !sectionId || sectionId === cloneSection.value) return
   cloneSection.value = sectionId
+  saveSplitState()
 }
 function closeClone() {
   closeRailMenu()
   if (!cloneSection.value) return
   cloneSection.value = ''
   cloneWidth.value = 0
+  saveSplitState()
 }
 function startSplitDrag(event) {
   if (event.button !== 0 || !cloneSection.value) return
@@ -233,6 +254,7 @@ function startSplitDrag(event) {
   }
   const up = () => {
     splitDragging.value = false
+    saveSplitState()
     window.removeEventListener('pointermove', move)
     window.removeEventListener('pointerup', up)
     window.removeEventListener('pointercancel', up)
@@ -245,6 +267,7 @@ function resetSplit() {
   if (!cloneSection.value) return
   splitRatio.value = 0.5
   measureCloneWidth()
+  saveSplitState()
 }
 function onRailMenuPointerDown(event) {
   if (railMenu.value.visible && !(event.target instanceof Element && event.target.closest('.bp-rail-context-menu'))) closeRailMenu()
@@ -376,6 +399,29 @@ watch(workspaceMainRef, (el, previous) => {
   measureCloneWidth()
 }, { flush: 'post' })
 
+async function startScreenshot() {
+  if (!api?.startScreenshot) return
+  try {
+    const result = await api.startScreenshot()
+    if (result && result.ok === false) showDropNotice(result.error || '无法开始截图')
+  } catch (failure) {
+    showDropNotice(errorMessage(failure))
+  }
+}
+function onScreenshotDone(payload) {
+  if (!payload?.ok) {
+    if (payload?.error) showDropNotice(payload.error)
+    return
+  }
+  if (payload.action === 'save') {
+    const filename = payload.path ? String(payload.path).split('/').pop() : ''
+    showDropNotice(`截图已保存${filename ? ` · ${filename}` : ''}`)
+    return
+  }
+  const dimensions = payload.width && payload.height ? `${payload.width} × ${payload.height}` : ''
+  showDropNotice(`截图已复制到剪贴板${dimensions ? ` · ${dimensions}` : ''}`)
+}
+
 async function load() {
   loading.value = true
   error.value = ''
@@ -411,7 +457,10 @@ async function syncProject() {
     tabs.open(next, props.section)
   } catch { /* 项目暂时不可读时保留当前内容 */ }
 }
-watch(() => props.projectId, load)
+watch(() => props.projectId, id => {
+  load()
+  restoreSplitState()
+})
 watch(() => props.section, section => {
   if (project.value) tabs.setSection(props.projectId, section)
   closeRailMenu()
@@ -422,10 +471,12 @@ watch(() => [props.projectId, props.section], ([, section]) => {
 watch(() => props.projectId, () => {
   if (props.section !== 'workbench') workbenchVisited.value = false
   closeRailMenu()
-  closeClone()
 })
 watch(cloneSection, clearWorkbenchDrop)
-onMounted(load)
+onMounted(() => {
+  restoreSplitState()
+  load()
+})
 onMounted(() => {
   scheduleRailGlider()
   window.addEventListener('resize', scheduleRailGlider)
@@ -436,6 +487,7 @@ onMounted(() => {
   window.addEventListener('drop', clearWorkbenchDrop)
   unsubscribeProject = api.onProjectDbChange?.(scheduleProjectSync) || null
   unsubscribeProjectLive = onLiveChange(props.projectId, 'project', scheduleProjectSync)
+  unsubscribeScreenshot = api.onScreenshotDone?.(onScreenshotDone) || null
 })
 function scheduleProjectSync() {
   clearTimeout(projectLiveTimer)
@@ -445,6 +497,8 @@ onBeforeUnmount(() => {
   unsubscribeProject?.()
   unsubscribeProjectLive?.()
   unsubscribeProjectLive = null
+  unsubscribeScreenshot?.()
+  unsubscribeScreenshot = null
   clearTimeout(projectLiveTimer)
   projectLiveTimer = null
   workspaceResizeObserver?.disconnect()
@@ -478,6 +532,13 @@ onBeforeUnmount(() => {
           <RouterLink v-for="item in SECTIONS" :key="item.id" :ref="el => setRailLink(el, item.id)" :to="{ name: 'Project', params: { id: projectId, section: item.id } }" class="bp-rail-link" :class="{ active: section === item.id }" :data-label="item.label" :aria-label="item.label" :aria-current="section === item.id ? 'page' : undefined" draggable="false" @dragstart.prevent @pointerdown="startRailDrag(item.id, $event)" @contextmenu.prevent="openRailMenu(item, $event)">
             <RailIcon :name="item.id" />
           </RouterLink>
+          <button type="button" class="bp-rail-shot" title="截图 · 捕获区域" aria-label="截图 · 捕获区域" @click="startScreenshot">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M6.6 3.5v12.9a1 1 0 0 0 1 1h12.9"/>
+              <path d="M3.5 6.6h12.9a1 1 0 0 1 1 1v12.9"/>
+              <path d="M9.7 12.1h4.6" stroke="var(--bm-accent-blue)" stroke-width="1.9"/>
+            </svg>
+          </button>
           <ThemeDock class="bp-rail-theme" />
         </nav>
         <div ref="workspaceMainRef" class="bp-workspace-main" :class="{ 'has-clone': Boolean(cloneSection), 'is-split-dragging': splitDragging }">

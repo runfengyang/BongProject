@@ -326,6 +326,6 @@ defineExpose({ show, hide })
 .bs-dialog .bm-btn { min-height: 30px; padding: 0 12px; border-radius: 999px; font: 500 11.5px var(--bm-font-ui); }
 .bs-dialog .bm-btn-ghost { border: 0; background: transparent; color: var(--bm-text-secondary); }
 .bs-dialog .bm-btn-ghost:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
-.bs-dialog .bm-btn-primary { border: 0; background: #111; color: #fff; box-shadow: none; }
-.bs-dialog .bm-btn-primary:hover:not(:disabled) { background: #2c2c2c; }
+.bs-dialog .bm-btn-primary { border: 0; background: var(--bm-primary); color: #fff; box-shadow: none; }
+.bs-dialog .bm-btn-primary:hover:not(:disabled) { background: var(--bm-primary-hover); }
 </style>

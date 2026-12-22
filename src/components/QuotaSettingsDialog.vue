@@ -564,7 +564,7 @@ defineExpose({ open })
 .bp-quota-enable { margin-left: auto; gap: 4px; color: var(--bm-text-muted); font-size: 9.5px; }
 .bp-quota-enable input[type="checkbox"] { appearance: none; -webkit-appearance: none; position: relative; width: 24px; height: 14px; border: 0; border-radius: 999px; background: var(--bm-border-default); transition: background 140ms ease; cursor: pointer; }
 .bp-quota-enable input[type="checkbox"]::after { content: ''; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--bm-bg-card); box-shadow: 0 1px 2px rgb(0 0 0 / .2); transition: transform 140ms ease; }
-.bp-quota-enable input[type="checkbox"]:checked { background: var(--bm-text-primary); }
+.bp-quota-enable input[type="checkbox"]:checked { background: var(--bm-primary); }
 .bp-quota-enable input[type="checkbox"]:checked::after { transform: translateX(10px); }
 .bp-quota-enable input[type="checkbox"]:focus-visible { outline: 2px solid color-mix(in srgb, var(--bm-accent-blue) 55%, transparent); outline-offset: 2px; }
 .bp-quota-configure { min-height: 20px; padding: 1px 6px; border: 0; border-radius: 5px; background: transparent; color: var(--bm-text-muted); font-size: 9.5px; }
@@ -591,7 +591,7 @@ defineExpose({ open })
 .bp-quota-dialog .bm-modal-footer .bm-btn { min-height: 32px; height: 32px; padding: 0 14px; border-radius: 999px; font: 500 12px var(--bm-font-ui); }
 .bp-quota-dialog .bm-modal-footer .bm-btn-ghost { border: 0; background: transparent; color: var(--bm-text-secondary); }
 .bp-quota-dialog .bm-modal-footer .bm-btn-ghost:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
-.bp-quota-dialog .bm-modal-footer .bm-btn-primary { border: 0; background: #111; color: #fff; box-shadow: none; }
-.bp-quota-dialog .bm-modal-footer .bm-btn-primary:hover:not(:disabled) { background: #2c2c2c; }
+.bp-quota-dialog .bm-modal-footer .bm-btn-primary { border: 0; background: var(--bm-primary); color: #fff; box-shadow: none; }
+.bp-quota-dialog .bm-modal-footer .bm-btn-primary:hover:not(:disabled) { background: var(--bm-primary-hover); }
 @media (max-width: 640px) { .bp-quota-profile-grid { grid-template-columns: 1fr; } .bp-quota-options-actions { margin-left: 0; } }
 </style>

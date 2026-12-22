@@ -850,7 +850,10 @@ async function main() {
   const context = createServices(config)
   const server = createMcpServer(context)
   const transport = new StdioServerTransport()
+  let shuttingDown = false
   const shutdown = async () => {
+    if (shuttingDown) return
+    shuttingDown = true
     try { await server.close() } catch { /* ignore */ }
     context.close()
     process.exit(0)
@@ -859,6 +862,9 @@ async function main() {
   process.on('SIGTERM', shutdown)
   process.on('uncaughtException', error => { console.error(error); shutdown() })
   process.on('unhandledRejection', error => { console.error(error); shutdown() })
+  // 客户端退出后 stdin 会关闭；没有这一步，服务器进程会一直挂着占内存。
+  process.stdin.on('end', shutdown)
+  process.stdin.on('close', shutdown)
   await server.connect(transport)
 }
 

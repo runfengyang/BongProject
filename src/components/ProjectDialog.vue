@@ -68,7 +68,7 @@ defineExpose({ open })
 .bp-project-dialog .bm-btn { min-height: 38px; padding: 0 17px; border: 0; border-radius: 999px; font: 500 13px var(--bm-font-ui); white-space: nowrap; }
 .bp-project-dialog .bm-btn-ghost { background: transparent; color: var(--bm-text-secondary); }
 .bp-project-dialog .bm-btn-ghost:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
-.bp-project-dialog .bm-btn-primary { background: #111; color: #fff; box-shadow: none; }
-.bp-project-dialog .bm-btn-primary:hover:not(:disabled) { background: #2c2c2c; }
+.bp-project-dialog .bm-btn-primary { background: var(--bm-primary); color: #fff; box-shadow: none; }
+.bp-project-dialog .bm-btn-primary:hover:not(:disabled) { background: var(--bm-primary-hover); }
 .bp-project-dialog .bm-btn:disabled { opacity: .5; }
 </style>

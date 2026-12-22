@@ -1097,7 +1097,7 @@ onBeforeUnmount(() => {
 .wb-pdf-search { display: flex; align-items: center; gap: 5px; flex: none; min-height: 38px; padding: 5px 10px; border-bottom: 1px solid var(--bm-border-default); background: color-mix(in srgb, var(--bm-accent-blue) 5%, #fbfbfa); }
 .wb-pdf-search > svg { width: 14px; height: 14px; flex: none; color: var(--bm-accent-blue-hover); }
 .wb-pdf-search input { flex: 1; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--bm-border-default); border-radius: 4px; background: var(--bm-bg-card); color: var(--bm-text-primary); font-size: 12.5px; }
-.wb-pdf-search-go { height: 26px; padding: 0 9px; border: 0; border-radius: 4px; background: var(--bm-accent-blue); color: #fff; font-size: 11.5px; }
+.wb-pdf-search-go { height: 26px; padding: 0 9px; border: 0; border-radius: 4px; background: var(--bm-primary); color: #fff; font-size: 11.5px; }
 .wb-pdf-search-go:disabled { opacity: .5; }
 .wb-pdf-search-count { color: var(--bm-text-muted); font: 11px var(--bm-font-data); white-space: nowrap; }
 .wb-pdf-menu { min-width: 220px; }
@@ -1155,7 +1155,7 @@ onBeforeUnmount(() => {
 .wb-pdf-mark-rename { display: flex; flex: 1; min-width: 0; align-items: center; gap: 3px; padding: 4px 3px 4px 6px; }
 .wb-pdf-mark-rename input { flex: 1; min-width: 0; height: 23px; padding: 0 6px; border: 1px solid var(--bm-border-default); border-radius: 4px; outline: none; background: var(--bm-bg-page); color: var(--bm-text-primary); font-size: 10.5px; }
 .wb-pdf-mark-rename input:focus { border-color: var(--bm-accent-blue); }
-.wb-pdf-mark-rename button { height: 23px; flex: none; padding: 0 5px; border: 0; border-radius: 4px; background: var(--bm-accent-blue); color: #fff; font-size: 9.5px; }
+.wb-pdf-mark-rename button { height: 23px; flex: none; padding: 0 5px; border: 0; border-radius: 4px; background: var(--bm-primary); color: #fff; font-size: 9.5px; }
 .wb-pdf-mark-rename button.is-cancel { background: transparent; color: var(--bm-text-muted); }
 .wb-pdf-composer-backdrop { position: fixed; inset: 0; z-index: 1500; display: grid; place-items: center; padding: 24px; background: rgb(20 22 26 / .22); backdrop-filter: blur(2px); }
 .wb-pdf-composer { width: min(420px, 92vw); padding: 14px; border: 1px solid rgb(0 0 0 / .08); border-radius: 12px; background: var(--bm-bg-card); box-shadow: 0 22px 60px rgb(0 0 0 / .24); }
@@ -1165,6 +1165,6 @@ onBeforeUnmount(() => {
 .wb-pdf-composer textarea:focus { border-color: var(--bm-accent-blue); }
 .wb-pdf-composer footer { display: flex; justify-content: flex-end; gap: 7px; margin-top: 10px; }
 .wb-pdf-composer footer button { height: 28px; padding: 0 11px; border: 1px solid var(--bm-border-default); border-radius: 6px; background: var(--bm-bg-card); color: var(--bm-text-secondary); font-size: 11px; }
-.wb-pdf-composer footer .wb-pdf-composer-save { border-color: transparent; background: var(--bm-accent-blue); color: #fff; }
+.wb-pdf-composer footer .wb-pdf-composer-save { border-color: transparent; background: var(--bm-primary); color: #fff; }
 .wb-pdf-composer footer .wb-pdf-composer-save:disabled { opacity: .5; }
 </style>

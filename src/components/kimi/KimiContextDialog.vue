@@ -576,7 +576,7 @@ onBeforeUnmount(() => {
 .ctx-window-selects { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, .85fr); gap: 6px; }
 .ctx-actions { display: flex; gap: 8px; margin-top: 2px; }
 .ctx-primary, .ctx-ghost { display: inline-flex; flex: 1; align-items: center; justify-content: center; height: 34px; padding: 0 12px; border: 0; border-radius: 999px; font-size: 12.5px; font-weight: 600; cursor: pointer; transition: background 140ms ease, filter 140ms ease, transform 100ms ease, opacity 140ms ease; }
-.ctx-primary { background: var(--bm-accent-blue); color: #fff; }
+.ctx-primary { background: var(--bm-primary); color: #fff; }
 .ctx-primary:hover:not(:disabled) { filter: brightness(1.06); }
 .ctx-primary:active:not(:disabled), .ctx-ghost:active { transform: scale(.985); }
 .ctx-primary:disabled { opacity: .55; cursor: default; }

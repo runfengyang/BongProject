@@ -1898,24 +1898,37 @@ async function updateSessionsState(targets, changes) {
       sessions.value = sessions.value.map(item => updatedById.has(item.id) ? { ...item, ...updatedById.get(item.id) } : item)
     }
     const archiveChanged = Object.hasOwn(changes, 'is_archived')
-    if (archiveChanged) {
-      playListSwitch(changes.is_archived ? 'right' : 'left')
-      statusFilter.value = changes.is_archived ? 'done' : 'active'
-      selectedIds.value = []
-      selectionAnchorId.value = ''
-    }
+    const archivedIds = new Set(ids)
+    const orderBefore = groupedSessions.value.flatMap(item => [item.id, ...item.children.map(child => child.id)])
+    const anchorId = archivedIds.has(selectedId.value) ? selectedId.value : primary.id
+    const anchorIndex = Math.max(0, orderBefore.indexOf(anchorId))
     mergeUpdated()
     await loadSessions()
     mergeUpdated()
     const current = updatedById.get(selected.value?.id)
     if (current) selected.value = { ...selected.value, ...current }
     if (archiveChanged) {
-      await openSession(primary.id, true)
-      if (selectedId.value === primary.id && selected.value?.id !== primary.id) {
-        await nextTick()
-        selectedId.value = ''
-        await openSession(primary.id, true)
+      // 标记完成后停留在当前列表，自动切到下一条对话；没有下一条时显示空白界面。
+      const orderAfter = groupedSessions.value.flatMap(item => [item.id, ...item.children.map(child => child.id)])
+      const remaining = orderAfter.filter(id => !archivedIds.has(id))
+      let nextId = ''
+      if (remaining.length) {
+        for (let index = anchorIndex; index < orderBefore.length; index++) {
+          const candidate = orderBefore[index]
+          if (remaining.includes(candidate)) { nextId = candidate; break }
+        }
+        if (!nextId) {
+          for (let index = anchorIndex - 1; index >= 0; index--) {
+            const candidate = orderBefore[index]
+            if (remaining.includes(candidate)) { nextId = candidate; break }
+          }
+        }
+        if (!nextId) nextId = remaining[0]
       }
+      selectedIds.value = []
+      selectionAnchorId.value = ''
+      if (nextId) await openSession(nextId, true)
+      else { selectedId.value = ''; selected.value = null }
     } else if (!visibleSessionIds().has(selectedId.value) && firstSession()) await openSession(firstSession().id)
   } catch (failure) {
     notice.value = errorMessage(failure)
@@ -3541,7 +3554,7 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat-rail-actions > button:hover::after, .bp-chat-rail-actions > button:focus-visible::after { opacity: 1; transform: none; }
 .bp-chat-rail-actions > button:hover, .bp-chat-rail-actions > button:focus-visible { z-index: 30; }
 .bp-chat-new-session { display: grid; place-items: center; width: 27px; height: 27px; flex: none; padding: 0; border: 1px solid var(--bm-border-subtle); border-radius: 50%; background: color-mix(in srgb, var(--bm-bg-card) 82%, transparent); color: var(--bm-text-secondary); }
-.bp-chat-new-session:hover:not(:disabled) { background: var(--bm-accent-blue); color: #fff; }
+.bp-chat-new-session:hover:not(:disabled) { background: var(--bm-primary); color: #fff; }
 .bp-chat-new-session:disabled svg { opacity: .45; }
 .bp-chat-new-session svg { width: 14px; height: 14px; }
 .bp-chat-mode-toggle { display: grid; place-items: center; width: 27px; height: 27px; flex: none; padding: 0; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: color-mix(in srgb, var(--bm-bg-card) 82%, transparent); color: var(--bm-text-secondary); transition: background var(--kimi-duration-fast) var(--kimi-ease-out), color var(--kimi-duration-fast) var(--kimi-ease-out); }
@@ -3632,7 +3645,7 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat-head { display: flex; align-items: center; gap: 8px; min-height: 49px; flex: none; padding: 10px 18px; border-bottom: 1px solid var(--bm-border-subtle); }
 .bp-chat-head h2 { min-width: 0; overflow: hidden; font-family: var(--bm-font-ui); font-size: 14px; font-weight: 600; letter-spacing: -.01em; text-overflow: ellipsis; white-space: nowrap; }
 .bp-chat-head-new { display: grid; place-items: center; width: 24px; height: 24px; flex: none; margin-left: -6px; padding: 0; border: 1px solid var(--bm-border-subtle); border-radius: 50%; background: color-mix(in srgb, var(--bm-bg-card) 82%, transparent); color: var(--bm-text-secondary); transition: background 140ms ease, color 140ms ease; }
-.bp-chat-head-new:hover:not(:disabled) { background: var(--bm-accent-blue); color: #fff; }
+.bp-chat-head-new:hover:not(:disabled) { background: var(--bm-primary); color: #fff; }
 .bp-chat-head-new:disabled svg { opacity: .45; }
 .bp-chat-head-new svg { width: 13px; height: 13px; }
 .bp-chat-head-new + .bp-chat-head-title { margin-left: 0; }
@@ -3672,8 +3685,8 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat-rename .bm-btn { min-height: 38px; padding: 0 17px; border: 0; border-radius: 999px; font: 500 13px var(--bm-font-ui); white-space: nowrap; }
 .bp-chat-rename .bm-btn-ghost { background: transparent; color: var(--bm-text-secondary); }
 .bp-chat-rename .bm-btn-ghost:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
-.bp-chat-rename .bm-btn-primary { background: #111; color: #fff; box-shadow: none; }
-.bp-chat-rename .bm-btn-primary:hover:not(:disabled) { background: #2c2c2c; }
+.bp-chat-rename .bm-btn-primary { background: var(--bm-primary); color: #fff; box-shadow: none; }
+.bp-chat-rename .bm-btn-primary:hover:not(:disabled) { background: var(--bm-primary-hover); }
 .bp-chat-rename .bm-btn-danger { background: #d93025; color: #fff; }
 .bp-chat-rename .bm-btn-danger:hover:not(:disabled) { background: #b42318; }
 .bp-chat-rename .bm-btn:disabled { opacity: .5; }
@@ -3973,7 +3986,7 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat-rail-actions > button:hover::after, .bp-chat-rail-actions > button:focus-visible::after { opacity: 1; transform: none; }
 .bp-chat-rail-actions > button:hover, .bp-chat-rail-actions > button:focus-visible { z-index: 30; }
 .bp-chat-new-session { display: grid; place-items: center; width: 27px; height: 27px; flex: none; padding: 0; border: 1px solid var(--bm-border-subtle); border-radius: 50%; background: color-mix(in srgb, var(--bm-bg-card) 82%, transparent); color: var(--bm-text-secondary); }
-.bp-chat-new-session:hover:not(:disabled) { background: var(--bm-accent-blue); color: #fff; }
+.bp-chat-new-session:hover:not(:disabled) { background: var(--bm-primary); color: #fff; }
 .bp-chat-new-session:disabled svg { opacity: .45; }
 .bp-chat-new-session svg { width: 14px; height: 14px; }
 .bp-chat-mode-toggle { display: grid; place-items: center; width: 27px; height: 27px; flex: none; padding: 0; border: 1px solid var(--bm-border-subtle); border-radius: 50%; background: color-mix(in srgb, var(--bm-bg-card) 82%, transparent); color: var(--bm-text-secondary); transition: background var(--kimi-duration-fast) var(--kimi-ease-out), color var(--kimi-duration-fast) var(--kimi-ease-out); }
@@ -4104,8 +4117,8 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat-rename .bm-btn { min-height: 38px; padding: 0 17px; border: 0; border-radius: 999px; font: 500 13px var(--bm-font-ui); white-space: nowrap; }
 .bp-chat-rename .bm-btn-ghost { background: transparent; color: var(--bm-text-secondary); }
 .bp-chat-rename .bm-btn-ghost:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
-.bp-chat-rename .bm-btn-primary { background: #111; color: #fff; box-shadow: none; }
-.bp-chat-rename .bm-btn-primary:hover:not(:disabled) { background: #2c2c2c; }
+.bp-chat-rename .bm-btn-primary { background: var(--bm-primary); color: #fff; box-shadow: none; }
+.bp-chat-rename .bm-btn-primary:hover:not(:disabled) { background: var(--bm-primary-hover); }
 .bp-chat-rename .bm-btn-danger { background: #d93025; color: #fff; }
 .bp-chat-rename .bm-btn-danger:hover:not(:disabled) { background: #b42318; }
 .bp-chat-rename .bm-btn:disabled { opacity: .5; }
@@ -4581,7 +4594,7 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat-notice.bp-error { margin: 8px 16px 0; padding: 7px 10px; border: 1px solid rgba(184, 67, 28, .18); border-radius: 10px; background: var(--ember-soft); color: var(--ember); font-size: 11px; }
 .bp-chat-notice-close { color: var(--ember); }
 .bp-kimi-auth-strip { margin: 9px 16px 0; padding: 7px 8px 7px 11px; border: 1px solid rgba(138, 106, 37, .24); border-radius: 11px; background: var(--gold-soft); color: var(--ink-2); font-size: 11px; }
-.bp-kimi-auth-strip .bm-btn { height: 25px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--ink); color: #fff; font-size: 10.5px; font-weight: 500; }
+.bp-kimi-auth-strip .bm-btn { height: 25px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--bm-primary); color: #fff; font-size: 10.5px; font-weight: 500; }
 
 /* Thread */
 .bp-chat-thread { background: #fff; }
@@ -4802,8 +4815,8 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat-rename .bm-btn:active:not(:disabled) { transform: scale(.95); }
 .bp-chat-rename .bm-btn-ghost { background: transparent; color: var(--ink-3); }
 .bp-chat-rename .bm-btn-ghost:hover:not(:disabled) { background: var(--surface); color: var(--ink); }
-.bp-chat-rename .bm-btn-primary { background: var(--ink); color: #fff; }
-.bp-chat-rename .bm-btn-primary:hover:not(:disabled) { background: #2e2f33; }
+.bp-chat-rename .bm-btn-primary { background: var(--bm-primary); color: #fff; }
+.bp-chat-rename .bm-btn-primary:hover:not(:disabled) { background: var(--bm-primary-hover); }
 .bp-chat-rename .bm-btn-danger { background: var(--ember); color: #fff; }
 .bp-chat-rename .bm-btn-danger:hover:not(:disabled) { background: #a23a17; }
 .bp-chat-rename .bm-btn:disabled { opacity: .5; }
@@ -4833,8 +4846,8 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat :deep(.bp-kimi-interaction .bm-btn:active:not(:disabled)) { transform: scale(.95); }
 .bp-chat :deep(.bp-kimi-interaction .bm-btn-ghost) { border-color: transparent; background: transparent; color: var(--ink-3); }
 .bp-chat :deep(.bp-kimi-interaction .bm-btn-ghost:hover:not(:disabled)) { background: var(--surface); color: var(--ink); }
-.bp-chat :deep(.bp-kimi-interaction .bm-btn-primary) { border-color: var(--ink); background: var(--ink); color: #fff; }
-.bp-chat :deep(.bp-kimi-interaction .bm-btn-primary:hover:not(:disabled)) { background: #2e2f33; }
+.bp-chat :deep(.bp-kimi-interaction .bm-btn-primary) { border-color: var(--bm-primary); background: var(--bm-primary); color: #fff; }
+.bp-chat :deep(.bp-kimi-interaction .bm-btn-primary:hover:not(:disabled)) { background: var(--bm-primary-hover); }
 .bp-chat :deep(.bp-kimi-question-title) { color: var(--ink); font-size: 11.5px; }
 .bp-chat :deep(.bp-kimi-question-body) { color: var(--ink-5); font-size: 10px; }
 .bp-chat :deep(.bp-kimi-option) { padding: 6px 8px; border: 1px solid var(--edge); border-radius: 10px; color: var(--ink-2); font-size: 11px; }
@@ -4869,8 +4882,8 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat :deep(.bp-kimi-side-composer textarea) { padding: 6px 6px 4px; color: var(--ink); font: 14px/1.5 var(--font-ui); }
 .bp-chat :deep(.bp-kimi-side-composer textarea::placeholder) { color: var(--ink-5); }
 .bp-chat :deep(.bp-side-round) { width: 32px; height: 32px; background: var(--surface-2); color: var(--ink-5); }
-.bp-chat :deep(.bp-side-round.is-send:not(:disabled)) { background: #1f1f1f; color: #fff; }
-.bp-chat :deep(.bp-side-round.is-send:not(:disabled):hover) { background: #3a3a3a; }
+.bp-chat :deep(.bp-side-round.is-send:not(:disabled)) { background: var(--bm-primary); color: #fff; }
+.bp-chat :deep(.bp-side-round.is-send:not(:disabled):hover) { background: var(--bm-primary-hover); }
 .bp-chat :deep(.bp-side-round.is-stop) { background: var(--ember-soft); color: var(--ember); }
 .bp-chat :deep(.bp-side-round.is-stop:hover) { background: #f6e3da; }
 .bp-chat :deep(.bp-side-voice-btn) { width: 30px; height: 30px; color: var(--ink-4); }
@@ -4899,7 +4912,7 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat :deep(.ctx-toggle) { background: var(--surface); }
 .bp-chat :deep(.ctx-toggle button) { height: 22px; border-radius: 999px; font-size: 10px; }
 .bp-chat :deep(.ctx-toggle button.active) { background: #fff; box-shadow: 0 1px 2px rgba(23, 24, 26, .08); font-weight: 500; }
-.bp-chat :deep(.ctx-primary) { background: var(--ink); color: #fff; font-size: 11.5px; font-weight: 500; }
+.bp-chat :deep(.ctx-primary) { background: var(--bm-primary); color: #fff; font-size: 11.5px; font-weight: 500; }
 .bp-chat :deep(.ctx-ghost) { background: var(--surface); color: var(--ink-3); font-size: 11.5px; font-weight: 500; }
 .bp-chat :deep(.ctx-ghost:hover) { background: var(--surface-2); color: var(--ink); }
 .bp-chat :deep(.ctx-window-select select) { height: 30px; border: 1px solid var(--edge); border-radius: 999px; background: #fff; color: var(--ink-2); font-size: 11px; padding: 0 9px; }
@@ -4917,8 +4930,8 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat :deep(.bp-kimi-settings-body) { gap: 9px; padding: 10px 16px 16px; }
 .bp-chat :deep(.bp-kimi-settings .bm-btn) { min-height: 27px; padding: 0 11px; border: 1px solid var(--edge); border-radius: 999px; background: #fff; color: var(--ink-2); font-size: 11px; font-weight: 500; box-shadow: none; }
 .bp-chat :deep(.bp-kimi-settings .bm-btn:hover:not(:disabled)) { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); }
-.bp-chat :deep(.bp-kimi-settings .bm-btn-primary) { border-color: var(--ink); background: var(--ink); color: #fff; }
-.bp-chat :deep(.bp-kimi-settings .bm-btn-primary:hover:not(:disabled)) { background: #2e2f33; border-color: #2e2f33; }
+.bp-chat :deep(.bp-kimi-settings .bm-btn-primary) { border-color: var(--bm-primary); background: var(--bm-primary); color: #fff; }
+.bp-chat :deep(.bp-kimi-settings .bm-btn-primary:hover:not(:disabled)) { background: var(--bm-primary-hover); border-color: var(--bm-primary-hover); }
 
 @media (max-width: 1100px) {
   .bp-chat-head-meta { max-width: 200px; }

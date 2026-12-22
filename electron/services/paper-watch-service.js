@@ -3,7 +3,11 @@ const { randomUUID } = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const readline = require('node:readline')
-const { dialog, shell } = require('electron')
+// MCP 服务以 ELECTRON_RUN_AS_NODE 运行在打包后的 app.asar 里，那里没有 electron 模块；
+// 只有对话框/打开链接这些 GUI 能力需要它，按需取。
+function electronBinding() {
+  try { return require('electron') || {} } catch { return {} }
+}
 
 function binaryPath() {
   const candidates = [
@@ -118,6 +122,8 @@ class PaperWatchService {
   }
 
   async openDialog(options = {}) {
+    const { dialog } = electronBinding()
+    if (!dialog) return null
     const properties = []
     if (options.directory) properties.push('openDirectory')
     if (options.multiple) properties.push('multiSelections')
@@ -133,6 +139,8 @@ class PaperWatchService {
   }
 
   async saveDialog(options = {}) {
+    const { dialog } = electronBinding()
+    if (!dialog) return null
     const result = await dialog.showSaveDialog(this.windowGetter?.() || null, {
       title: options.title || undefined,
       defaultPath: options.defaultPath || undefined,
@@ -142,6 +150,8 @@ class PaperWatchService {
   }
 
   async openExternal(url) {
+    const { shell } = electronBinding()
+    if (!shell) throw new Error('当前环境不支持打开外部链接')
     const parsed = new URL(String(url || ''))
     if (!['http:', 'https:', 'mailto:'].includes(parsed.protocol)) throw new Error('不支持的链接')
     await shell.openExternal(parsed.href)
@@ -149,6 +159,8 @@ class PaperWatchService {
   }
 
   async openPath(target) {
+    const { shell } = electronBinding()
+    if (!shell) throw new Error('当前环境不支持打开文件')
     const error = await shell.openPath(String(target || ''))
     if (error) throw new Error(error)
     return true

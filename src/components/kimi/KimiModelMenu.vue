@@ -374,7 +374,7 @@ onUnmounted(() => {
 .bp-kimi-model-sub.is-efforts { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 9px 7px 9px; }
 .bp-kimi-model-effort { height: 24px; padding: 0 9px; border: 1px solid var(--bm-border-subtle); border-radius: 999px; background: transparent; color: var(--bm-text-secondary); font-size: 10px; }
 .bp-kimi-model-effort:hover { background: var(--bm-bg-hover); }
-.bp-kimi-model-effort.active { border-color: var(--bm-accent-blue); background: var(--bm-accent-blue); color: #fff; }
+.bp-kimi-model-effort.active { border-color: var(--bm-primary); background: var(--bm-primary); color: #fff; }
 .bp-kimi-model-search { display: flex; align-items: center; gap: 7px; height: 38px; padding: 0 12px; border-top: 1px solid var(--bm-border-subtle); color: var(--bm-text-muted); }
 .bp-kimi-model-search svg { width: 14px; height: 14px; flex: none; }
 .bp-kimi-model-search input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: transparent; color: var(--bm-text-primary); font-size: 12px; }
@@ -403,7 +403,7 @@ onUnmounted(() => {
   --bm-border-subtle: var(--line-soft);
   --bm-accent-blue: var(--ink);
   --bm-font-body: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Helvetica Neue', Arial, sans-serif;
-  width: min(232px, calc(100vw - 32px));
+  width: min(252px, calc(100vw - 32px));
   border: 1px solid var(--edge);
   border-radius: 14px;
   background: #fff;
@@ -412,30 +412,30 @@ onUnmounted(() => {
 }
 .bp-kimi-model-menu .bp-kimi-model-scroll { padding: 6px 4px 2px 6px; scrollbar-color: rgba(23, 24, 26, .16) transparent; }
 .bp-kimi-model-menu .bp-kimi-model-actions { background: #fff; border-radius: 0 0 14px 14px; padding: 0 5px 5px; }
-.bp-kimi-model-menu .bp-kimi-model-heading { margin: 3px 8px 2px; color: var(--ink-5); font-size: 9.5px; font-weight: 500; }
+.bp-kimi-model-menu .bp-kimi-model-heading { margin: 3px 8px 2px; color: var(--ink-5); font-size: 10.5px; font-weight: 500; }
 .bp-kimi-model-menu .bp-kimi-model-recent,
 .bp-kimi-model-menu .bp-kimi-model-item { padding: 5px 8px; border-radius: 8px; }
 .bp-kimi-model-menu .bp-kimi-model-recent:hover,
 .bp-kimi-model-menu .bp-kimi-model-item:hover { background: var(--surface); }
-.bp-kimi-model-menu .bp-kimi-model-title { color: var(--ink); font-size: 11.5px; font-weight: 500; }
-.bp-kimi-model-menu .bp-kimi-model-provider { color: var(--ink-5); font-size: 9.5px; }
-.bp-kimi-model-menu .bp-kimi-model-check { width: 12px; height: 12px; color: var(--ink); }
+.bp-kimi-model-menu .bp-kimi-model-title { color: var(--ink); font-size: 13px; font-weight: 500; }
+.bp-kimi-model-menu .bp-kimi-model-provider { color: var(--ink-5); font-size: 10.5px; }
+.bp-kimi-model-menu .bp-kimi-model-check { width: 13px; height: 13px; color: var(--ink); }
 .bp-kimi-model-menu .bp-kimi-model-divider { height: 1px; margin: 5px 6px; background: var(--line-soft); }
-.bp-kimi-model-menu .bp-kimi-model-action { min-height: 30px; padding: 5px 8px; border-radius: 8px; color: var(--ink-2); font-size: 11px; }
+.bp-kimi-model-menu .bp-kimi-model-action { min-height: 31px; padding: 5px 8px; border-radius: 8px; color: var(--ink-2); font-size: 12px; }
 .bp-kimi-model-menu .bp-kimi-model-action:hover:not(:disabled) { background: var(--surface); color: var(--ink); }
-.bp-kimi-model-menu .bp-kimi-model-action-value { color: var(--ink-4); font-size: 10px; }
+.bp-kimi-model-menu .bp-kimi-model-action-value { color: var(--ink-4); font-size: 11px; }
 .bp-kimi-model-menu .bp-kimi-model-chevron { width: 10px; height: 10px; color: var(--ink-5); }
 .bp-kimi-model-menu .bp-kimi-model-sub.is-flyout { border: 1px solid var(--edge); border-radius: 12px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); }
-.bp-kimi-model-menu .bp-kimi-model-subitem { min-height: 27px; padding: 4px 7px; border-radius: 7px; color: var(--ink-3); font-size: 11px; }
+.bp-kimi-model-menu .bp-kimi-model-subitem { min-height: 28px; padding: 4px 7px; border-radius: 7px; color: var(--ink-3); font-size: 12px; }
 .bp-kimi-model-menu .bp-kimi-model-subitem:hover { background: var(--surface); color: var(--ink); }
 .bp-kimi-model-menu .bp-kimi-model-subitem.active { color: var(--ink); font-weight: 500; }
 .bp-kimi-model-menu .bp-kimi-model-tip { border: 1px solid var(--edge); border-radius: 12px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); }
-.bp-kimi-model-menu .bp-kimi-model-tip strong { color: var(--ink); font-size: 11.5px; font-weight: 500; }
-.bp-kimi-model-menu .bp-kimi-model-tip-provider { color: var(--ink-5); font-size: 9.5px; }
-.bp-kimi-model-menu .bp-kimi-model-tip p { color: var(--ink-3); font-size: 10px; }
+.bp-kimi-model-menu .bp-kimi-model-tip strong { color: var(--ink); font-size: 12.5px; font-weight: 500; }
+.bp-kimi-model-menu .bp-kimi-model-tip-provider { color: var(--ink-5); font-size: 10.5px; }
+.bp-kimi-model-menu .bp-kimi-model-tip p { color: var(--ink-3); font-size: 11px; }
 .bp-kimi-model-menu .bp-kimi-model-tip p span { color: var(--ink-4); }
-.bp-kimi-model-menu .bp-kimi-model-search { height: 34px; padding: 0 10px; border-top: 1px solid var(--line-soft); color: var(--ink-4); }
+.bp-kimi-model-menu .bp-kimi-model-search { height: 36px; padding: 0 10px; border-top: 1px solid var(--line-soft); color: var(--ink-4); }
 .bp-kimi-model-menu .bp-kimi-model-search svg { width: 12px; height: 12px; }
-.bp-kimi-model-menu .bp-kimi-model-search input { color: var(--ink); font-size: 11px; }
+.bp-kimi-model-menu .bp-kimi-model-search input { color: var(--ink); font-size: 12px; }
 .bp-kimi-model-menu .bp-kimi-model-search input::placeholder { color: var(--ink-5); }
 </style>

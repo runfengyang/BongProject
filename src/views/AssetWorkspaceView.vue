@@ -116,6 +116,7 @@ const tabbarDropActive = ref(false)
 const tabDropId = ref('')
 const dropTargetKey = ref('')
 const contextMenu = ref({ visible: false, x: 0, y: 0, target: null })
+const shareMenu = ref({ visible: false, x: 0, y: 0, loading: false, error: '', services: [], paths: [], target: null })
 const addMenuOpen = ref(false)
 const sideScroll = ref(null)
 const tableWrap = ref(null)
@@ -358,6 +359,7 @@ const MENU_PATHS = {
   unlink: 'M10 13a5 5 0 0 0 7 0l2-2a5 5 0 0 0-7-7l-1 1M14 11a5 5 0 0 0-7 0l-2 2a5 5 0 0 0 7 7l1-1',
   tab: 'M4 5h16v14H4zM4 9h16',
   details: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18ZM12 10v5M12 7h.01',
+  share: 'M12 15V4M8.5 7.5 12 4l3.5 3.5M5 12v7h14v-7',
   all: 'M4 5h16M4 12h16M4 19h16'
 }
 
@@ -1556,14 +1558,15 @@ function showDragGhost(event, entry) {
   requestAnimationFrame(() => ghost.remove())
 }
 function workbenchDragPayload(entry) {
-  if (entry?.kind === 'file') return JSON.stringify({ type: 'asset', assetId: entry.fileId, name: entry.name, kind: entry.assetKind || 'other', path: entry.path })
+  if (entry?.localPath) {
+    return JSON.stringify({ type: entry.kind === 'folder' ? 'dir' : 'local', path: entry.localPath, name: entry.name })
+  }
+  if (entry?.kind === 'file') return JSON.stringify({ type: 'asset', assetId: entry.fileId, name: entry.name, kind: entry.assetKind || 'other', path: entry.path, absolute: entryPath(entry) })
   if (entry?.kind === 'folder') {
-    const base = entry.localPath || sources.value.find(source => source.id === entry.sourceId)?.path
-    if (!base) return ''
-    const absolute = entry.localPath || (entry.path ? `${String(base).replace(/\/+$/, '')}/${entry.path}` : base)
+    const absolute = entryPath(entry)
+    if (!absolute) return ''
     return JSON.stringify({ type: 'dir', path: absolute, name: entry.name })
   }
-  if (entry?.localPath) return JSON.stringify({ type: 'path', path: entry.localPath, name: entry.name })
   return ''
 }
 function startAssetDrag(event, entry) {
@@ -2148,7 +2151,8 @@ function openContextMenu(event, target) {
     menu.querySelector('button:not(:disabled)')?.focus()
   })
 }
-function closeContextMenu() { contextMenu.value = { ...contextMenu.value, visible: false } }
+function closeShareMenu() { if (shareMenu.value.visible) shareMenu.value = { ...shareMenu.value, visible: false } }
+function closeContextMenu() { closeShareMenu(); contextMenu.value = { ...contextMenu.value, visible: false } }
 function onMenuKeydown(event) {
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
   event.preventDefault()
@@ -2211,7 +2215,8 @@ const contextMenuItems = computed(() => {
       return [
         { caption: `已选 ${count} 项` },
         item('copy-many', '复制', 'copy', { shortcut: '⌘C' }),
-        item('copy-path-many', '复制路径', 'copy')
+        item('copy-path-many', '复制路径', 'copy'),
+        item('share-many', '共享…', 'share')
       ]
     }
     return [
@@ -2219,6 +2224,7 @@ const contextMenuItems = computed(() => {
       item('open-local-tab', '在新标签页打开', 'tab', { disabled: row.type !== 'folder' }),
       item('local-reveal', '在 Finder 中显示', 'pin'),
       item('copy-path', '复制路径', 'copy'),
+      item('share', '共享…', 'share'),
       ...(row.type === 'folder' ? [item('paste', '粘贴到此文件夹', 'paste', { disabled: !pasteTargetAvailable(target), shortcut: '⌘V' }), item('folder-size', '计算文件夹大小', 'details')] : []),
       separator,
       item('copy', '复制', 'copy', { shortcut: '⌘C' })
@@ -2230,6 +2236,7 @@ const contextMenuItems = computed(() => {
       item('open-source-tab', '在新标签页打开', 'tab'),
       item('reveal-source', '在 Finder 中显示', 'pin'),
       item('copy-path', '复制路径', 'copy'),
+      item('share', '共享…', 'share'),
       ...(contextHasOnline ? [item('pull-local', '下载全部到本地', 'download')] : []),
       separator,
       item('reconnect-source', '重新连接此位置', 'reconnect'),
@@ -2243,6 +2250,7 @@ const contextMenuItems = computed(() => {
         item('open-local-tab', '在新标签页打开', 'tab', { disabled: target.item.type !== 'local-dir' }),
         item('reveal-target', '在 Finder 中显示', 'pin'),
         item('copy-path', '复制原路径', 'copy'),
+        item('share', '共享…', 'share'),
         separator,
         item('remove-favorite', '从收藏移除', 'remove')
       ]
@@ -2252,6 +2260,7 @@ const contextMenuItems = computed(() => {
       item('open-favorite', '打开收藏', 'open'),
       item('reveal-target', '在 Finder 中显示', 'pin'),
       item('copy-path', '复制原路径', 'copy'),
+      item('share', '共享…', 'share'),
       ...(contextHasOnline ? [item('pull-local', '下载到本地', 'download')] : []),
       separator,
       item('remove-favorite', '从收藏移除', 'remove')
@@ -2290,6 +2299,7 @@ const contextMenuItems = computed(() => {
       item('copy-many', '复制', 'copy', { shortcut: '⌘C' }),
       item('cut-many', '剪切', 'cut', { shortcut: '⌘X' }),
       item('copy-path-many', '复制路径', 'copy'),
+      item('share-many', '共享…', 'share'),
       separator,
       item('trash-many', `移到废纸篓（${count} 项）`, 'trash', { danger: true, shortcut: '⌘⌫' })
     ]
@@ -2305,6 +2315,7 @@ const contextMenuItems = computed(() => {
       item('paste', '粘贴到此文件夹', 'paste', { disabled: !pasteTargetAvailable(target) }),
       item('reveal-target', '在 Finder 中显示', 'pin'),
       item('copy-path', '复制路径', 'copy'),
+      item('share', '共享…', 'share', { disabled: !entry?.available }),
       ...(contextHasOnline ? [item('pull-local', '下载此文件夹到本地', 'download')] : []),
       separator,
       item('copy', '复制', 'copy', { disabled: !entryCopyable(entry), shortcut: '⌘C' }),
@@ -2323,6 +2334,7 @@ const contextMenuItems = computed(() => {
     item('file-details', '文件详情', 'details'),
     item('reveal-target', '在 Finder 中显示', 'pin'),
     item('copy-path', '复制路径', 'copy'),
+    item('share', '共享…', 'share', { disabled: !entry?.available }),
     ...(target.file.state === 'online' ? [item('pull-local', '下载到本地', 'download')] : []),
     separator,
     item('copy', '复制', 'copy', { disabled: !entryCopyable(entry), shortcut: '⌘C' }),
@@ -2745,9 +2757,61 @@ async function copyTargetPath(target) {
   if (!path) return
   try { await navigator.clipboard.writeText(path); flash('路径已复制') } catch { flash('无法写入剪贴板') }
 }
-async function runContextAction(action) {
+function shareTargetPaths(target, many = false) {
+  let paths = []
+  if (many) {
+    paths = selectionEntries().map(entryPath).filter(Boolean)
+  } else if (target?.type === 'source') {
+    paths = [target.source?.path].filter(Boolean)
+  } else {
+    const entry = targetEntry(target)
+    if (entry) paths = [entryPath(entry)].filter(Boolean)
+  }
+  return [...new Set(paths)].filter(path => typeof path === 'string' && path.length > 0)
+}
+async function openShareMenu(target, event, many = false) {
+  const paths = shareTargetPaths(target, many)
+  if (!paths.length) { flash('找不到要共享的文件'); return }
+  const rect = event?.currentTarget?.getBoundingClientRect?.()
+  const width = 218
+  let x = rect ? rect.right + 4 : contextMenu.value.x + 218
+  if (x + width > window.innerWidth - 8) x = rect ? Math.max(8, rect.left - width - 4) : Math.max(8, window.innerWidth - width - 8)
+  const y = rect ? rect.top - 6 : contextMenu.value.y
+  const shareKey = paths.join('\n')
+  shareMenu.value = { visible: true, x, y, loading: true, error: '', services: [], paths, shareKey }
+  try {
+    const result = await api.shareServices(paths)
+    if (!shareMenu.value.visible || shareMenu.value.shareKey !== shareKey) return
+    if (!result?.ok) { shareMenu.value = { ...shareMenu.value, loading: false, error: result?.error || '无法读取共享方式' }; return }
+    shareMenu.value = { ...shareMenu.value, loading: false, services: result.services || [] }
+  } catch (failure) {
+    shareMenu.value = { ...shareMenu.value, loading: false, error: errorMessage(failure) }
+  }
+  nextTick(() => {
+    const menu = document.querySelector('.bp-finder-share-menu')
+    if (!menu || !shareMenu.value.visible) return
+    const bounds = menu.getBoundingClientRect()
+    const nx = Math.max(8, Math.min(shareMenu.value.x, window.innerWidth - bounds.width - 8))
+    const ny = Math.max(8, Math.min(shareMenu.value.y, window.innerHeight - bounds.height - 8))
+    if (nx !== shareMenu.value.x || ny !== shareMenu.value.y) shareMenu.value = { ...shareMenu.value, x: nx, y: ny }
+  })
+}
+async function runShareService(service) {
+  const paths = shareMenu.value.paths
+  closeContextMenu()
+  if (!service?.name || !paths.length) return
+  try {
+    const result = await api.shareService({ paths: [...paths], service: service.name })
+    if (!result?.ok) flash(result?.error || '无法打开共享')
+  } catch (failure) {
+    flash(errorMessage(failure))
+  }
+}
+async function runContextAction(action, event = null) {
   const target = contextMenu.value.target
   if (!target) return
+  if (action === 'share') { await openShareMenu(target, event, false); return }
+  if (action === 'share-many') { await openShareMenu(target, event, true); return }
   closeContextMenu()
   if (action === 'undo') await undoLast()
   if (action === 'local-open' && target.row) openLocalRow(target.row)
@@ -2832,6 +2896,7 @@ function onDocumentKeydown(event) {
   const mod = event.metaKey || event.ctrlKey
   if (event.key === 'Escape') {
     if (contextMenu.value.visible) closeContextMenu()
+    closeShareMenu()
     if (addMenuOpen.value) addMenuOpen.value = false
     return
   }
@@ -2894,6 +2959,7 @@ function onDocumentWheel(event) {
 
 function onDocumentClick() {
   if (contextMenu.value.visible) closeContextMenu()
+  closeShareMenu()
   if (addMenuOpen.value) addMenuOpen.value = false
 }
 function onListBlankClick(event) {
@@ -2901,7 +2967,7 @@ function onListBlankClick(event) {
   clearSelection()
 }
 function onDocumentScroll(event) {
-  if (!event.target.closest?.('.bp-finder-context-menu')) closeContextMenu()
+  if (!event.target.closest?.('.bp-finder-context-menu, .bp-finder-share-menu')) closeContextMenu()
 }
 
 function onAssetSourceScan(payload) {
@@ -3809,10 +3875,20 @@ onBeforeUnmount(() => {
     <template v-for="(item, index) in contextMenuItems" :key="`${item.action || 'sep'}-${index}`">
       <div v-if="item.separator" class="bp-finder-menu-divider" role="separator"></div>
       <div v-else-if="item.caption" class="bp-finder-menu-caption">{{ item.caption }}</div>
-      <button v-else type="button" class="bp-finder-menu-item" :class="{ danger: item.danger }" role="menuitem" :disabled="item.disabled" @click="runContextAction(item.action)">
+      <button v-else type="button" class="bp-finder-menu-item" :class="{ danger: item.danger }" role="menuitem" :disabled="item.disabled" @click="runContextAction(item.action, $event)">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path :d="item.icon"/></svg><span>{{ item.label }}</span><kbd v-if="item.shortcut">{{ item.shortcut }}</kbd>
       </button>
     </template>
+  </div>
+
+  <div v-if="shareMenu.visible" class="bp-finder-context-menu bp-finder-share-menu bp-cmenu" :style="{ left: `${shareMenu.x}px`, top: `${shareMenu.y}px` }" role="menu" @click.stop @contextmenu.prevent>
+    <div class="bp-finder-menu-caption">共享{{ shareMenu.paths.length > 1 ? ` · ${shareMenu.paths.length} 项` : '' }}</div>
+    <p v-if="shareMenu.loading" class="bp-share-hint">正在查找共享方式…</p>
+    <p v-else-if="shareMenu.error" class="bp-share-hint">{{ shareMenu.error }}</p>
+    <p v-else-if="!shareMenu.services.length" class="bp-share-hint">没有可用的共享方式</p>
+    <button v-for="service in shareMenu.services" :key="service.name" type="button" class="bp-finder-menu-item" role="menuitem" @click="runShareService(service)">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path :d="MENU_PATHS.share"/></svg><span>{{ service.title }}</span>
+    </button>
   </div>
 
   <div v-if="feedback" class="bp-finder-toast" role="status">{{ feedback }}</div>

@@ -387,8 +387,8 @@ onUnmounted(() => {
 }
 
 .update-primary {
-  border: 1px solid var(--bm-accent-blue);
-  background: var(--bm-accent-blue);
+  border: 1px solid var(--bm-primary);
+  background: var(--bm-primary);
   color: #fff;
 }
 

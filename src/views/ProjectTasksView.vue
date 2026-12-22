@@ -1598,13 +1598,13 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
   padding: 0 14px;
   border: 0;
   border-radius: 999px;
-  background: #17181a;
+  background: var(--bm-primary);
   color: #fff;
   font-size: 12.5px;
   font-weight: 500;
   transition: background .15s, transform .22s cubic-bezier(.34, 1.56, .64, 1);
 }
-.bp-task-detail.is-calendar .bp-task-detail-actions .bm-btn-primary:hover { background: #2d2e32; }
+.bp-task-detail.is-calendar .bp-task-detail-actions .bm-btn-primary:hover { background: var(--bm-primary-hover); }
 .bp-task-detail.is-calendar .bp-task-detail-actions .bm-btn-primary:active { transform: scale(.95); }
 .bp-task-detail.is-calendar .bp-task-detail-actions .bm-btn-primary:disabled { opacity: .5; }
 @media (prefers-reduced-motion: reduce) {
@@ -1654,8 +1654,8 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
 }
 .bp-cal-form .bm-btn:hover { background: #f7f7f6; border-color: rgba(23, 24, 26, .14); color: #17181a; }
 .bp-cal-form .bm-btn:active { transform: scale(.95); }
-.bp-cal-form .bm-btn-primary { border-color: #17181a; background: #17181a; color: #fff; }
-.bp-cal-form .bm-btn-primary:hover { border-color: #2d2e32; background: #2d2e32; color: #fff; }
+.bp-cal-form .bm-btn-primary { border-color: var(--bm-primary); background: var(--bm-primary); color: #fff; }
+.bp-cal-form .bm-btn-primary:hover { border-color: var(--bm-primary-hover); background: var(--bm-primary-hover); color: #fff; }
 .bp-cal-form .bm-btn-primary:disabled { opacity: .5; }
 .bp-cal-form .bm-btn-ghost { border-color: transparent; background: transparent; color: #6f6e68; }
 .bp-cal-form .bm-btn-ghost:hover { background: #f7f7f6; color: #17181a; }
@@ -1682,7 +1682,7 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
 }
 .bp-task-menu { position: fixed; z-index: 1500; width: 216px; padding: 5px; border: 1px solid rgba(0,0,0,.12); border-radius: 9px; background: var(--bm-bg-card); box-shadow: 0 12px 32px rgba(0,0,0,.18), 0 0 0 .5px rgba(0,0,0,.05); }
 .bp-task-menu button { width: 100%; display: flex; align-items: center; gap: 6px; padding: 5px 9px; border: 0; border-radius: 5px; background: none; color: var(--bm-text-primary); font-size: 13px; text-align: left; }
-.bp-task-menu button:hover { background: var(--bm-accent-blue); color: #fff; }
+.bp-task-menu button:hover { background: var(--bm-primary); color: #fff; }
 .bp-task-menu button.danger { color: var(--bm-accent-danger); }
 .bp-task-menu button.danger:hover { background: var(--bm-accent-danger); color: #fff; }
 .bp-task-menu .sep { height: 1px; margin: 4px 6px; background: var(--bm-border-subtle); }

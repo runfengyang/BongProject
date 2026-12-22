@@ -118,7 +118,8 @@
       "target": [
         "dir"
       ],
-      "identity": "-",
+      "identity": "BongMaster Local",
+      "timestamp": "none",
       "extendInfo": {
         "NSMicrophoneUsageDescription": "BongProject 需要使用麦克风把语音转成对话文字",
         "NSHumanReadableCopyright": "Copyright © 2026 Ason's BongBong"
@@ -162,6 +163,10 @@
       {
         "from": "vendor/darkline-web",
         "to": "darkline-web"
+      },
+      {
+        "from": "vendor/screenshot-helper",
+        "to": "screenshot-helper"
       }
     ]
   }

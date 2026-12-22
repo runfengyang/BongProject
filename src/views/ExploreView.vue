@@ -22,6 +22,7 @@ const pending = ref(0)
 const notice = ref('')
 const error = ref('')
 const taskSummaries = ref({})
+const tokenMotionKey = ref(0)
 let summaryToken = 0
 let unsubscribers = []
 
@@ -263,7 +264,8 @@ function onDocumentKeydown(event) {
 function onRowMenuScroll(event) {
   if (event.target.closest?.('.bp-explore-table-wrap')) closeRowMenu()
 }
-defineExpose({ reload: load, openCreate: () => dialog.value.open() })
+function replayTokenMotion() { tokenMotionKey.value += 1 }
+defineExpose({ reload: load, openCreate: () => dialog.value.open(), replayTokenMotion })
 onMounted(() => {
   load()
   unsubscribers = [
@@ -288,7 +290,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section :class="embedded ? 'bp-explore-embedded' : 'bm-page bp-page'">
+  <section :class="['bp-explore-page', embedded ? 'bp-explore-embedded' : 'bm-page bp-page']">
     <header v-if="!embedded" class="bp-page-head" :class="{ 'is-embedded': embedded }">
       <div v-if="!embedded">
         <p class="bp-eyebrow">探索</p>
@@ -312,7 +314,7 @@ onBeforeUnmount(() => {
       <div class="bp-explore-table-wrap">
         <table class="bp-explore-table">
           <thead><tr><th scope="col">项目</th><th scope="col">任务</th><th scope="col">Token · 近 30 天 · 模型构成</th><th scope="col">证据</th><th scope="col">最近活动</th></tr></thead>
-          <tbody>
+          <tbody :key="tokenMotionKey">
             <tr v-for="project in active" :key="project.id" @contextmenu.prevent="openRowMenu(project, $event)">
               <td>
                 <button type="button" class="bp-explore-name" @click="open(project)">{{ project.name }}</button>
@@ -570,4 +572,15 @@ onBeforeUnmount(() => {
 .bp-explore-toast-close:hover { background: rgb(255 255 255 / .18); color: #fff; }
 .bp-explore-toast-enter-active, .bp-explore-toast-leave-active { transition: opacity 180ms ease, transform 220ms cubic-bezier(.2, .8, .2, 1); }
 .bp-explore-toast-enter-from, .bp-explore-toast-leave-to { opacity: 0; transform: translate(-50%, 8px); }
+.bp-explore-page {
+  --bp-primary-bg: color-mix(in srgb, var(--bm-accent-blue) 18%, var(--bm-bg-card));
+  --bp-primary-hover: color-mix(in srgb, var(--bm-accent-blue) 28%, var(--bm-bg-card));
+  --bp-primary-text: color-mix(in srgb, var(--bm-accent-blue) 46%, var(--bm-text-primary));
+  --bp-primary-border: color-mix(in srgb, var(--bm-accent-blue) 26%, transparent);
+}
+.bp-explore-page .bm-btn { border-radius: 999px; }
+.bp-explore-page .bm-btn-primary { border: 0; background: var(--bp-primary-bg); color: var(--bp-primary-text); box-shadow: none; }
+.bp-explore-page .bm-btn-primary:hover:not(:disabled) { border: 0; background: var(--bp-primary-hover); color: var(--bm-text-primary); box-shadow: none; transform: none; }
+.bp-explore-stat { border-color: var(--bm-border-subtle); border-radius: 13px; background: var(--bm-bg-hover); box-shadow: none; }
+.bp-explore-panel { border-color: var(--bm-border-subtle); border-radius: 15px; box-shadow: 0 1px 2px #17181a05; }
 </style>
