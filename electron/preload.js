@@ -192,7 +192,7 @@ const electronAPI = {
   writeClipboardText: text => ipcRenderer.invoke('app:clipboard:writeText', text),
   readClipboardFilePaths: () => ipcRenderer.invoke('app:clipboard:readFilePaths'),
   getAppVersion: () => ipcRenderer.invoke('update:version'),
-  startScreenshot: () => ipcRenderer.invoke('screenshot:start'),
+  startScreenshot: options => ipcRenderer.invoke('screenshot:start', options || {}),
   onScreenshotDone: callback => {
     const listener = (_event, payload) => callback(payload || {})
     ipcRenderer.on('screenshot:done', listener)

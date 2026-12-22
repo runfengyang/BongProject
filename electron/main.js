@@ -316,7 +316,7 @@ function startScreenshotFromMenu() {
   if (!screenshotService) return
   // 托盘菜单点击后 macOS 还要一点时间收起菜单，稍等再抓屏，避免把菜单拍进截图
   setTimeout(() => {
-    screenshotService.start().then(result => {
+    screenshotService.start({ fromApp: false }).then(result => {
       if (result && result.ok === false && result.error && !result.permission) {
         if (Notification.isSupported()) new Notification({ title: 'BongProject', body: result.error }).show()
       }
@@ -2010,7 +2010,7 @@ function setupHandlers() {
   receive('kimi:interactions', sessionId => kernelForSession(sessionId).listInteractions(sessionId))
   receive('kimi:interaction:resolve', (sessionId, interactionId, body) => kernelForSession(sessionId).resolveInteraction(sessionId, interactionId, body))
   receive('kimi:task:command', (type, input) => (input?.sessionId ? kernelForSession(input.sessionId) : activeKernel()).taskCommand(type, input))
-  receive('screenshot:start', () => (screenshotService ? screenshotService.start() : { ok: false, error: '截图服务尚未就绪' }))
+  receive('screenshot:start', options => (screenshotService ? screenshotService.start({ fromApp: true, hideMainWindow: options?.hideMainWindow === true }) : { ok: false, error: '截图服务尚未就绪' }))
   receive('app:clipboard:readText', () => clipboard.readText())
   receive('app:clipboard:writeText', text => {
     clipboard.writeText(String(text ?? ''))

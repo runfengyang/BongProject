@@ -54,7 +54,11 @@ class NavFloatWindow {
     mainWindow.on('leave-full-screen', this.layoutListener)
     mainWindow.on('minimize', this.minimizeListener)
     mainWindow.on('restore', this.restoreListener)
-    mainWindow.on('show', this.layoutListener)
+    mainWindow.on('show', () => {
+      this.layout()
+      const win = this.win
+      if (this.state.visible && win && !win.isDestroyed() && this.loaded && !this.mainMinimized && !win.isVisible()) win.showInactive()
+    })
     mainWindow.on('closed', () => this.destroy())
     this.registerIpc()
   }

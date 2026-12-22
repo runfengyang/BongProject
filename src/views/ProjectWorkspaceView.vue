@@ -31,6 +31,7 @@ const splitRatio = ref(0.5)
 const cloneWidth = ref(0)
 const splitDragging = ref(false)
 const railMenu = ref({ visible: false, x: 0, y: 0, section: '' })
+const shotMenu = ref({ visible: false, x: 0, y: 0 })
 const railDrag = ref({ active: false, section: '', overRight: false, x: 0, y: 0 })
 const workbenchDropOver = ref(false)
 const dropNotice = ref('')
@@ -269,11 +270,26 @@ function resetSplit() {
   measureCloneWidth()
   saveSplitState()
 }
+function closeShotMenu() {
+  if (!shotMenu.value.visible) return
+  shotMenu.value = { visible: false, x: 0, y: 0 }
+}
+function openShotMenu(event) {
+  closeRailMenu()
+  const width = 188
+  const height = 40
+  shotMenu.value = {
+    visible: true,
+    x: Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8)),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8))
+  }
+}
 function onRailMenuPointerDown(event) {
   if (railMenu.value.visible && !(event.target instanceof Element && event.target.closest('.bp-rail-context-menu'))) closeRailMenu()
+  if (shotMenu.value.visible && !(event.target instanceof Element && event.target.closest('.bp-shot-context-menu'))) closeShotMenu()
 }
 function onRailMenuKeydown(event) {
-  if (event.key === 'Escape') closeRailMenu()
+  if (event.key === 'Escape') { closeRailMenu(); closeShotMenu() }
 }
 
 function railDropBounds() {
@@ -399,14 +415,18 @@ watch(workspaceMainRef, (el, previous) => {
   measureCloneWidth()
 }, { flush: 'post' })
 
-async function startScreenshot() {
+async function startScreenshot(options = {}) {
   if (!api?.startScreenshot) return
   try {
-    const result = await api.startScreenshot()
+    const result = await api.startScreenshot({ hideMainWindow: Boolean(options.hideMainWindow) })
     if (result && result.ok === false) showDropNotice(result.error || '无法开始截图')
   } catch (failure) {
     showDropNotice(errorMessage(failure))
   }
+}
+function startHiddenScreenshot() {
+  closeShotMenu()
+  startScreenshot({ hideMainWindow: true })
 }
 function onScreenshotDone(payload) {
   if (!payload?.ok) {
@@ -464,6 +484,7 @@ watch(() => props.projectId, id => {
 watch(() => props.section, section => {
   if (project.value) tabs.setSection(props.projectId, section)
   closeRailMenu()
+  closeShotMenu()
 })
 watch(() => [props.projectId, props.section], ([, section]) => {
   if (section === 'workbench') workbenchVisited.value = true
@@ -532,7 +553,7 @@ onBeforeUnmount(() => {
           <RouterLink v-for="item in SECTIONS" :key="item.id" :ref="el => setRailLink(el, item.id)" :to="{ name: 'Project', params: { id: projectId, section: item.id } }" class="bp-rail-link" :class="{ active: section === item.id }" :data-label="item.label" :aria-label="item.label" :aria-current="section === item.id ? 'page' : undefined" draggable="false" @dragstart.prevent @pointerdown="startRailDrag(item.id, $event)" @contextmenu.prevent="openRailMenu(item, $event)">
             <RailIcon :name="item.id" />
           </RouterLink>
-          <button type="button" class="bp-rail-shot" title="截图 · 捕获区域" aria-label="截图 · 捕获区域" @click="startScreenshot">
+          <button type="button" class="bp-rail-shot" title="截图 · 捕获区域（右键更多）" aria-label="截图 · 捕获区域" @click="startScreenshot()" @contextmenu.prevent.stop="openShotMenu">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M6.6 3.5v12.9a1 1 0 0 0 1 1h12.9"/>
               <path d="M3.5 6.6h12.9a1 1 0 0 1 1 1v12.9"/>
@@ -612,6 +633,12 @@ onBeforeUnmount(() => {
             <span>关闭分身</span>
           </button>
         </template>
+      </div>
+      <div v-if="shotMenu.visible" class="bp-overview-menu bp-shot-context-menu bp-cmenu" :style="{ left: `${shotMenu.x}px`, top: `${shotMenu.y}px` }" role="menu" aria-label="截图选项" @click.stop @contextmenu.prevent>
+        <button type="button" class="bp-overview-menu-item" role="menuitem" @click="startHiddenScreenshot">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5l17 17"/><path d="M10.6 5.5h2.8a2 2 0 0 1 1.7 1l.5 1h2.4a2 2 0 0 1 2 2v6.2"/><path d="M18.9 18.5H6.5a2 2 0 0 1-2-2V9.5a2 2 0 0 1 2-2h.4"/><path d="M9.1 10.4a2.8 2.8 0 0 0 3.9 3.9"/></svg>
+          <span>隐藏窗口截图</span>
+        </button>
       </div>
       <Teleport to="body">
         <div v-if="railDrag.active" class="bp-rail-drag-ghost" :style="{ left: `${railDrag.x}px`, top: `${railDrag.y}px` }" aria-hidden="true">

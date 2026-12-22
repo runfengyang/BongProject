@@ -102,17 +102,17 @@ class ScreenshotService {
     this.endSession()
   }
 
-  start() {
+  start(options = {}) {
     if (this.session) {
       this.focusOverlay()
       return Promise.resolve({ ok: true })
     }
     if (this.starting) return this.starting
-    this.starting = this.begin().finally(() => { this.starting = null })
+    this.starting = this.begin(options).finally(() => { this.starting = null })
     return this.starting
   }
 
-  async begin() {
+  async begin(options = {}) {
     if (process.platform !== 'darwin' || !desktopCapturer) {
       return { ok: false, error: '屏幕截图仅支持 macOS' }
     }
@@ -122,9 +122,11 @@ class ScreenshotService {
     const displays = screen.getAllDisplays()
     if (!displays.length) return { ok: false, error: '没有可用显示器' }
     const cursor = screen.getCursorScreenPoint()
-    // 从托盘/后台触发时不激活本应用：记录当前最近前台应用，交互结束（或取消）后还原，
-    // 避免把 BongProject 主窗口唤到最前面；从应用内（侧栏按钮）触发时保持原来的聚焦行为。
-    const appWasActive = Boolean(BrowserWindow.getFocusedWindow())
+    // 触发来源由调用方明确传入：主窗口按钮触发的截图 (fromApp: true) 始终按应用内截图处理，
+    // 结束后把主窗口重新聚焦；托盘/菜单触发 (fromApp 未传) 保持后台行为：不唤出本应用，
+    // 交互结束后还原之前的前台应用。不要用 BrowserWindow.getFocusedWindow() 猜测来源：
+    // 焦点可能落在遮罩/子窗口或处于切换瞬间，会误判成托盘触发而把其他窗口留在前面。
+    const appWasActive = options.fromApp === true
     const session = { shots: [], windows: [], focusShot: null, composePending: null, closing: false, capture: null, captureDone: false, focusRequested: false, appWasActive, activated: false, prevFrontPromise: null }
     if (!appWasActive) session.prevFrontPromise = runFrontAppHelper({ action: 'front' })
     this.session = session
@@ -151,6 +153,22 @@ class ScreenshotService {
       return cursor.x >= b.x && cursor.x < b.x + b.width && cursor.y >= b.y && cursor.y < b.y + b.height
     }) || session.shots[0]
 
+    // 隐藏窗口截图：抓屏前先收起主窗口（连带其子窗口），等一帧让桌面过渡动画结束，
+    // 这样冻结的屏幕上不会出现 BongProject 窗口；结束时由 finishSession 重新显示主窗口。
+    if (options.hideMainWindow === true) {
+      const mainWin = this.getMainWindow()
+      if (mainWin && !mainWin.isDestroyed() && mainWin.isVisible()) {
+        try {
+          mainWin.hide()
+          session.hiddenMainWindow = true
+        } catch { /* 隐藏失败时仍按普通方式截图 */ }
+      }
+      if (session.hiddenMainWindow) {
+        await new Promise(resolve => setTimeout(resolve, 220))
+        if (this.session !== session) return { ok: false, error: '已取消' }
+      }
+    }
+
     // 先发起冻结屏幕的抓取，再建遮罩窗口：抓到的画面里不会出现遮罩，窗口也能并行创建。
     // 抓取途中的遮罩只能无焦点显示（showInactive），等帧到齐后再聚焦：抓取进行中若让遮罩
     // 窗口成为焦点窗口，macOS 的屏幕缩略图会漏掉本应用自己的主窗口（主页面像被隐藏）。
@@ -168,7 +186,7 @@ class ScreenshotService {
       }
       session.captureDone = true
       for (const shot of session.shots) {
-        if (shot.shown) this.revealOverlay(session, shot)
+        if (shot.loaded || shot.shown) this.revealOverlay(session, shot)
       }
       if (session.focusRequested && session.focusShot && session.focusShot.win && !session.focusShot.win.isDestroyed()) {
         if (!session.appWasActive) session.activated = true
@@ -210,7 +228,10 @@ class ScreenshotService {
       shot.win = win
       try { win.setBounds(bounds, false) } catch { /* 使用构造时的边界 */ }
       try { win.setAlwaysOnTop(true, 'screen-saver', 1) } catch { win.setAlwaysOnTop(true, 'screen-saver') }
-      try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }) } catch { /* 较旧系统忽略 */ }
+      // skipTransformProcessType 必须开启：macOS 上带 visibleOnFullScreen 的 setVisibleOnAllWorkspaces
+      // 默认会把整个进程转换成 accessory (UIElement) 激活策略，Dock 图标随即显示「未运行」，
+      // 主窗口也失去激活/焦点，截图结束后无法回到主界面。
+      try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }) } catch { /* 较旧系统忽略 */ }
       win.on('closed', () => {
         if (this.session === session && !session.closing) this.cancel()
       })
@@ -354,12 +375,10 @@ class ScreenshotService {
     if (!shot || !this.session || shot.win.isDestroyed()) return
     const session = this.session
     shot.shown = true
-    // 抓取还没完成时只做无焦点显示：抓取途中让遮罩成为焦点窗口会让 macOS 的
-    // 屏幕缩略图漏掉本应用主窗口；帧到齐后再由 revealOverlay 接手聚焦。
-    if (!session.captureDone) {
-      try { shot.win.showInactive() } catch { /* ignore */ }
-      return
-    }
+    // 冻结帧抓取完成前不显示任何遮罩窗口（连 showInactive 也不调用）：遮罩覆盖在主窗口上方时
+    // desktopCapturer 会把本应用主窗口从缩略图里漏掉/拍到旧帧，用户就会看到主页面消失或
+    // 其他窗口跑到前面。等帧到齐后由 revealOverlay 一次性显示。
+    if (!session.captureDone) return
     this.revealOverlay(session, shot)
   }
 
@@ -617,7 +636,7 @@ class ScreenshotService {
         }
       } catch { /* 恢复失败时保持现状 */ }
     }
-    if (session.appWasActive) this.focusMainWindow()
+    if (session.appWasActive || session.hiddenMainWindow) this.focusMainWindow()
     if (options.notify) this.notify(options.notify)
   }
 
@@ -648,6 +667,7 @@ class ScreenshotService {
       if (win.isMinimized()) win.restore()
       win.show()
       win.focus()
+      app.focus({ steal: true })
     } catch { /* ignore */ }
   }
 
