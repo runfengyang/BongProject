@@ -5,6 +5,7 @@ import ProjectTabs from './components/ProjectTabs.vue'
 import UndoToast from './components/UndoToast.vue'
 import UpdateButton from './components/UpdateButton.vue'
 import PdfToolsDialog from './components/pdf/PdfToolsDialog.vue'
+import ScreenshotSaveDialog from './components/ScreenshotSaveDialog.vue'
 import { useProjectStore } from './stores/project-store'
 import { useTabsStore } from './stores/tab-store'
 import { useKimiLiveStore } from './stores/kimi-live-store'
@@ -606,6 +607,7 @@ onUnmounted(() => {
   <div v-if="desktop" class="bp-update-anchor"><UpdateButton /></div>
   <PdfToolsDialog v-if="externalPdfEditor" ref="externalPdfEditorRef" :project-id="externalPdfEditor.projectId" :file-ref="externalPdfEditor.ref" :name="externalPdfEditor.name" @closed="externalPdfEditor = null" />
   <UndoToast />
+  <ScreenshotSaveDialog />
   <div v-if="dataTransfer" class="bp-data-transfer" role="status" aria-live="polite">
     <span class="bp-data-transfer-spinner" aria-hidden="true"></span>
     <span>{{ dataTransfer.action }}：{{ dataTransfer.message }}</span>

@@ -192,8 +192,14 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     collapsedDeltas.clearOpen(scope)
   }
 
-  const messages = computed(() => turnsToMessages(state.turns))
-  const sideMessages = computed(() => turnsToMessages(sideState.turns))
+  const messages = computed(() => {
+    void state.turnsRevision
+    return turnsToMessages(state.turns)
+  })
+  const sideMessages = computed(() => {
+    void sideState.turnsRevision
+    return turnsToMessages(sideState.turns)
+  })
   const agent = computed(() => state.agent || null)
   const interactionList = computed(() => state.interactions || [])
   const canWrite = computed(() => Boolean(status.value?.authenticated && (draft.active || sessionId.value)))

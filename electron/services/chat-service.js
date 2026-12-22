@@ -364,20 +364,23 @@ class ChatService {
     run()
   }
 
-  saveSession(session, messages, usageRows = []) {
+  saveSession(session, messages, usageRows = [], options = {}) {
     const now = Date.now()
+    const syncMeta = typeof options.syncMeta === 'string'
+      ? options.syncMeta
+      : (options.syncMeta ? JSON.stringify({ ...options.syncMeta, messageCount: messages.length }) : '')
     const insertSession = this.db.prepare(`
       INSERT INTO chat_sessions (id, source, source_session_id, title, cwd, model, project_id, link_mode,
-        parent_id, agent_kind, agent_name, started_at, updated_at, message_count, file_path, file_size, file_mtime, indexed_at, parser_version)
+        parent_id, agent_kind, agent_name, started_at, updated_at, message_count, file_path, file_size, file_mtime, indexed_at, parser_version, sync_meta)
       VALUES (@id, @source, @sourceSessionId, @title, @cwd, @model, NULL, '', @parentId, @agentKind, @agentName,
-        @startedAt, @updatedAt, @messageCount, @filePath, @fileSize, @fileMtime, @indexedAt, @parserVersion)
+        @startedAt, @updatedAt, @messageCount, @filePath, @fileSize, @fileMtime, @indexedAt, @parserVersion, @syncMeta)
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title, cwd = excluded.cwd, model = excluded.model,
         parent_id = excluded.parent_id, agent_kind = excluded.agent_kind, agent_name = excluded.agent_name,
         started_at = excluded.started_at, updated_at = excluded.updated_at,
         message_count = excluded.message_count, file_path = excluded.file_path,
         file_size = excluded.file_size, file_mtime = excluded.file_mtime, indexed_at = excluded.indexed_at,
-        parser_version = excluded.parser_version
+        parser_version = excluded.parser_version, sync_meta = excluded.sync_meta
     `)
     const insertMessage = this.db.prepare('INSERT INTO chat_messages (session_id, seq, role, content, created_at, tool_name, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
     const insertUsage = this.db.prepare('INSERT INTO token_usage (session_id, day, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -399,7 +402,8 @@ class ChatService {
         fileSize: session.fileSize,
         fileMtime: session.fileMtime,
         indexedAt: now,
-        parserVersion: CHAT_PARSER_VERSION
+        parserVersion: CHAT_PARSER_VERSION,
+        syncMeta
       })
       this.db.prepare('DELETE FROM chat_messages WHERE session_id = ?').run(session.id)
       this.db.prepare('DELETE FROM token_usage WHERE session_id = ?').run(session.id)
@@ -820,6 +824,21 @@ class ChatService {
       ORDER BY is_pinned DESC, COALESCE(updated_at, 0) DESC, id ASC`).all({ projectId, parserVersion: CHAT_PARSER_VERSION, needle })
   }
 
+  // 消息正文搜索交给 worker 线程预扫描（返回匹配的 session id），主进程只做标题匹配和合并排序；
+  // contentIds 为空数组时退化为仅标题匹配（内容搜索还在进行/被取消）。
+  listSessionsWithContentIds(projectId, query = '', contentIds = []) {
+    const needle = normalizeText(query)
+    if (!needle) return this.listSessions(projectId, '')
+    const ids = (Array.isArray(contentIds) ? contentIds : []).filter(id => typeof id === 'string' && id).slice(0, 500)
+    const contentClause = ids.length ? ` OR id IN (${ids.map(() => '?').join(', ')})` : ''
+    return this.db.prepare(`SELECT id, source, source_session_id, ${CHAT_TITLE} AS title, emoji, cwd, model, parent_id, agent_kind, agent_name,
+        started_at, updated_at, message_count, is_pinned, is_archived
+      FROM chat_sessions WHERE project_id = ? AND parser_version = ?
+        AND (source != 'kimi' OR agent_kind != 'main' OR COALESCE(NULLIF(custom_title, ''), title) != '')
+        AND (instr(lower(${CHAT_TITLE}), lower(?)) > 0${contentClause})
+      ORDER BY is_pinned DESC, COALESCE(updated_at, 0) DESC, id ASC`).all(projectId, CHAT_PARSER_VERSION, needle, ...ids)
+  }
+
   recentSessions(limit = 6) {
     const count = Math.max(1, Math.min(12, Number(limit) || 6))
     return this.db.prepare(`SELECT s.id, s.project_id, s.source, s.source_session_id, COALESCE(NULLIF(s.custom_title, ''), s.title) AS title, s.emoji,
@@ -849,12 +868,27 @@ class ChatService {
     return Boolean(staleCompaction)
   }
 
-  upsertOpenCodeSession(session, messages = [], usageRows = []) {
+  upsertOpenCodeSession(session, messages = [], usageRows = [], options = {}) {
     const sourceId = String(session?.id || '')
     if (!sourceId) return 0
     const id = `opencode:${sourceId}`
     const startedAt = Date.parse(String(session.created_at || '')) || Date.now()
     const updatedAt = Date.parse(String(session.updated_at || '')) || startedAt
+    const list = Array.isArray(messages) ? messages : []
+    const usage = Array.isArray(usageRows) ? usageRows : []
+    if (options.append) {
+      this.appendOpenCodeMessages({
+        id,
+        sourceId,
+        title: String(session.title || '未命名对话'),
+        cwd: String(session.cwd || ''),
+        model: String(session.model || ''),
+        startedAt,
+        updatedAt,
+        archived: session.archived ? 1 : 0
+      }, list, usage, options.syncMeta || null)
+      return 1
+    }
     this.saveSession({
       id,
       source: 'opencode',
@@ -870,9 +904,53 @@ class ChatService {
       filePath: '',
       fileSize: 0,
       fileMtime: 0
-    }, messages, Array.isArray(usageRows) ? usageRows : [])
+    }, list, usage, { syncMeta: options.syncMeta || null })
     this.db.prepare('UPDATE chat_sessions SET is_archived = ? WHERE id = ?').run(session.archived ? 1 : 0, id)
     return 1
+  }
+
+  // 增量同步断点（仅 opencode 会话使用）。返回 null 表示没有可用断点/索引过期，应走全量同步。
+  openCodeSyncState(sourceId) {
+    const id = `opencode:${String(sourceId || '')}`
+    const row = this.db.prepare('SELECT id, parser_version, sync_meta FROM chat_sessions WHERE id = ?').get(id)
+    if (!row) return null
+    if (Number(row.parser_version || 0) !== CHAT_PARSER_VERSION) return null
+    if (!row.sync_meta) return null
+    try {
+      const meta = JSON.parse(row.sync_meta)
+      if (!meta?.rawId) return null
+      const count = Number(this.db.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?').get(id)?.n) || 0
+      if (Number(meta.messageCount) !== count) return null
+      return meta
+    } catch { return null }
+  }
+
+  appendOpenCodeMessages(session, messages = [], usageRows = [], syncMeta = null) {
+    const now = Date.now()
+    const run = this.db.transaction(() => {
+      const current = this.db.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?').get(session.id)?.n || 0
+      const meta = syncMeta ? JSON.stringify({ ...syncMeta, messageCount: Number(current) + messages.length }) : ''
+      const existing = this.db.prepare('SELECT COALESCE(MAX(seq), -1) AS seq FROM chat_messages WHERE session_id = ?').get(session.id)?.seq ?? -1
+      const insertMessage = this.db.prepare('INSERT INTO chat_messages (session_id, seq, role, content, created_at, tool_name, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      messages.forEach((message, index) => {
+        insertMessage.run(session.id, existing + 1 + index, message.role, String(message.content ?? '').slice(0, MAX_MESSAGE_CHARS), message.createdAt || null, message.toolName || '', JSON.stringify(message.metadata || {}))
+      })
+      if (messages.length) {
+        const upsertUsage = this.db.prepare(`INSERT INTO token_usage (session_id, day, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT (session_id, day, model) DO UPDATE SET
+            input_tokens = input_tokens + excluded.input_tokens, output_tokens = output_tokens + excluded.output_tokens,
+            cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens, cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens`)
+        for (const row of usageRows || []) {
+          upsertUsage.run(session.id, row.day, row.model || '', row.input || 0, row.output || 0, row.cacheRead || 0, row.cacheWrite || 0)
+        }
+      }
+      this.db.prepare(`UPDATE chat_sessions SET title = ?, cwd = ?, model = ?, started_at = ?, updated_at = ?, message_count = ?,
+          is_archived = ?, indexed_at = ?, parser_version = ?, sync_meta = ? WHERE id = ?`)
+        .run(session.title, session.cwd, session.model, session.startedAt, session.updatedAt, Number(current) + messages.length,
+          session.archived ? 1 : 0, now, CHAT_PARSER_VERSION, meta, session.id)
+    })
+    run()
   }
 
   pruneOpenCodeSessions(validSourceIds) {

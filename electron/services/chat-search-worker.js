@@ -1,0 +1,37 @@
+const { parentPort, workerData } = require('node:worker_threads')
+const Database = require('better-sqlite3')
+
+const CHAT_PARSER_VERSION = 11
+const MAX_SESSION_IDS = 500
+
+let db = null
+
+function connection() {
+  if (db) return db
+  db = new Database(workerData.dbPath, { readonly: true, fileMustExist: true, timeout: 5000 })
+  db.pragma('query_only = ON')
+  return db
+}
+
+parentPort.on('message', message => {
+  const id = Number(message?.id) || 0
+  if (!id) return
+  try {
+    const projectId = Number(message.projectId)
+    const needle = String(message.query || '').toLowerCase()
+    if (!Number.isSafeInteger(projectId) || projectId <= 0 || !needle) {
+      parentPort.postMessage({ id, ok: true, result: { sessionIds: [] } })
+      return
+    }
+    // 消息正文搜索是同步全表 LIKE（大项目 100ms–500ms）：在 worker 里跑，主进程只负责标题匹配。
+    const rows = connection().prepare(`
+      SELECT DISTINCT m.session_id AS id FROM chat_messages m JOIN chat_sessions cs ON cs.id = m.session_id
+      WHERE cs.project_id = ? AND cs.parser_version = ? AND m.role IN ('user', 'assistant')
+        AND instr(lower(m.content), ?) > 0
+      LIMIT ?
+    `).all(projectId, CHAT_PARSER_VERSION, needle, MAX_SESSION_IDS)
+    parentPort.postMessage({ id, ok: true, result: { sessionIds: rows.map(row => row.id) } })
+  } catch (error) {
+    parentPort.postMessage({ id, ok: false, error: String(error?.message || error) })
+  }
+})

@@ -25,6 +25,10 @@ const railGliderStyle = ref({ opacity: 0, width: '40px', height: '40px', transfo
 const loading = ref(true)
 const error = ref('')
 const workbenchVisited = ref(false)
+// 长便签的预览 DOM 很大（成百上千个分段/公式），KeepAlive 会把它从文档里摘下再插回，
+// 每次切回笔记都要重新样式计算与布局（实测 900 KB 便签 ~4s 卡顿）。笔记分区改为首次访问后
+// 常驻 DOM，用 display:none 切换，避免反复 attach/detach。
+const notesVisited = ref(false)
 const workspaceMainRef = ref(null)
 const cloneSection = ref('')
 const splitRatio = ref(0.5)
@@ -418,7 +422,7 @@ watch(workspaceMainRef, (el, previous) => {
 async function startScreenshot(options = {}) {
   if (!api?.startScreenshot) return
   try {
-    const result = await api.startScreenshot({ hideMainWindow: Boolean(options.hideMainWindow) })
+    const result = await api.startScreenshot({ hideMainWindow: Boolean(options.hideMainWindow), projectId: props.projectId })
     if (result && result.ok === false) showDropNotice(result.error || '无法开始截图')
   } catch (failure) {
     showDropNotice(errorMessage(failure))
@@ -488,6 +492,7 @@ watch(() => props.section, section => {
 })
 watch(() => [props.projectId, props.section], ([, section]) => {
   if (section === 'workbench') workbenchVisited.value = true
+  if (section === 'notes') notesVisited.value = true
 }, { immediate: true })
 watch(() => props.projectId, () => {
   if (props.section !== 'workbench') workbenchVisited.value = false
@@ -567,13 +572,15 @@ onBeforeUnmount(() => {
             <div v-show="section === 'workbench'" class="bp-section">
               <WorkbenchView v-if="workbenchVisited" :project-id="projectId" :visible="section === 'workbench'" />
             </div>
-            <div v-show="section !== 'workbench'" class="bp-section">
+            <div v-show="section === 'notes'" class="bp-section">
+              <NotesView v-if="notesVisited" :project-id="projectId" :project-name="project.name" />
+            </div>
+            <div v-show="section !== 'workbench' && section !== 'notes'" class="bp-section">
               <KeepAlive>
                 <AssetWorkspaceView v-if="section === 'assets'" :project-id="projectId" />
                 <ProjectDetailView v-else-if="section === 'detail'" :project="project" @updated="onProjectUpdated" />
                 <LiteratureView v-else-if="section === 'literature'" :project-id="projectId" />
                 <ProjectTasksView v-else-if="section === 'tasks'" :project-id="projectId" :project-name="project.name" :project-status="project.status" />
-                <NotesView v-else-if="section === 'notes'" :project-id="projectId" :project-name="project.name" />
                 <AiChatView v-else-if="section === 'chat'" :project-id="projectId" />
               </KeepAlive>
             </div>

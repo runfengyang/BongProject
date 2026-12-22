@@ -198,6 +198,15 @@ const electronAPI = {
     ipcRenderer.on('screenshot:done', listener)
     return () => ipcRenderer.removeListener('screenshot:done', listener)
   },
+  onScreenshotSaveRequest: callback => {
+    const listener = (_event, payload) => callback(payload || {})
+    ipcRenderer.on('screenshot:saveRequest', listener)
+    return () => ipcRenderer.removeListener('screenshot:saveRequest', listener)
+  },
+  finishScreenshotSave: payload => {
+    ipcRenderer.send('screenshot:saveResult', payload || {})
+    return true
+  },
   checkForUpdates: force => ipcRenderer.invoke('update:check', Boolean(force)),
   downloadUpdate: () => ipcRenderer.invoke('update:download'),
   onUpdateProgress: callback => {
@@ -429,6 +438,16 @@ const electronAPI = {
     saveCustomProvider: input => ipcRenderer.invoke('opencode:saveCustomProvider', input),
     removeCustomProvider: id => ipcRenderer.invoke('opencode:removeCustomProvider', id),
     fetchModels: input => ipcRenderer.invoke('opencode:fetchModels', input)
+  },
+  codexImport: {
+    scan: force => ipcRenderer.invoke('codex:import:scan', Boolean(force)),
+    preview: input => ipcRenderer.invoke('codex:import:preview', input),
+    run: input => ipcRenderer.invoke('codex:import:run', input || {}),
+    onProgress: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('codex:import:progress', listener)
+      return () => ipcRenderer.removeListener('codex:import:progress', listener)
+    }
   },
   learning: {
     info: () => ipcRenderer.invoke('learning:info'),

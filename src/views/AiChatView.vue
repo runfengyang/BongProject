@@ -32,6 +32,7 @@ import ChatEmojiPicker from '../components/kimi/ChatEmojiPicker.vue'
 import { parseWechatEmoji, wechatEmojiSrc } from '../utils/wechat-emoji.mjs'
 import ChatTokenUsage from '../components/ChatTokenUsage.vue'
 import OpenCodeSettingsDialog from '../components/kimi/OpenCodeSettingsDialog.vue'
+import CodexImportDialog from '../components/kimi/CodexImportDialog.vue'
 import 'katex/dist/katex.min.css'
 
 const KimiSettingsDialog = CHAT_OPENCODE_ONLY ? null : defineAsyncComponent(() => import('../components/kimi/KimiSettingsDialog.vue'))
@@ -86,6 +87,7 @@ const notice = computed({
   }
 })
 const kimiSettingsOpen = ref(false)
+const codexImportOpen = ref(false)
 const kimiSettingsTab = ref('account')
 const query = ref('')
 const tokenRefreshKey = ref(0)
@@ -425,11 +427,23 @@ function resolveMessageImages(message, sessionKey) {
   })
   return { ...message, metadata: { ...(message.metadata || {}), images: resolved } }
 }
+// liveMessages 在每个流式 flush 都会重算：未变化的 live 消息（kimi.messages 引用稳定）复用同一个克隆对象，
+// 下游 mergeChatMessages / displayMessages 的按键缓存才能命中。带图片的消息每次重新解析 media URL（追踪响应式依赖）。
+const liveMessageCloneCache = new WeakMap()
 const liveMessages = computed(() => {
   if (draftMode.value) {
     if (!draftBound.value) return []
   } else if (!selectedApiId.value || kimi.sessionId !== selectedApiId.value) return []
-  return kimi.messages.map((message, index) => resolveMessageImages({ ...message, seq: 1000000 + index }, activeMediaSession.value))
+  const sessionKey = activeMediaSession.value
+  return kimi.messages.map((message, index) => {
+    const seq = 1000000 + index
+    if (message?.metadata?.images?.length) return resolveMessageImages({ ...message, seq }, sessionKey)
+    const cached = liveMessageCloneCache.get(message)
+    if (cached && cached.seq === seq && cached.sessionKey === sessionKey && cached.content === message?.content) return cached.message
+    const clone = { ...message, seq }
+    liveMessageCloneCache.set(message, { seq, sessionKey, content: message?.content, message: clone })
+    return clone
+  })
 })
 const visiblePending = computed(() => {
   const activeApiId = draftMode.value ? (draftBound.value ? kimi.sessionId : '') : selectedApiId.value
@@ -498,11 +512,35 @@ function dedupeUserMessages(messages) {
   }
   return rows
 }
-const displayMessages = computed(() => {
+// 历史消息数组只在切换会话 / 历史加载 / 图片 media URL 变化时重建；流式 flush 期间引用不变，
+// mergeChatMessages 的 historyKeyCache WeakMap 才能持续命中，不用每 32ms 重新克隆 800 条历史。
+const historyCloneCache = new WeakMap()
+const historyMessages = computed(() => {
   const sessionKey = activeMediaSession.value
-  const history = selectedMessages.value.map(message => ({ ...resolveMessageImages(message, sessionKey), _chatOrigin: 'history' }))
-  const live = liveMessages.value.map(message => ({ ...message, _chatOrigin: 'live' }))
-  const pending = pendingMessages.value.map(message => ({ ...message, _chatOrigin: 'pending' }))
+  return selectedMessages.value.map(message => {
+    if (message?.metadata?.images?.length) return { ...resolveMessageImages(message, sessionKey), _chatOrigin: 'history' }
+    let clone = historyCloneCache.get(message)
+    if (!clone) {
+      clone = { ...message, _chatOrigin: 'history' }
+      historyCloneCache.set(message, clone)
+    }
+    return clone
+  })
+})
+const liveOriginCloneCache = new WeakMap()
+const pendingOriginCloneCache = new WeakMap()
+function originCloneOf(message, origin, cache) {
+  let clone = cache.get(message)
+  if (!clone || clone.content !== message?.content) {
+    clone = { ...message, _chatOrigin: origin }
+    cache.set(message, clone)
+  }
+  return clone
+}
+const displayMessages = computed(() => {
+  const history = historyMessages.value
+  const live = liveMessages.value.map(message => originCloneOf(message, 'live', liveOriginCloneCache))
+  const pending = pendingMessages.value.map(message => originCloneOf(message, 'pending', pendingOriginCloneCache))
   return dedupeUserMessages([...mergeChatMessages(history, live), ...pending])
     .filter(message => !(['assistant', 'reasoning'].includes(message.role) && isBlankContent(message.content)))
 })
@@ -524,6 +562,46 @@ const streamingKey = computed(() => {
   const lastUser = list.findLastIndex(item => item.type === 'user')
   return lastUser !== -1 && list.length - 1 > lastUser ? last.key : ''
 })
+// 流式 Markdown 限频：最后一条助手消息每 32ms 追加一次文本，整段 marked + KaTeX + hljs 重渲染约
+// 30-50ms/次会持续掉帧。流式期间首帧立即渲染，之后最多每 100ms 重渲染一次；结束后回退到正常渲染。
+const STREAMING_MARKDOWN_INTERVAL = 100
+const streamingMarkdownHtml = ref('')
+let streamingMarkdownTimer = null
+let streamingMarkdownKey = ''
+let streamingMarkdownSource = ''
+const streamingItem = computed(() => {
+  const key = streamingKey.value
+  if (!key) return null
+  return transcript.value.find(item => item.key === key) || null
+})
+function renderStreamingMarkdownNow() {
+  if (streamingMarkdownTimer) { clearTimeout(streamingMarkdownTimer); streamingMarkdownTimer = null }
+  const item = streamingItem.value
+  if (!item) return
+  streamingMarkdownKey = item.key
+  streamingMarkdownSource = String(item.message?.content || '')
+  streamingMarkdownHtml.value = renderChatMarkdown(streamingMarkdownSource, { cache: false })
+}
+watch([() => streamingItem.value?.key || '', () => streamingItem.value?.message?.content || ''], ([key, content]) => {
+  if (!key) {
+    if (streamingMarkdownTimer) { clearTimeout(streamingMarkdownTimer); streamingMarkdownTimer = null }
+    streamingMarkdownKey = ''
+    streamingMarkdownSource = ''
+    streamingMarkdownHtml.value = ''
+    return
+  }
+  if (key !== streamingMarkdownKey) {
+    renderStreamingMarkdownNow()
+    return
+  }
+  if (content === streamingMarkdownSource) return
+  if (streamingMarkdownTimer) return
+  streamingMarkdownTimer = setTimeout(() => {
+    streamingMarkdownTimer = null
+    if (streamingItem.value?.key !== streamingMarkdownKey) return
+    renderStreamingMarkdownNow()
+  }, STREAMING_MARKDOWN_INTERVAL)
+}, { immediate: true })
 function transcriptHasAssistantContent(item) {
   if (!item) return false
   if (item.type === 'assistant') return !isBlankContent(item.message?.content)
@@ -1834,6 +1912,17 @@ function openKimiSettings(tab = 'account') {
   kimiSettingsTab.value = tab
   kimiSettingsOpen.value = true
 }
+function openCodexImportFromSettings() {
+  kimiSettingsOpen.value = false
+  codexImportOpen.value = true
+}
+async function onCodexImported(result) {
+  const imported = Number(result?.imported) || 0
+  if (imported > 0) {
+    await loadSessions({ silent: true }).catch(() => {})
+    scheduleTokenStats()
+  }
+}
 
 async function applyChatMode(mode, options = {}) {
   const next = CHAT_OPENCODE_ONLY ? 'opencode' : (mode === 'opencode' ? 'opencode' : 'kimi')
@@ -2906,6 +2995,7 @@ onBeforeUnmount(() => {
   clearTimeout(switchTimer)
   clearTimeout(listTimer)
   clearTimeout(noticeTimer)
+  if (streamingMarkdownTimer) { clearTimeout(streamingMarkdownTimer); streamingMarkdownTimer = null }
   noticeTimer = null
   for (const timer of createdRefreshTimers) clearTimeout(timer)
   createdRefreshTimers = []
@@ -2971,18 +3061,36 @@ watch(() => kimi.status?.authenticated, authenticated => {
     })
   }
 })
-watch([() => kimi.messages, () => selected.value?.messages, activeMediaSession], () => {
+// 只关心「还没拿到 media URL 的图片」：普通文本消息的流式刷新不触发深度遍历（原来 deep watch 每次
+// flush 都深度遍历 2000+ 条消息，只为找图片）。
+const pendingImageRequests = computed(() => {
   const sessionKey = activeMediaSession.value
-  if (!sessionKey) return
-  const rows = [...(kimi.messages || []), ...(selected.value?.messages || [])]
-  for (const message of rows) {
-    for (const image of message.metadata?.images || []) {
-      const fileId = imageFileId(image)
-      if (!fileId || image.src || kimi.mediaUrlFor(fileId, image.name, sessionKey)) continue
-      kimi.mediaUrl(fileId, image.name, sessionKey).catch(() => {})
+  if (!sessionKey) return ''
+  const missing = []
+  const scan = rows => {
+    for (const message of rows || []) {
+      const images = message?.metadata?.images
+      if (!Array.isArray(images) || !images.length) continue
+      for (const image of images) {
+        const fileId = imageFileId(image)
+        if (!fileId || image.src || kimi.mediaUrlFor(fileId, image.name, sessionKey)) continue
+        missing.push(`${fileId}\u0000${String(image.name || '')}`)
+      }
     }
   }
-}, { deep: true })
+  scan(kimi.messages)
+  scan(selected.value?.messages)
+  return missing.join('\n')
+})
+watch(pendingImageRequests, value => {
+  if (!value) return
+  const sessionKey = activeMediaSession.value
+  if (!sessionKey) return
+  for (const line of value.split('\n')) {
+    const [fileId, name = ''] = line.split('\u0000')
+    kimi.mediaUrl(fileId, name, sessionKey).catch(() => {})
+  }
+}, { immediate: true })
 watch(() => kimi.error, (value, previous) => {
   if (value) {
     if (!kimi.errorNotice) notice.value = value
@@ -3191,7 +3299,7 @@ watch(transcriptRef, (element, previous) => {
               </article>
 
               <article v-else-if="item.type === 'assistant'" class="bp-chat-msg bp-chat-assistant-item" :class="{ 'is-streaming': item.key === streamingKey }" :data-key="item.key">
-                <div class="bp-chat-markdown" v-html="renderChatMarkdown(item.message.content)"></div>
+                <div class="bp-chat-markdown" v-html="item.key === streamingKey ? streamingMarkdownHtml : renderChatMarkdown(item.message.content)"></div>
               </article>
 
               <details v-else-if="item.type === 'commentary-group'" class="bp-chat-msg bp-chat-commentary" @toggle="onGroupToggle(item, $event)">
@@ -3527,7 +3635,8 @@ watch(transcriptRef, (element, previous) => {
     </Teleport>
 
     <component :is="KimiSettingsDialog" v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" :open="kimiSettingsOpen" :initial-tab="kimiSettingsTab" @close="kimiSettingsOpen = false" />
-    <OpenCodeSettingsDialog v-else :open="kimiSettingsOpen" @close="kimiSettingsOpen = false" />
+    <OpenCodeSettingsDialog v-else :open="kimiSettingsOpen" @close="kimiSettingsOpen = false" @codex-import="openCodexImportFromSettings" />
+    <CodexImportDialog :open="codexImportOpen" :project-id="projectId" @close="codexImportOpen = false" @imported="onCodexImported" />
   </div>
 </template>
 

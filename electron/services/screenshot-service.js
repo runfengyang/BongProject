@@ -79,9 +79,11 @@ function fileStamp(date = new Date()) {
 class ScreenshotService {
   constructor(options = {}) {
     this.getMainWindow = typeof options.getMainWindow === 'function' ? options.getMainWindow : () => null
+    this.getProjectWorkspace = typeof options.getProjectWorkspace === 'function' ? options.getProjectWorkspace : () => null
     this.helperPath = String(options.helperPath || '')
     this.session = null
     this.starting = null
+    this.pendingSave = null
     this.installed = false
   }
 
@@ -96,13 +98,20 @@ class ScreenshotService {
     ipcMain.on('screenshot:cancel', () => this.cancel())
     ipcMain.on('screenshot:composed', (event, bytes) => this.onComposed(event, bytes))
     ipcMain.on('screenshot:final', (event, payload) => this.onFinal(event, payload))
+    ipcMain.on('screenshot:saveResult', (event, payload) => this.onSaveResult(event, payload))
   }
 
   dispose() {
+    if (this.pendingSave) {
+      const pending = this.pendingSave
+      this.pendingSave = null
+      try { pending.resolve('') } catch { /* ignore */ }
+    }
     this.endSession()
   }
 
   start(options = {}) {
+    if (this.pendingSave) return Promise.resolve({ ok: false, error: '请先完成当前截图的保存' })
     if (this.session) {
       this.focusOverlay()
       return Promise.resolve({ ok: true })
@@ -127,7 +136,8 @@ class ScreenshotService {
     // 交互结束后还原之前的前台应用。不要用 BrowserWindow.getFocusedWindow() 猜测来源：
     // 焦点可能落在遮罩/子窗口或处于切换瞬间，会误判成托盘触发而把其他窗口留在前面。
     const appWasActive = options.fromApp === true
-    const session = { shots: [], windows: [], focusShot: null, composePending: null, closing: false, capture: null, captureDone: false, focusRequested: false, appWasActive, activated: false, prevFrontPromise: null }
+    const projectId = Number(options.projectId) > 0 ? Number(options.projectId) : 0
+    const session = { shots: [], windows: [], focusShot: null, composePending: null, closing: false, capture: null, captureDone: false, focusRequested: false, appWasActive, activated: false, prevFrontPromise: null, projectId, hiddenMainWindow: false }
     if (!appWasActive) session.prevFrontPromise = runFrontAppHelper({ action: 'front' })
     this.session = session
 
@@ -552,20 +562,24 @@ class ScreenshotService {
       await this.finishSession(session, { notify: { ok: true, action: 'copy', width: size.width, height: size.height } })
       return
     }
-    // 遮罩窗口是 screen-saver 层级：先收起遮罩再弹保存面板，否则面板被遮住、看起来像卡死。
-    // 保存位置由用户决定：每次都弹系统保存面板，记住上次选过的文件夹作为下次起点。
+    // 遮罩窗口是 screen-saver 层级：先收起遮罩再让用户选择保存位置，否则保存界面被遮住、看起来像卡死。
+    // 保存位置由用户决定：在主窗口弹出内部工作台风格的保存弹窗；按项目记忆上次保存的文件夹
+    // （第一次默认当前项目的目录）。主窗口不可用时退回系统保存面板。
     session.finishing = true
     this.teardown(session)
     if (!session.appWasActive) session.activated = true
     let savedPath = ''
     let saveFailed = false
-    const target = await this.pickSavePath(Boolean(session.appWasActive))
+    let target = ''
+    try {
+      target = await this.requestSaveTarget(session, size)
+    } catch { target = '' }
     if (target) {
       try {
         await fsp.mkdir(path.dirname(target), { recursive: true })
         await fsp.writeFile(target, png)
         savedPath = target
-        this.rememberSaveDir(path.dirname(target))
+        this.rememberSaveDir(path.dirname(target), session.projectId)
       } catch { saveFailed = true }
     }
     if (action === 'save' && !savedPath) {
@@ -582,16 +596,132 @@ class ScreenshotService {
     return path.join(app.getPath('userData'), 'screenshot-settings.json')
   }
 
-  rememberedSaveDir() {
+  readSettings() {
     try {
-      const dir = String(JSON.parse(fs.readFileSync(this.settingsFilePath(), 'utf8')).saveDir || '')
-      if (dir && fs.statSync(dir).isDirectory()) return dir
-    } catch { /* 首次运行或记录失效 */ }
-    return ''
+      const raw = JSON.parse(fs.readFileSync(this.settingsFilePath(), 'utf8'))
+      return raw && typeof raw === 'object' ? raw : {}
+    } catch { return {} }
   }
 
-  rememberSaveDir(dir) {
-    try { fs.writeFileSync(this.settingsFilePath(), JSON.stringify({ saveDir: dir })) } catch { /* ignore */ }
+  isDirectory(candidate) {
+    if (!candidate) return false
+    try { return fs.statSync(candidate).isDirectory() } catch { return false }
+  }
+
+  rememberedSaveDir(projectId = 0) {
+    const data = this.readSettings()
+    const projectDirs = data.projectDirs && typeof data.projectDirs === 'object' ? data.projectDirs : {}
+    // 每个项目各自记忆：有项目 ID 时只认这个项目自己的目录，不能退回到别的项目写下的全局目录。
+    const dir = projectId ? projectDirs[String(projectId)] : data.saveDir
+    return this.isDirectory(dir) ? dir : ''
+  }
+
+  rememberSaveDir(dir, projectId = 0) {
+    const data = this.readSettings()
+    data.saveDir = dir
+    if (projectId) {
+      const projectDirs = data.projectDirs && typeof data.projectDirs === 'object' ? data.projectDirs : {}
+      projectDirs[String(projectId)] = dir
+      data.projectDirs = projectDirs
+    }
+    try { fs.writeFileSync(this.settingsFilePath(), JSON.stringify(data)) } catch { /* ignore */ }
+  }
+
+  savePlaces(projectId) {
+    const places = []
+    const workspace = projectId && typeof this.getProjectWorkspace === 'function' ? this.getProjectWorkspace(projectId) : null
+    for (const source of (workspace?.sources || [])) {
+      if (source?.kind !== 'directory' || !this.isDirectory(source.path)) continue
+      places.push({ label: String(source.name || path.basename(source.path)), path: source.path, kind: 'project' })
+    }
+    const add = (label, key) => {
+      try {
+        const value = app.getPath(key)
+        if (this.isDirectory(value)) places.push({ label, path: value, kind: 'common' })
+      } catch { /* 系统目录不可用 */ }
+    }
+    add('主目录', 'home')
+    add('图片', 'pictures')
+    add('桌面', 'desktop')
+    add('下载', 'downloads')
+    add('文稿', 'documents')
+    return places
+  }
+
+  defaultSaveDir() {
+    try {
+      const pictures = app.getPath('pictures')
+      const preferred = path.join(pictures, 'BongProject Screenshots')
+      if (this.isDirectory(preferred)) return preferred
+      if (this.isDirectory(pictures)) return pictures
+    } catch { /* ignore */ }
+    try { return app.getPath('downloads') } catch { return app.getPath('home') }
+  }
+
+  resolveSaveStartDir(projectId, places) {
+    if (projectId) {
+      // 项目内截图：该项目记住的目录 → 项目自己的目录 → 默认截图目录；不借用其他项目的记忆。
+      const remembered = this.rememberedSaveDir(projectId)
+      if (remembered) return remembered
+      const projectPlace = places.find(place => place.kind === 'project')
+      if (projectPlace) return projectPlace.path
+      return this.defaultSaveDir()
+    }
+    // 托盘/无项目上下文：沿用上次保存目录。
+    return this.rememberedSaveDir(0) || this.defaultSaveDir()
+  }
+
+  buildSaveRequest(session, size) {
+    const projectId = Number(session.projectId) > 0 ? Number(session.projectId) : 0
+    const places = this.savePlaces(projectId)
+    return {
+      id: `shot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      defaultName: `screenshot-${fileStamp()}.png`,
+      width: size.width,
+      height: size.height,
+      projectId,
+      startDir: this.resolveSaveStartDir(projectId, places),
+      places
+    }
+  }
+
+  // 在主窗口弹出内部保存弹窗（App.vue ScreenshotSaveDialog）；等渲染进程回传路径或取消。
+  // 托盘触发的截图（fromApp:false）不唤出主窗口，仍走系统保存面板，保持后台截图不抢前台的行为。
+  requestSaveTarget(session, size) {
+    if (!session.appWasActive) return this.pickSavePath(false)
+    const win = this.getMainWindow()
+    if (!win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) {
+      return this.pickSavePath(Boolean(session.appWasActive))
+    }
+    try {
+      if (win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
+      app.focus({ steal: true })
+    } catch { /* ignore */ }
+    const request = this.buildSaveRequest(session, size)
+    return new Promise(resolve => {
+      this.pendingSave = { id: request.id, session, resolve }
+      try {
+        win.webContents.send('screenshot:saveRequest', request)
+      } catch {
+        this.pendingSave = null
+        resolve(this.pickSavePath(Boolean(session.appWasActive)))
+      }
+    })
+  }
+
+  onSaveResult(event, payload) {
+    const pending = this.pendingSave
+    if (!pending) return
+    const win = this.getMainWindow()
+    if (!win || win.isDestroyed() || event.sender !== win.webContents) return
+    if (String(payload?.id || '') !== pending.id) return
+    this.pendingSave = null
+    const canceled = payload?.canceled === true
+    const picked = canceled ? '' : String(payload?.path || '').trim()
+    if (!picked) { pending.resolve(''); return }
+    pending.resolve(/\.png$/i.test(picked) ? picked : `${picked}.png`)
   }
 
   pickSavePath(attached = false) {

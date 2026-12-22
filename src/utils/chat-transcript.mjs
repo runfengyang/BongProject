@@ -1,27 +1,40 @@
-function activitySummary(items) {
-  const tools = items.filter(item => item.role === 'tool')
-  const rules = [
-    { match: name => ['Bash', 'exec', 'exec_command', 'shell', 'local_shell'].includes(name), label: count => `运行了 ${count} 条命令` },
-    { match: name => ['Read', 'read_file', 'view_image'].includes(name), label: count => `读取了 ${count} 个文件` },
-    { match: name => ['Edit', 'Write', 'MultiEdit', 'apply_patch', 'patch'].includes(name), label: count => `编辑了 ${count} 处` },
-    { match: name => ['Grep', 'Glob', 'web_search', 'search'].includes(name), label: count => `搜索了 ${count} 次` },
-    { match: name => ['Agent', 'spawn_agent', 'agent'].includes(name), label: count => `执行了 ${count} 次代理任务` },
-    { match: name => ['update_plan', 'update_todo'].includes(name), label: count => `更新了 ${count} 次计划` },
-    { match: name => ['Skill', 'skill'].includes(name), label: count => `使用了 ${count} 个 Skill` }
-  ]
-  const parts = []
-  const counted = new Set()
-  for (const rule of rules) {
-    const count = tools.filter(item => !counted.has(item) && rule.match(item.tool_name || '')).length
-    if (!count) continue
-    tools.filter(item => !counted.has(item) && rule.match(item.tool_name || '')).forEach(item => counted.add(item))
-    parts.push(rule.label(count))
+// 工具活动按规则计数（每条工具只归入第一条命中的规则），流式追加时增量更新，避免每加一个
+// 工具就对整组 items 反复 filter 扫描（原来单轮 2000 个工具是 O(n²)，实测 400ms+）。
+const ACTIVITY_RULES = [
+  { match: name => ['Bash', 'exec', 'exec_command', 'shell', 'local_shell'].includes(name), label: count => `运行了 ${count} 条命令` },
+  { match: name => ['Read', 'read_file', 'view_image'].includes(name), label: count => `读取了 ${count} 个文件` },
+  { match: name => ['Edit', 'Write', 'MultiEdit', 'apply_patch', 'patch'].includes(name), label: count => `编辑了 ${count} 处` },
+  { match: name => ['Grep', 'Glob', 'web_search', 'search'].includes(name), label: count => `搜索了 ${count} 次` },
+  { match: name => ['Agent', 'spawn_agent', 'agent'].includes(name), label: count => `执行了 ${count} 次代理任务` },
+  { match: name => ['update_plan', 'update_todo'].includes(name), label: count => `更新了 ${count} 次计划` },
+  { match: name => ['Skill', 'skill'].includes(name), label: count => `使用了 ${count} 个 Skill` }
+]
+
+function createActivityCounts() {
+  return { rules: new Array(ACTIVITY_RULES.length).fill(0), other: 0, failed: 0 }
+}
+
+function addActivity(counts, message) {
+  if (message.role === 'tool') {
+    const name = String(message.tool_name || '')
+    let index = -1
+    for (let cursor = 0; cursor < ACTIVITY_RULES.length; cursor += 1) {
+      if (ACTIVITY_RULES[cursor].match(name)) { index = cursor; break }
+    }
+    if (index >= 0) counts.rules[index] += 1
+    else counts.other += 1
   }
-  const remaining = tools.length - counted.size
-  if (remaining) parts.push(`执行了 ${remaining} 次工具调用`)
-  const failed = items.filter(item => item.metadata?.status === 'error').length
+  if (message.metadata?.status === 'error') counts.failed += 1
+}
+
+function activitySummary(counts) {
+  const parts = []
+  for (let index = 0; index < ACTIVITY_RULES.length; index += 1) {
+    if (counts.rules[index]) parts.push(ACTIVITY_RULES[index].label(counts.rules[index]))
+  }
+  if (counts.other) parts.push(`执行了 ${counts.other} 次工具调用`)
   const summary = parts.join(' · ') || '工具输出'
-  return failed ? `${summary}（${failed} 失败）` : summary
+  return counts.failed ? `${summary}（${counts.failed} 失败）` : summary
 }
 
 export function selectChatRange(ids, anchorId, targetId) {
@@ -39,20 +52,39 @@ function turnKey(message) {
   return Number(message?.metadata?.ordinal ?? message?.metadata?.turnId) || 0
 }
 
-function normalizedContent(message) {
-  return String(message?.content || '').replace(/\s+/g, ' ').trim()
+const CONTENT_NORM_CACHE_LIMIT = 2000
+const contentNormCache = new Map()
+
+function normalizedString(raw) {
+  const cached = contentNormCache.get(raw)
+  if (cached !== undefined) return cached
+  const value = raw.replace(/\s+/g, ' ').trim()
+  if (raw.length <= 20000) {
+    if (contentNormCache.size >= CONTENT_NORM_CACHE_LIMIT) contentNormCache.delete(contentNormCache.keys().next().value)
+    contentNormCache.set(raw, value)
+  }
+  return value
 }
 
-function bodyKey(message) {
-  const role = String(message?.role || '')
+function normalizedContent(message) {
+  const raw = message?.content
+  const value = typeof raw === 'string' ? raw : String(raw || '')
+  return normalizedString(value)
+}
+
+function bodyKeyOf(role, content, turn, step) {
   if (role !== 'assistant' && role !== 'reasoning' && role !== 'tool' && role !== 'error') return ''
-  const content = normalizedContent(message)
   if (!content) return ''
-  const step = Number(message?.metadata?.step) || 0
   // 撤回后本地索引的 turnId 会和服务端 ordinal 错位，长内容改为按内容对齐，避免同一段话显示两遍
   if (content.length >= CONTENT_ANCHOR_MIN) return `${role}|${step}|${content}`
-  const turn = turnKey(message)
   return turn ? `${role}|${turn}|${step}|${content}` : ''
+}
+
+function userKeyOf(message, content) {
+  const pills = userPillKey(message)
+  if (content.length >= CONTENT_ANCHOR_MIN) return `user|${content}`
+  if (pills !== '|') return `user-chip|${content}|${pills}`
+  return `${turnKey(message)}:${content}`
 }
 
 function isInterruptedStepMessage(message) {
@@ -73,20 +105,36 @@ function userPillKey(message) {
   return `${attachments}|${skills}`
 }
 
-function userKey(message) {
-  const content = normalizedContent(message)
-  const pills = userPillKey(message)
-  if (content.length >= CONTENT_ANCHOR_MIN) return `user|${content}`
-  if (pills !== '|') return `user-chip|${content}|${pills}`
-  return `${turnKey(message)}:${content}`
+// 同一条消息（历史克隆对象、实时克隆对象）在每次 flush 时键都不变：按对象缓存 body/user key，
+// 内容或 metadata 换了才重算。历史数组 / 实时克隆对象保持引用稳定时，整段去重几乎是纯查表。
+const messageInfoCache = new WeakMap()
+
+function messageInfo(message) {
+  const cached = messageInfoCache.get(message)
+  if (cached && cached.content === message?.content && cached.metadata === message?.metadata) return cached
+  const role = String(message?.role || '')
+  const normalized = normalizedContent(message)
+  const turn = turnKey(message)
+  const step = Number(message?.metadata?.step) || 0
+  const info = {
+    content: message?.content,
+    metadata: message?.metadata,
+    role,
+    normalized,
+    blank: isBlankContent(message?.content),
+    bodyKey: bodyKeyOf(role, normalized, turn, step),
+    userKey: role === 'user' ? userKeyOf(message, normalized) : ''
+  }
+  messageInfoCache.set(message, info)
+  return info
 }
 
 const historyKeyCache = new WeakMap()
 
-const BLANK_CONTENT = /[\s\u200B-\u200D\uFEFF]/g
+const NON_BLANK_CONTENT = /[^\s\u200B-\u200D\uFEFF]/
 
 export function isBlankContent(value) {
-  return !String(value || '').replace(BLANK_CONTENT, '').length
+  return !NON_BLANK_CONTENT.test(String(value || ''))
 }
 
 function conversationWeight(message) {
@@ -142,8 +190,9 @@ export function mergeChatMessages(history = [], live = []) {
       else map.set(key, [at])
     }
     for (const message of rows) {
-      if (message?.role === 'user') remember(seenUsers, userKey(message), message)
-      remember(seenBody, bodyKey(message), message)
+      const info = messageInfo(message)
+      if (info.role === 'user') remember(seenUsers, info.userKey, message)
+      remember(seenBody, info.bodyKey, message)
     }
     keys = { count: rows.length, seenUsers, seenBody }
     historyKeyCache.set(rows, keys)
@@ -155,14 +204,15 @@ export function mergeChatMessages(history = [], live = []) {
     if (!at || list.some(time => !time)) return true
     return list.some(time => Math.abs(at - time) < DUPLICATE_TIME_WINDOW)
   }
-  const merged = (live || []).filter(message => {
-    if (!message) return false
-    const key = bodyKey(message)
-    if (key && seen(keys.seenBody, key, message)) return false
-    if (message?.role !== 'user') return true
-    return !seen(keys.seenUsers, userKey(message), message)
-  })
-  return [...rows, ...merged]
+  const merged = []
+  for (const message of live || []) {
+    if (!message) continue
+    const info = messageInfo(message)
+    if (info.bodyKey && seen(keys.seenBody, info.bodyKey, message)) continue
+    if (info.role !== 'user') { merged.push(message); continue }
+    if (!seen(keys.seenUsers, info.userKey, message)) merged.push(message)
+  }
+  return rows.length ? rows.concat(merged) : merged
 }
 
 export function buildChatTranscript(messages) {
@@ -171,20 +221,22 @@ export function buildChatTranscript(messages) {
   const commentaryByTurn = new Map()
   const activityByTurn = new Map()
   for (const message of messages || []) {
-    if (!message || !['user', 'assistant', 'reasoning', 'tool', 'tool_result', 'compaction', 'error'].includes(message.role)) continue
-    if (message.role === 'tool' && ['sleep'].includes(message.tool_name)) continue
+    if (!message) continue
+    const info = messageInfo(message)
+    if (!['user', 'assistant', 'reasoning', 'tool', 'tool_result', 'compaction', 'error'].includes(info.role)) continue
+    if (info.role === 'tool' && ['sleep'].includes(message.tool_name)) continue
     // CLI 会为工具边界插入仅含零宽空格的占位消息，渲染出来是一段段空白
-    if ((message.role === 'assistant' || message.role === 'reasoning') && isBlankContent(message.content)) continue
-    if (message.role === 'compaction') {
+    if ((info.role === 'assistant' || info.role === 'reasoning') && info.blank) continue
+    if (info.role === 'compaction') {
       transcript.push({ type: 'compaction', key: `compaction-${message.seq}`, message })
       continue
     }
-    if (message.role === 'error') {
+    if (info.role === 'error') {
       if (isInterruptedStepMessage(message)) continue
       transcript.push({ type: 'error', key: `error-${message.seq}`, message })
       continue
     }
-    if (message.role === 'reasoning') {
+    if (info.role === 'reasoning') {
       const turnId = String(message.metadata?.turnId || '')
       const key = turnId || `reasoning-${message.seq}`
       const existing = reasoningByTurn.get(key)
@@ -198,7 +250,7 @@ export function buildChatTranscript(messages) {
       transcript.push(group)
       continue
     }
-    if (message.role === 'assistant' && message.metadata?.phase === 'commentary') {
+    if (info.role === 'assistant' && message.metadata?.phase === 'commentary') {
       const turnId = String(message.metadata?.turnId || '')
       const key = turnId || `commentary-${message.seq}`
       const existing = commentaryByTurn.get(key)
@@ -212,31 +264,34 @@ export function buildChatTranscript(messages) {
       transcript.push(group)
       continue
     }
-    if (message.role === 'tool' || message.role === 'tool_result') {
+    if (info.role === 'tool' || info.role === 'tool_result') {
       const turnId = String(message.metadata?.turnId || '')
       const step = Number(message.metadata?.step) || 0
       const groupKey = turnId || `step:${step || message.seq}`
       const createdAt = message.created_at || message.metadata?.createdAt || null
       const previous = activityByTurn.get(groupKey)
       if (previous) {
-        previous.items.push(message)
-        previous.summary = activitySummary(previous.items)
-        previous.lastAt = createdAt || previous.lastAt
+        previous.group.items.push(message)
+        addActivity(previous.counts, message)
+        previous.group.summary = activitySummary(previous.counts)
+        previous.group.lastAt = createdAt || previous.group.lastAt
       } else {
+        const counts = createActivityCounts()
+        addActivity(counts, message)
         const group = {
           type: 'activity',
           key: `activity-${groupKey}`,
           groupKey,
           items: [message],
-          summary: activitySummary([message]),
+          summary: activitySummary(counts),
           lastAt: createdAt
         }
-        activityByTurn.set(groupKey, group)
+        activityByTurn.set(groupKey, { group, counts })
         transcript.push(group)
       }
       continue
     }
-    transcript.push({ type: message.role, key: `${message.role}-${message.seq}`, message })
+    transcript.push({ type: info.role, key: `${info.role}-${message.seq}`, message })
   }
   const last = transcript[transcript.length - 1]
   return transcript.filter(item => item.type !== 'error' || item === last)

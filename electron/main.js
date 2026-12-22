@@ -20,8 +20,10 @@ const { NavFloatWindow } = require('./services/nav-float-window')
 const { WorkbenchWatchService } = require('./services/workbench-watch-service')
 const { OpenCodeKernelService } = require('./services/opencode-kernel-service')
 const { LearningService } = require('./services/learning-service')
+const { CodexImportService } = require('./services/codex-import-service')
 const { FrecencyService } = require('./services/frecency-service')
 const { AssetWatchService } = require('./services/asset-watch-service')
+const { DbWorkerService } = require('./services/db-worker-service')
 const assetQuery = require('./shared/asset-query.mjs')
 const { LocalTaskService } = require('./services/local-task-service')
 const { ActivityService } = require('./services/activity-service')
@@ -152,8 +154,11 @@ let kimiLive
 let opencodeUpdater
 let opencodeKernel
 let learningService
+let codexImportService
 let assetFrecency
 let assetWatch
+let assetSearch = null
+let chatSearch = null
 let navFloat = null
 const workbenchWatch = new WorkbenchWatchService()
 let chatKernelMode = 'opencode'
@@ -527,6 +532,24 @@ async function syncArchiveToKernel(projectId, sessionIds, archived) {
   }
 }
 
+// 增量同步一个 OpenCode 会话到本地 chat_messages：有同步断点且断点仍在远端时只追加新消息，
+// 否则（首次同步 / 历史被重写 / 撤回 / 消息变少）回退到全量重写。
+async function syncOpenCodeSession(id) {
+  const checkpoint = chatService.openCodeSyncState(id)
+  if (checkpoint) {
+    try {
+      const delta = await opencodeKernel.getSessionDelta(id, checkpoint)
+      if (delta && !delta.full && delta.session) {
+        chatService.upsertOpenCodeSession(delta.session, delta.messages || [], delta.usage || [], { append: true, syncMeta: delta.syncMeta })
+        return { incremental: true, messages: (delta.messages || []).length }
+      }
+    } catch { /* 断点不可用时回退全量同步 */ }
+  }
+  const data = await opencodeKernel.getSessionSync(id)
+  chatService.upsertOpenCodeSession(data.session, data.messages || [], data.usage || [], { syncMeta: data.syncMeta || null })
+  return { incremental: false, messages: (data.messages || []).length }
+}
+
 function scheduleOpenCodeSync(sessionId = '', delay = 450) {
   if (sessionId) openCodeSyncPending.add(String(sessionId))
   if (openCodeSyncTimer) return
@@ -538,8 +561,7 @@ function scheduleOpenCodeSync(sessionId = '', delay = 450) {
     openCodeSyncChain = openCodeSyncChain.catch(() => {}).then(async () => {
       for (const id of ids) {
         try {
-          const data = await opencodeKernel.getSessionSync(id)
-          chatService.upsertOpenCodeSession(data.session, data.messages || [], data.usage || [])
+          await syncOpenCodeSession(id)
         } catch { /* session may have been deleted */ }
       }
       chatService.refreshProjectLinks()
@@ -558,8 +580,7 @@ async function runSyncOpenCodeSessions() {
     const updatedAt = Date.parse(session.updated_at) || Date.now()
     if (!chatService.needsOpenCodeSync(id, updatedAt)) continue
     try {
-      const data = await opencodeKernel.getSessionSync(id)
-      chatService.upsertOpenCodeSession(data.session || session, data.messages || [], data.usage || [])
+      await syncOpenCodeSession(id)
     } catch { /* skip session on transient failure */ }
   }
   if (!opencodeKernel.lastSessionsTruncated) chatService.pruneOpenCodeSessions(valid)
@@ -809,9 +830,17 @@ function setupHandlers() {
   })
   receive('asset:search', (projectId, query, options) => {
     const opts = options || {}
-    const parsed = assetQuery.parseAssetQuery(query)
+    const term = String(query || '')
+    const parsed = assetQuery.parseAssetQuery(term)
     if (parsed.empty) return { rows: [], total: 0 }
-    return database.searchAssetsAdvanced(projectId, parsed, { ...opts, frecency: assetFrecency?.snapshot() })
+    const payload = { ...opts, frecency: assetFrecency?.snapshot() }
+    if (assetSearch) {
+      // 百万级资产的全库搜索放到 worker 线程执行，避免同步 SQLite 查询卡住主进程；worker 异常时回退主线程。
+      return assetSearch.request({ projectId, query: term, options: payload })
+        .then(result => (result && !result.canceled ? result : { rows: [], total: 0, truncated: false, canceled: true }))
+        .catch(() => database.searchAssetsAdvanced(projectId, parsed, payload))
+    }
+    return database.searchAssetsAdvanced(projectId, parsed, payload)
   })
   receive('asset:recordVisit', (target, isDir) => assetFrecency?.record(String(target || ''), Boolean(isDir)) || false)
   receive('asset:folderSize', (projectId, sourceId, path) => assetService.folderSize(projectId, sourceId, path || ''))
@@ -1712,9 +1741,18 @@ function setupHandlers() {
     if (chatOpenCodeOnly()) return { scanned: 0, updated: 0, sessions: 0 }
     return chatService.scan({ force: Boolean(force) })
   })
-  receive('chat:sessions', (projectId, query) => {
+  receive('chat:sessions', async (projectId, query) => {
     database.getProject(projectId)
-    return chatService.listSessions(projectId, query)
+    const needle = String(query || '').trim()
+    if (!needle || !chatSearch) return chatService.listSessions(projectId, query)
+    try {
+      // 消息正文的 LIKE 扫描在 worker 线程里跑（大项目可达数百毫秒），避免同步查询卡住主进程。
+      const result = await chatSearch.request({ projectId, query: needle })
+      const ids = result && !result.canceled ? (result.sessionIds || []) : []
+      return chatService.listSessionsWithContentIds(projectId, needle, ids)
+    } catch {
+      return chatService.listSessions(projectId, query)
+    }
   })
   receive('chat:session', (projectId, sessionId, options) => {
     database.getProject(projectId)
@@ -1931,6 +1969,18 @@ function setupHandlers() {
     return dir
   })
   receive('opencode:skillSources', () => opencodeKernel.skillSources())
+  receive('codex:import:scan', force => {
+    if (!codexImportService) throw new Error('Codex 导入服务未初始化')
+    return codexImportService.scan({ force: Boolean(force) })
+  })
+  receive('codex:import:preview', input => {
+    if (!codexImportService) throw new Error('Codex 导入服务未初始化')
+    return codexImportService.preview(input)
+  })
+  receive('codex:import:run', async input => {
+    if (!codexImportService) throw new Error('Codex 导入服务未初始化')
+    return codexImportService.importThreads(input || {})
+  })
   receive('learning:info', () => learningService?.info?.() || null)
   receive('learning:setEnabled', enabled => learningService?.setEnabled(Boolean(enabled)) || null)
   receive('learning:deleteSkill', name => learningService.deleteSkill(String(name || '')))
@@ -2010,7 +2060,7 @@ function setupHandlers() {
   receive('kimi:interactions', sessionId => kernelForSession(sessionId).listInteractions(sessionId))
   receive('kimi:interaction:resolve', (sessionId, interactionId, body) => kernelForSession(sessionId).resolveInteraction(sessionId, interactionId, body))
   receive('kimi:task:command', (type, input) => (input?.sessionId ? kernelForSession(input.sessionId) : activeKernel()).taskCommand(type, input))
-  receive('screenshot:start', options => (screenshotService ? screenshotService.start({ fromApp: true, hideMainWindow: options?.hideMainWindow === true }) : { ok: false, error: '截图服务尚未就绪' }))
+  receive('screenshot:start', options => (screenshotService ? screenshotService.start({ fromApp: true, hideMainWindow: options?.hideMainWindow === true, projectId: Number(options?.projectId) > 0 ? Number(options.projectId) : 0 }) : { ok: false, error: '截图服务尚未就绪' }))
   receive('app:clipboard:readText', () => clipboard.readText())
   receive('app:clipboard:writeText', text => {
     clipboard.writeText(String(text ?? ''))
@@ -2468,7 +2518,26 @@ if (!app.requestSingleInstanceLock()) {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('learning:event', payload)
       }
     })
+    codexImportService = new CodexImportService({
+      chatService,
+      kernel: opencodeKernel,
+      opencodeDbPath: path.join(app.getPath('userData'), 'opencode-kernel', 'data', 'opencode', 'opencode.db'),
+      resolveProjectRoots: projectId => projectDirectoryRoots(projectId),
+      emit: payload => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('codex:import:progress', payload)
+      }
+    })
     assetFrecency = new FrecencyService({ dataDir: app.getPath('userData') })
+    assetSearch = new DbWorkerService({
+      workerPath: path.join(__dirname, 'services', 'asset-search-worker.js'),
+      dbPath: path.join(app.getPath('userData'), 'database.db'),
+      keyOf: payload => `asset:${payload.projectId}`
+    })
+    chatSearch = new DbWorkerService({
+      workerPath: path.join(__dirname, 'services', 'chat-search-worker.js'),
+      dbPath: path.join(app.getPath('userData'), 'database.db'),
+      keyOf: payload => `chat:${payload.projectId}`
+    })
     assetWatch = new AssetWatchService({
       onBatch: async payload => {
         try { await assetService.refreshDirectory(payload.projectId, payload.sourceId, payload.relativePath) } catch { /* 刷新失败时下次事件会重试 */ }
@@ -2533,7 +2602,13 @@ if (!app.requestSingleInstanceLock()) {
       app.isPackaged ? path.join(process.resourcesPath, 'screenshot-helper', 'window-list') : '',
       path.join(app.getAppPath(), 'vendor', 'screenshot-helper', 'window-list')
     ].find(candidate => candidate && fs.existsSync(candidate)) || ''
-    screenshotService = new ScreenshotService({ getMainWindow: () => mainWindow, helperPath: windowListHelper })
+    screenshotService = new ScreenshotService({
+      getMainWindow: () => mainWindow,
+      helperPath: windowListHelper,
+      getProjectWorkspace: projectId => {
+        try { return database.getWorkspace(projectId) } catch { return null }
+      }
+    })
     screenshotService.install()
     createWindow()
     createTray()
@@ -2577,6 +2652,8 @@ app.on('will-quit', event => {
   workbenchWatch.dispose()
   learningService?.dispose()
   assetWatch?.dispose()
+  assetSearch?.dispose()
+  chatSearch?.dispose()
   assetFrecency?.dispose()
   if (!kimiQuitPending && kimiLive?.serverChild && kimiLive.serverChild.exitCode === null) {
     kimiQuitPending = true

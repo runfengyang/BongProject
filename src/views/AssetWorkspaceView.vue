@@ -247,6 +247,7 @@ const totalRowCount = computed(() => {
   return directory.value.total || 0
 })
 const limited = computed(() => displayedRows.value.length < totalRowCount.value)
+const searchTruncated = computed(() => !localPath.value && Boolean(!sourceId.value && filtering.value && directory.value.truncated))
 const locationTitle = computed(() => {
   if (localPath.value) return localBaseName(localPath.value)
   const scope = currentNode()?.name || currentSource.value?.name || '全部来源'
@@ -3227,7 +3228,7 @@ async function loadDirectory({ force = false, refresh = true, silent = false } =
         if (row.type === 'file') rememberFile(row.file)
         return row
       })
-      directory.value = { rows, total: data.total || 0, sourceId: null, path: '', exists: true, search: true }
+      directory.value = { rows, total: data.total || 0, sourceId: null, path: '', exists: true, search: true, truncated: Boolean(data.truncated), candidateLimit: data.candidateLimit || 0 }
       reconcileSelectionAfterDirectoryLoad()
     } catch (failure) {
       if (!disposed && token === directoryToken) error.value = errorMessage(failure)
@@ -3815,7 +3816,8 @@ onBeforeUnmount(() => {
                 </div>
                 <div v-else class="bp-empty bp-finder-empty"><span class="bp-empty-icon" aria-hidden="true">▤</span><h3>{{ localPath ? (filtering ? '没有匹配的文件' : '此文件夹为空') : (!sources.length ? '先挂接一个位置' : filtering ? '没有匹配的文件' : '此文件夹暂无文件') }}</h3><p v-if="filtering">筛选只作用于当前文件夹内的文件，不含子文件夹；支持 ext:、size:、dm:、type: 过滤与拼音搜索（如 baogao），清除关键词即可查看全部。</p><button v-if="filtering" type="button" class="bm-btn bm-btn-ghost" @click="query = ''">清除筛选</button><button v-else-if="!sources.length && !localPath" type="button" class="bm-btn bm-btn-primary" @click="linkSource('directory')">＋ 添加目录</button></div>
               </div>
-              <div v-if="limited" class="bp-finder-limit" role="status"><span>为避免长列表卡顿，当前只显示前 {{ visibleLimit }} 项。</span><button type="button" class="bm-btn bm-btn-ghost" @click="showMoreRows">再显示 {{ PROGRESSIVE_LIMIT }} 项</button><button type="button" class="bm-btn bm-btn-ghost" @click="showAllRows">显示全部</button></div>
+              <div v-if="searchTruncated" class="bp-finder-limit" role="status"><span>匹配项超过 {{ directory.candidateLimit || totalRowCount }} 条，只列出前 {{ directory.candidateLimit || totalRowCount }} 条（按最近修改顺序）；输入更具体的关键词可缩小范围。</span></div>
+              <div v-else-if="limited" class="bp-finder-limit" role="status"><span>为避免长列表卡顿，当前只显示前 {{ visibleLimit }} 项。</span><button type="button" class="bm-btn bm-btn-ghost" @click="showMoreRows">再显示 {{ PROGRESSIVE_LIMIT }} 项</button><button type="button" class="bm-btn bm-btn-ghost" @click="showAllRows">显示全部</button></div>
               <div v-else-if="totalRowCount > PROGRESSIVE_LIMIT" class="bp-finder-limit"><span>已显示全部文件。</span><button type="button" class="bm-btn bm-btn-ghost" @click="collapseRows">收起为前 {{ PROGRESSIVE_LIMIT }} 项</button></div>
               <footer class="bp-finder-status bp-finder-addressbar" role="navigation" aria-label="当前路径">
                 <span class="bp-finder-address-home" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 7h16v12H4zM4 7l3-3h5l2 3"/></svg></span>

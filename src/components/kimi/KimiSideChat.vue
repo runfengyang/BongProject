@@ -182,6 +182,42 @@ const sideStreamingKey = computed(() => {
   const lastUser = list.findLastIndex(item => item.type === 'user')
   return lastUser !== -1 && list.length - 1 > lastUser ? last.key : ''
 })
+// 侧边对话流式 Markdown 同样限频（首帧立即渲染，之后最多每 100ms 一次；结束后回退到正常渲染）。
+const SIDE_STREAMING_MARKDOWN_INTERVAL = 100
+const sideStreamingHtml = ref('')
+let sideStreamingTimer = null
+let sideStreamingKeyValue = ''
+let sideStreamingSource = ''
+const sideStreamingItem = computed(() => {
+  const key = sideStreamingKey.value
+  if (!key) return null
+  return transcript.value.find(item => item.key === key) || null
+})
+function renderSideStreamingNow() {
+  if (sideStreamingTimer) { clearTimeout(sideStreamingTimer); sideStreamingTimer = null }
+  const item = sideStreamingItem.value
+  if (!item) return
+  sideStreamingKeyValue = item.key
+  sideStreamingSource = String(item.message?.content || '')
+  sideStreamingHtml.value = renderChatMarkdown(sideStreamingSource, { cache: false })
+}
+watch([() => sideStreamingItem.value?.key || '', () => sideStreamingItem.value?.message?.content || ''], ([key, content]) => {
+  if (!key) {
+    if (sideStreamingTimer) { clearTimeout(sideStreamingTimer); sideStreamingTimer = null }
+    sideStreamingKeyValue = ''
+    sideStreamingSource = ''
+    sideStreamingHtml.value = ''
+    return
+  }
+  if (key !== sideStreamingKeyValue) { renderSideStreamingNow(); return }
+  if (content === sideStreamingSource) return
+  if (sideStreamingTimer) return
+  sideStreamingTimer = setTimeout(() => {
+    sideStreamingTimer = null
+    if (sideStreamingItem.value?.key !== sideStreamingKeyValue) return
+    renderSideStreamingNow()
+  }, SIDE_STREAMING_MARKDOWN_INTERVAL)
+}, { immediate: true })
 const sideModelId = computed(() => store.side.model || store.sideState?.agent?.model || '')
 const sideModelInfo = computed(() => store.models.find(model => model.model === sideModelId.value) || null)
 const sideEfforts = computed(() => (Array.isArray(sideModelInfo.value?.support_efforts) ? sideModelInfo.value.support_efforts : []))
@@ -790,6 +826,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   clearTimeout(toastTimer)
+  if (sideStreamingTimer) { clearTimeout(sideStreamingTimer); sideStreamingTimer = null }
   document.removeEventListener('keydown', onCopyKey)
   document.removeEventListener('pointerdown', onDocumentPointerDown)
   document.removeEventListener('selectionchange', onThreadSelectionChange)
@@ -882,7 +919,7 @@ onBeforeUnmount(() => {
             </p>
           </article>
           <article v-else-if="item.type === 'assistant'" class="bp-kimi-side-msg is-assistant" :class="{ 'is-streaming': item.key === sideStreamingKey }">
-            <div class="bp-kimi-side-markdown" v-html="renderChatMarkdown(item.message.content)"></div>
+            <div class="bp-kimi-side-markdown" v-html="item.key === sideStreamingKey ? sideStreamingHtml : renderChatMarkdown(item.message.content)"></div>
           </article>
           <details v-else-if="item.type === 'commentary-group'" class="bp-side-row" @toggle="onGroupToggle(item, $event)">
             <summary>

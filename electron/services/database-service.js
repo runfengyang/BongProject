@@ -8,12 +8,7 @@ const FILE_KINDS = ['paper', 'data', 'code', 'output', 'other']
 const PAGE_SIZE = 80
 const PULSE_DAYS = 14
 const DAY = 86400000
-const ASSET_STATE = `CASE
-  WHEN s.state = 'offline' THEN 'offline'
-  WHEN s.state = 'partial' AND (s.scan_at IS NULL OR a.seen_at < s.scan_at) THEN 'available'
-  WHEN a.present = 0 THEN 'missing'
-  WHEN a.cloud_only = 1 THEN 'online'
-  ELSE 'available' END`
+const { ASSET_STATE, searchAssetsWithDb } = require('./asset-search')
 const assetCollator = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' })
 const ASSET_TYPE_LABELS = {
   pdf: 'PDF', md: 'Markdown', markdown: 'Markdown', qmd: 'Markdown', rmd: 'Markdown', tex: 'LaTeX', bib: 'BibTeX', txt: '文本', rtf: 'RTF',
@@ -332,7 +327,8 @@ class DatabaseService {
         custom_title TEXT NOT NULL DEFAULT '',
         emoji TEXT NOT NULL DEFAULT '',
         is_pinned INTEGER NOT NULL DEFAULT 0,
-        is_archived INTEGER NOT NULL DEFAULT 0
+        is_archived INTEGER NOT NULL DEFAULT 0,
+        sync_meta TEXT NOT NULL DEFAULT ''
       );
       CREATE TABLE IF NOT EXISTS chat_messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -482,7 +478,8 @@ class DatabaseService {
       ['custom_title', "TEXT NOT NULL DEFAULT ''"],
       ['emoji', "TEXT NOT NULL DEFAULT ''"],
       ['is_pinned', 'INTEGER NOT NULL DEFAULT 0'],
-      ['is_archived', 'INTEGER NOT NULL DEFAULT 0']
+      ['is_archived', 'INTEGER NOT NULL DEFAULT 0'],
+      ['sync_meta', "TEXT NOT NULL DEFAULT ''"]
     ]) {
       if (!chatColumns.has(name)) this.db.exec(`ALTER TABLE chat_sessions ADD COLUMN ${name} ${definition}`)
     }
@@ -888,63 +885,11 @@ class DatabaseService {
     return sliceQueryRows(rows, options)
   }
 
-  // Whole-project search with the shared query engine: SQL narrows candidates (terms, wildcards,
-  // pinyin column, ext/type/size/dm/folder filters), then JS ranks by match class and frecency.
+  // Whole-project search with the shared query engine (also used by the asset search worker thread):
+  // SQL narrows candidates (terms, wildcards, pinyin column, ext/type/size/dm/folder filters), then JS
+  // ranks by match class and frecency. Candidate rows are capped so huge match sets stay fast.
   searchAssetsAdvanced(projectId, parsed, options = {}) {
-    if (!parsed || parsed.empty) return { rows: [], total: 0 }
-    const clauses = []
-    const params = []
-    const escapeLike = value => String(value).replace(/[\\%_]/g, ch => `\\${ch}`)
-    for (const term of parsed.terms) {
-      if (term.wildcard) {
-        const pattern = escapeLike(term.text).replace(/\*/g, '%').replace(/\?/g, '_')
-        clauses.push("(lower(a.name) LIKE ? ESCAPE '\\' OR lower(a.path) LIKE ? ESCAPE '\\')")
-        params.push(pattern, pattern)
-      } else if (term.exact) {
-        clauses.push("(a.name LIKE ? ESCAPE '\\' OR a.name LIKE ? ESCAPE '\\')")
-        params.push(term.text, `${escapeLike(term.text)}.%`)
-      } else {
-        const pattern = `%${escapeLike(term.text)}%`
-        clauses.push("(a.name LIKE ? ESCAPE '\\' OR a.path LIKE ? ESCAPE '\\' OR a.pinyin LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\')")
-        params.push(pattern, pattern, pattern, pattern)
-      }
-    }
-    const filters = parsed.filters
-    if (filters.types.length) {
-      const exts = [...new Set(filters.types.flatMap(type => assetQuery.TYPE_EXTENSIONS[type] || []))]
-      if (!exts.length) return { rows: [], total: 0 }
-      clauses.push(`(${exts.map(() => "lower(a.name) LIKE ? ESCAPE '\\'").join(' OR ')})`)
-      for (const ext of exts) params.push(`%.${escapeLike(ext)}`)
-    }
-    if (filters.exts.length) {
-      clauses.push(`(${filters.exts.map(() => "lower(a.name) LIKE ? ESCAPE '\\'").join(' OR ')})`)
-      for (const ext of filters.exts) params.push(`%.${escapeLike(ext)}`)
-    }
-    if (filters.size) {
-      clauses.push('a.size >= ? AND a.size <= ?')
-      params.push(filters.size[0], filters.size[1])
-    }
-    if (filters.dm) {
-      clauses.push('a.modified_at >= ? AND a.modified_at <= ?')
-      params.push(filters.dm[0], filters.dm[1])
-    }
-    for (const folder of filters.folders) {
-      clauses.push("lower(a.path) LIKE ? ESCAPE '\\'")
-      params.push(`%/${escapeLike(folder)}/%`)
-    }
-    if (filters.scope === 'folder') return { rows: [], total: 0 }
-    const where = clauses.length ? `AND ${clauses.join(' AND ')}` : ''
-    const files = this.db.prepare(`SELECT a.*, s.name AS source_name, ${ASSET_STATE} AS state
-      FROM assets a JOIN sources s ON s.id = a.source_id
-      WHERE s.project_id = ? AND (a.present = 1 OR s.kind = 'file') ${where}
-      ORDER BY a.path COLLATE NOCASE, a.id`).all(validId(projectId), ...params)
-    const rows = files.map(file => ({ type: 'file', key: `a:${file.id}`, name: file.name, file }))
-    const engine = parsed.terms.length
-      ? assetQuery.rankAssetRows(rows, parsed, { includePath: true, frecency: options.frecency })
-      : assetQuery.sortRows(rows, { sortKeys: options.sortKeys, sortKey: options.sortKey, sortDirection: options.sortDirection, foldersFirst: false })
-    const total = engine.length
-    const limit = Number.isFinite(options.limit) && options.limit > 0 ? Math.min(total, Math.floor(options.limit)) : total
-    return { rows: engine.slice(0, limit), total }
+    return searchAssetsWithDb(this.db, projectId, parsed, options)
   }
 
   // One-time background migration for databases created before the pinyin column existed.

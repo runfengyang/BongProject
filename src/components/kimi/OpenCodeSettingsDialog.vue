@@ -5,7 +5,7 @@ import { errorMessage } from '../../stores/project-store'
 import VoiceSettingsPanel from './VoiceSettingsPanel.vue'
 
 const props = defineProps({ open: { type: Boolean, default: false } })
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'codex-import'])
 const store = useKimiLiveStore()
 const settings = window.electronAPI?.opencode || null
 const learning = window.electronAPI?.learning || null
@@ -658,7 +658,13 @@ async function restartKernel() {
     <section class="bp-kimi-settings" role="dialog" aria-label="OpenCode 设置">
       <header class="bp-kimi-settings-head">
         <h2>OpenCode 设置</h2>
-        <button type="button" class="bp-kimi-settings-close" aria-label="关闭" @click="close">×</button>
+        <div class="bp-kimi-settings-head-actions">
+          <button type="button" class="bp-kimi-settings-codex" title="从 Codex 导入对话" aria-label="从 Codex 导入对话" @click="emit('codex-import')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v11"/><path d="m7.5 10 4.5 4 4.5-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+            <span>Codex 导入</span>
+          </button>
+          <button type="button" class="bp-kimi-settings-close" aria-label="关闭" @click="close">×</button>
+        </div>
       </header>
       <nav class="bp-kimi-settings-tabs">
         <button v-for="item in tabs" :key="item.id" type="button" :class="{ active: tab === item.id }" @click="tab = item.id">{{ item.label }}</button>
@@ -1054,6 +1060,10 @@ async function restartKernel() {
 .bp-kimi-settings { display: flex; width: min(600px, 94vw); max-height: min(700px, 88vh); flex-direction: column; overflow: hidden; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); box-shadow: 0 24px 70px rgb(28 25 20 / .24); }
 .bp-kimi-settings-head { display: flex; align-items: center; justify-content: space-between; padding: 11px 14px 8px; }
 .bp-kimi-settings-head h2 { margin: 0; font: 600 14px/1.2 var(--bm-font-display); letter-spacing: -.01em; }
+.bp-kimi-settings-head-actions { display: flex; align-items: center; gap: 6px; }
+.bp-kimi-settings-codex { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border: 1px solid var(--bm-border-subtle); border-radius: 999px; background: transparent; color: var(--bm-text-secondary); font-size: 11px; line-height: 1; white-space: nowrap; }
+.bp-kimi-settings-codex svg { width: 12px; height: 12px; flex: none; }
+.bp-kimi-settings-codex:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-kimi-settings-close { display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--bm-border-subtle); border-radius: 50%; background: transparent; color: var(--bm-text-secondary); font-size: 16px; line-height: 1; }
 .bp-kimi-settings-close:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-kimi-settings-tabs { display: flex; gap: 3px; padding: 0 14px 8px; border-bottom: 1px solid var(--bm-border-subtle); }

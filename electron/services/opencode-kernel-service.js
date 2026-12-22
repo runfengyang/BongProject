@@ -843,14 +843,17 @@ class OpenCodeKernelService {
           const { value, done } = await reader.read()
           if (done) break
           buffer += decoder.decode(value, { stream: true })
+          // 用游标扫描整块缓冲，最后只截掉已消费的前缀：逐行 slice 在大 chunk 下是 O(n²) 拷贝。
+          let start = 0
           let index
-          while ((index = buffer.indexOf('\n')) >= 0) {
-            const line = buffer.slice(0, index).replace(/\r$/, '')
-            buffer = buffer.slice(index + 1)
+          while ((index = buffer.indexOf('\n', start)) >= 0) {
+            const line = buffer.slice(start, index).replace(/\r$/, '')
+            start = index + 1
             if (!line) { flushEvent(); continue }
             if (line.startsWith(':')) continue
             if (line.startsWith('data:')) eventData.push(line.slice(5).trimStart())
           }
+          if (start > 0) buffer = buffer.slice(start)
         }
         throw new Error('OpenCode 事件流已断开')
       } catch (error) {
@@ -2491,8 +2494,12 @@ class OpenCodeKernelService {
 
   async convertMessagesToTurns(messages = [], options = {}) {
     const turns = []
-    let current = null
-    let ordinal = 0
+    // options.initialTurn：增量同步时传入上一轮已落库的回合上下文（turn_id / ordinal），
+    // 让后缀里紧跟上一轮的 assistant/工具消息归到同一回合，且后续回合 ordinal 连续。
+    let ordinal = Number(options.initialTurn?.ordinal) || 0
+    let current = options.initialTurn?.turn_id
+      ? { turn_id: String(options.initialTurn.turn_id), ordinal, status: 'ended', started_at: null, items: [] }
+      : null
     let lastContext = { key: '', tokens: 0 }
     const ensureTurn = message => {
       if (current) return current
@@ -2710,13 +2717,8 @@ class OpenCodeKernelService {
     return [...rows.values()]
   }
 
-  async getSessionSync(sessionId) {
-    const session = await this.getSession(sessionId)
-    const rawMessages = await this.fetchMessages(sessionId)
-    const turns = (await this.convertMessagesToTurns(rawMessages, { sessionId })) || []
-    const usage = this.usageRowsFromMessages(rawMessages, modelKey(session?.model))
+  chatMessagesFromTurns(turns = []) {
     const messages = []
-    let seq = 0
     for (const turn of turns) {
       for (const item of turn.items || []) {
         const created = Number(item.created_at || item.started_at) || null
@@ -2770,9 +2772,88 @@ class OpenCodeKernelService {
       if (turn.error?.message) {
         messages.push({ role: 'error', content: String(turn.error.message), createdAt: Number(turn.ended_at) || null, metadata: { turnId: turn.turn_id, code: String(turn.error.code || ''), retryable: Boolean(turn.error.retryable) } })
       }
-      seq = messages.length
     }
-    return { session, turns, messages, usage, messageCount: seq }
+    return messages
+  }
+
+  // 增量同步断点：记录最后一条已落库的原始 OpenCode 消息（id + 时间戳）以及所在回合上下文。
+  syncMetaFrom(rawMessages = [], turns = [], fallback = null) {
+    // 只把「已完成」的原始消息作为断点：流式中 assistant 消息可能还没有 time.completed，
+    // 拿它当断点会让本地留下半截内容（下一次同步只拉它之后的消息）。
+    const isSettled = message => {
+      if (!message?.id) return false
+      const type = String(message.type || '')
+      if (type === 'assistant') return Boolean(message.time?.completed)
+      return type === 'user' || type === 'idle' || type === 'compaction' || type === 'error'
+    }
+    const lastTurn = turns[turns.length - 1] || fallback || {}
+    let index = rawMessages.length - 1
+    while (index >= 0 && !isSettled(rawMessages[index])) index -= 1
+    const settled = index >= 0 ? rawMessages[index] : null
+    if (!settled) {
+      if (rawMessages.length) return null
+      if (!fallback?.rawId) return null
+      return fallback
+    }
+    const stampOf = message => Number(message?.time?.completed || message?.time?.created) || 0
+    const turnId = String(settled.type === 'user' ? settled.id : (lastTurn.turn_id || fallback?.turnId || ''))
+    return {
+      rawId: String(settled.id),
+      rawTime: stampOf(settled),
+      rawType: String(settled.type || ''),
+      turnId,
+      ordinal: Number(lastTurn.ordinal) || Number(fallback?.ordinal) || 0
+    }
+  }
+
+  // 从最新消息往前翻页，直到遇到断点消息；找不到（被撤回/历史被重写/新增过多）则返回 { full: true } 走全量同步。
+  async fetchMessagesSince(sessionId, checkpoint, maxPages = 25) {
+    if (!checkpoint?.rawId) return { full: true }
+    const collected = []
+    let cursor = ''
+    for (let page = 0; page < maxPages; page += 1) {
+      const query = cursor ? { limit: 200, cursor } : { order: 'desc', limit: 200 }
+      const payload = await this.request('GET', `/api/session/${encodeURIComponent(sessionId)}/message`, { query, timeout: 20000 })
+      const batch = Array.isArray(payload?.data) ? payload.data : []
+      for (const message of batch) {
+        if (!message) continue
+        if (String(message.id) === String(checkpoint.rawId)) {
+          const stamp = Number(message.time?.completed || message.time?.created) || 0
+          if (checkpoint.rawTime && stamp !== Number(checkpoint.rawTime)) return { full: true }
+          collected.reverse()
+          return { full: false, messages: collected }
+        }
+        collected.push(message)
+      }
+      if (!batch.length) break
+      cursor = payload?.cursor?.next || ''
+      if (!cursor) break
+    }
+    return { full: true }
+  }
+
+  async getSessionDelta(sessionId, checkpoint) {
+    const session = await this.getSession(sessionId)
+    const since = await this.fetchMessagesSince(sessionId, checkpoint)
+    if (since.full) return { full: true }
+    if (!since.messages.length) return { full: false, session, messages: [], usage: [], syncMeta: checkpoint }
+    const turns = (await this.convertMessagesToTurns(since.messages, { sessionId, initialTurn: { turn_id: checkpoint.turnId, ordinal: checkpoint.ordinal } })) || []
+    return {
+      full: false,
+      session,
+      messages: this.chatMessagesFromTurns(turns),
+      usage: this.usageRowsFromMessages(since.messages, modelKey(session?.model)),
+      syncMeta: this.syncMetaFrom(since.messages, turns, checkpoint)
+    }
+  }
+
+  async getSessionSync(sessionId) {
+    const session = await this.getSession(sessionId)
+    const rawMessages = await this.fetchMessages(sessionId)
+    const turns = (await this.convertMessagesToTurns(rawMessages, { sessionId })) || []
+    const usage = this.usageRowsFromMessages(rawMessages, modelKey(session?.model))
+    const messages = this.chatMessagesFromTurns(turns)
+    return { session, turns, messages, usage, messageCount: messages.length, syncMeta: this.syncMetaFrom(rawMessages, turns) }
   }
 
   /* ------------------------------------------------------------------ */

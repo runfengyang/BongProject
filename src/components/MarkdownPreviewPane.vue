@@ -413,6 +413,9 @@ function chunkVisibleRange() {
   if (!pane || !state) return null
   const total = state.elements.length
   if (!total) return null
+  // 分区被隐藏（v-show / 切换）时 clientHeight 为 0 且所有元素 rect 都是 0，会把整篇都判成
+  // 「可见」而一次渲染全部分段（900 KB 便签约 30 万节点），切回来要卡几秒。直接放弃这次计算。
+  if (!pane.clientHeight || pane.getClientRects().length === 0) return null
   const viewport = Math.max(1, pane.clientHeight)
   const topBase = pane.getBoundingClientRect().top
   const scrollTop = pane.scrollTop
@@ -489,6 +492,7 @@ function syncChunkWindow(initial = false) {
   const pane = previewRef.value
   const state = chunkState
   if (!pane || !state || !chunked.value) return
+  if (!pane.clientHeight) return
   const total = state.chunks.length
   if (!total) return
   const range = chunkVisibleRange()

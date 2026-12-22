@@ -205,17 +205,23 @@ export function renderChatMarkdownSource(content) {
 const markdownCache = new Map()
 const MARKDOWN_CACHE_LIMIT = 300
 
-export function renderChatMarkdown(content) {
+// options.cache === false：流式中间态不写入缓存，避免每 100ms 一次的半截内容把常用消息挤出缓存。
+export function renderChatMarkdown(content, options = {}) {
   if (!content || typeof content !== 'string') return ''
-  const cached = markdownCache.get(content)
-  if (cached !== undefined) return cached
+  const useCache = options.cache !== false
+  if (useCache) {
+    const cached = markdownCache.get(content)
+    if (cached !== undefined) return cached
+  }
   let html
   try {
     html = DOMPurify.sanitize(renderChatMarkdownSource(content))
   } catch {
     html = DOMPurify.sanitize(content.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'))
   }
-  if (markdownCache.size >= MARKDOWN_CACHE_LIMIT) markdownCache.delete(markdownCache.keys().next().value)
-  markdownCache.set(content, html)
+  if (useCache) {
+    if (markdownCache.size >= MARKDOWN_CACHE_LIMIT) markdownCache.delete(markdownCache.keys().next().value)
+    markdownCache.set(content, html)
+  }
   return html
 }

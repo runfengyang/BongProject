@@ -101,142 +101,188 @@ export function withdrawnUserText(turn) {
   return user ? String(user.content || '') : ''
 }
 
+// 每轮转换结果按 turn 对象缓存：流式 delta 只改一个 turn 的 item，其余 turn 直接复用上次的
+// message 数组（引用稳定），避免每个 flush 重建 2000+ 个消息对象、也让下游 WeakMap 缓存命中。
+// 所有原地改动 turn/turn.items 的地方都必须调用 bumpTurn(turn) 使缓存失效。
+const turnRevision = new WeakMap()
+const turnMessageCache = new WeakMap()
+
+function bumpTurn(turn) {
+  if (!turn || typeof turn !== 'object') return
+  turnRevision.set(turn, (turnRevision.get(turn) || 0) + 1)
+}
+
+// 原地改了 turn 的 item 后，除了让该 turn 的单轮缓存失效，还要通过 state 上的修订号
+// 通知依赖 turnsToMessages 的 computed 重算（否则未被读取的旧 turn 变更不会触发更新）。
+function markTurnChanged(state, turn) {
+  bumpTurn(turn)
+  if (!state || typeof state !== 'object') return
+  state.turnsRevision = (Number(state.turnsRevision) || 0) + 1
+}
+
+function convertTurnMessages(turn, turnId, ordinal, isLastTurn, seqBase) {
+  const messages = []
+  const push = message => {
+    message.seq = seqBase + messages.length
+    messages.push(message)
+  }
+  const turnMetadata = { ...(turnId ? { turnId } : {}), ...(ordinal ? { ordinal } : {}) }
+  for (const item of turn?.items || []) {
+    const type = String(item?.type || '')
+    const step = Number(item.step_index) || 0
+    if (type === 'user_message') {
+      const attachments = (item.attachments || []).map(attachmentOf).filter(Boolean)
+      const images = attachments.filter(attachment => attachment.kind === 'image')
+      const origin = item.origin && typeof item.origin === 'object' ? item.origin : {}
+      const originKind = String(origin.kind || '')
+      const skillTrigger = String(origin.trigger || '')
+      if ((originKind === 'skill' || originKind === 'skill_activation') && skillTrigger && skillTrigger !== 'user-slash') continue
+      const originSkillName = originKind === 'skill' || originKind === 'skill_activation' ? String(origin.name || origin.skillName || '').trim() : ''
+      const skillOrigin = originSkillName ? skillOf({ id: originSkillName, name: originSkillName }) : null
+      const skills = (Array.isArray(item.skills) ? item.skills : []).map(skillOf).filter(Boolean)
+      if (skillOrigin && !skills.some(skill => skill.name === skillOrigin.name)) skills.push(skillOrigin)
+      let content = textOf(item.text)
+      if (skillOrigin) content = String(origin.args ?? origin.skillArgs ?? '').trim()
+      else if (attachments.some(attachment => attachment.kind !== 'image')) content = hideAttachmentNames(content, attachments)
+      const promptIds = Array.isArray(item.prompt_ids) ? item.prompt_ids.map(String) : []
+      const steered = item.placement === 'steer'
+      push({
+        seq: 0,
+        role: 'user',
+        content,
+        created_at: timeOf(item.created_at),
+        metadata: {
+          ...turnMetadata,
+          step,
+          images,
+          attachments,
+          promptIds,
+          steered: steered || undefined,
+          steerPhase: steered ? (promptIds.length > 0 ? 'injected' : 'sending') : undefined,
+          skills
+        }
+      })
+      continue
+    }
+    if (type === 'assistant_message') {
+      push({
+        seq: 0,
+        role: 'assistant',
+        content: textOf(item.text),
+        created_at: timeOf(item.created_at),
+        metadata: { ...turnMetadata, step }
+      })
+      continue
+    }
+    if (type === 'reasoning') {
+      push({
+        seq: 0,
+        role: 'reasoning',
+        content: textOf(item.text),
+        created_at: timeOf(item.started_at || item.created_at),
+        metadata: { ...turnMetadata, step, durationMs: durationOf(item) }
+      })
+      continue
+    }
+    if (type === 'tool_call') {
+      const input = typeof item.input === 'string' ? item.input : JSON.stringify(item.input ?? {}, null, 2)
+      push({
+        seq: 0,
+        role: 'tool',
+        tool_name: String(item.name || 'tool'),
+        content: String(input || '').slice(0, 4000),
+        created_at: timeOf(item.started_at || item.created_at),
+        metadata: {
+          ...turnMetadata,
+          step,
+          toolCallId: String(item.item_id || ''),
+          status: toolStatus(item),
+          result: textOf(item.output).slice(0, 8000),
+          display: item.display || null,
+          error: item.error ? String(item.error.message || item.error || '') : '',
+          durationMs: durationOf(item),
+          interactionId: String(item.interaction_id || ''),
+          taskId: String(item.task_id || '')
+        }
+      })
+      continue
+    }
+    if (type === 'notification') {
+      const content = [textOf(item.title), textOf(item.body)].filter(Boolean).join('\n')
+      if (content) {
+        push({
+          seq: 0,
+          role: 'assistant',
+          content,
+          created_at: timeOf(item.created_at),
+          metadata: { ...turnMetadata, phase: 'commentary', notificationType: String(item.notification_type || ''), severity: String(item.severity || '') }
+        })
+      }
+      continue
+    }
+    if (type === 'system' && item.summary) {
+      push({
+        seq: 0,
+        role: 'compaction',
+        content: textOf(item.summary),
+        created_at: timeOf(item.created_at),
+        metadata: {
+          ...turnMetadata,
+          tokensBefore: Number(item.tokens_before) || 0,
+          tokensAfter: Number(item.tokens_after) || 0,
+          compactionReason: String(item.compaction_reason || ''),
+          compactedCount: Number(item.compacted_count) || 0
+        }
+      })
+    }
+  }
+  if (turn?.error && isLastTurn) {
+    const errorCode = String(turn.error.code || '').toLowerCase()
+    const errorMessage = textOf(turn.error.message)
+    if (!(errorCode === 'aborted' && /^step interrupted$/i.test(errorMessage))) {
+      push({
+        seq: 0,
+        role: 'error',
+        content: errorMessage || '本轮对话失败',
+        created_at: timeOf(turn.ended_at || turn.updated_at),
+        metadata: {
+          ...turnMetadata,
+          code: String(turn.error.code || ''),
+          providerCode: String(turn.error.provider_error_code || ''),
+          retryable: Boolean(turn.error.retryable)
+        }
+      })
+    }
+  }
+  return messages
+}
+
 export function turnsToMessages(turns = []) {
   const messages = []
-  let seq = 0
   const list = Array.isArray(turns) ? turns : []
   for (let turnIndex = 0; turnIndex < list.length; turnIndex += 1) {
     const turn = list[turnIndex]
-    const turnId = String(turn?.turn_id || '')
-    const ordinal = Number(turn?.ordinal ?? turn?.turn_number) || 0
-    const turnMetadata = { ...(turnId ? { turnId } : {}), ...(ordinal ? { ordinal } : {}) }
-    for (const item of turn?.items || []) {
-      const type = String(item?.type || '')
-      const step = Number(item.step_index) || 0
-      if (type === 'user_message') {
-        const attachments = (item.attachments || []).map(attachmentOf).filter(Boolean)
-        const images = attachments.filter(attachment => attachment.kind === 'image')
-        const origin = item.origin && typeof item.origin === 'object' ? item.origin : {}
-        const originKind = String(origin.kind || '')
-        const skillTrigger = String(origin.trigger || '')
-        if ((originKind === 'skill' || originKind === 'skill_activation') && skillTrigger && skillTrigger !== 'user-slash') continue
-        const originSkillName = originKind === 'skill' || originKind === 'skill_activation' ? String(origin.name || origin.skillName || '').trim() : ''
-        const skillOrigin = originSkillName ? skillOf({ id: originSkillName, name: originSkillName }) : null
-        const skills = (Array.isArray(item.skills) ? item.skills : []).map(skillOf).filter(Boolean)
-        if (skillOrigin && !skills.some(skill => skill.name === skillOrigin.name)) skills.push(skillOrigin)
-        let content = textOf(item.text)
-        if (skillOrigin) content = String(origin.args ?? origin.skillArgs ?? '').trim()
-        else if (attachments.some(attachment => attachment.kind !== 'image')) content = hideAttachmentNames(content, attachments)
-        const promptIds = Array.isArray(item.prompt_ids) ? item.prompt_ids.map(String) : []
-        const steered = item.placement === 'steer'
-        messages.push({
-          seq: seq++,
-          role: 'user',
-          content,
-          created_at: timeOf(item.created_at),
-          metadata: {
-            ...turnMetadata,
-            step,
-            images,
-            attachments,
-            promptIds,
-            steered: steered || undefined,
-            steerPhase: steered ? (promptIds.length > 0 ? 'injected' : 'sending') : undefined,
-            skills
-          }
-        })
-        continue
+    const itemsRef = Array.isArray(turn?.items) ? turn.items : null
+    const isLastTurn = turnIndex === list.length - 1
+    const rev = turnRevision.get(turn) || 0
+    let cached = turnMessageCache.get(turn)
+    if (!cached || cached.rev !== rev || cached.items !== itemsRef || cached.last !== isLastTurn) {
+      cached = {
+        rev,
+        items: itemsRef,
+        last: isLastTurn,
+        base: messages.length,
+        messages: null
       }
-      if (type === 'assistant_message') {
-        messages.push({
-          seq: seq++,
-          role: 'assistant',
-          content: textOf(item.text),
-          created_at: timeOf(item.created_at),
-          metadata: { ...turnMetadata, step }
-        })
-        continue
-      }
-      if (type === 'reasoning') {
-        messages.push({
-          seq: seq++,
-          role: 'reasoning',
-          content: textOf(item.text),
-          created_at: timeOf(item.started_at || item.created_at),
-          metadata: { ...turnMetadata, step, durationMs: durationOf(item) }
-        })
-        continue
-      }
-      if (type === 'tool_call') {
-        const input = typeof item.input === 'string' ? item.input : JSON.stringify(item.input ?? {}, null, 2)
-        messages.push({
-          seq: seq++,
-          role: 'tool',
-          tool_name: String(item.name || 'tool'),
-          content: String(input || '').slice(0, 4000),
-          created_at: timeOf(item.started_at || item.created_at),
-          metadata: {
-            ...turnMetadata,
-            step,
-            toolCallId: String(item.item_id || ''),
-            status: toolStatus(item),
-            result: textOf(item.output).slice(0, 8000),
-            display: item.display || null,
-            error: item.error ? String(item.error.message || item.error || '') : '',
-            durationMs: durationOf(item),
-            interactionId: String(item.interaction_id || ''),
-            taskId: String(item.task_id || '')
-          }
-        })
-        continue
-      }
-      if (type === 'notification') {
-        const content = [textOf(item.title), textOf(item.body)].filter(Boolean).join('\n')
-        if (content) {
-          messages.push({
-            seq: seq++,
-            role: 'assistant',
-            content,
-            created_at: timeOf(item.created_at),
-            metadata: { ...turnMetadata, phase: 'commentary', notificationType: String(item.notification_type || ''), severity: String(item.severity || '') }
-          })
-        }
-        continue
-      }
-      if (type === 'system' && item.summary) {
-        messages.push({
-          seq: seq++,
-          role: 'compaction',
-          content: textOf(item.summary),
-          created_at: timeOf(item.created_at),
-          metadata: {
-            ...turnMetadata,
-            tokensBefore: Number(item.tokens_before) || 0,
-            tokensAfter: Number(item.tokens_after) || 0,
-            compactionReason: String(item.compaction_reason || ''),
-            compactedCount: Number(item.compacted_count) || 0
-          }
-        })
-      }
+      cached.messages = convertTurnMessages(turn, String(turn?.turn_id || ''), Number(turn?.ordinal ?? turn?.turn_number) || 0, isLastTurn, messages.length)
+      turnMessageCache.set(turn, cached)
+    } else if (cached.base !== messages.length) {
+      // 前面的 turn 消息数变了（新 turn 插入/合并），重新编号后仍复用已转换的内容。
+      const base = messages.length
+      cached.messages = cached.messages.map((message, index) => ({ ...message, seq: base + index }))
+      cached.base = base
     }
-    if (turn?.error && turnIndex === list.length - 1) {
-      const errorCode = String(turn.error.code || '').toLowerCase()
-      const errorMessage = textOf(turn.error.message)
-      if (!(errorCode === 'aborted' && /^step interrupted$/i.test(errorMessage))) {
-        messages.push({
-          seq: seq++,
-          role: 'error',
-          content: errorMessage || '本轮对话失败',
-          created_at: timeOf(turn.ended_at || turn.updated_at),
-          metadata: {
-            ...turnMetadata,
-            code: String(turn.error.code || ''),
-            providerCode: String(turn.error.provider_error_code || ''),
-            retryable: Boolean(turn.error.retryable)
-          }
-        })
-      }
-    }
+    for (const message of cached.messages) messages.push(message)
   }
   return messages
 }
@@ -284,6 +330,7 @@ export function applyKimiFrame(state, frame) {
     const turn = turnOf(state, incoming.turn_id || frame.turn_id)
     const items = turn.items
     Object.assign(turn, incoming, { items })
+    markTurnChanged(state, turn)
     return
   }
   if (type === 'item.started' || type === 'item.ended') {
@@ -293,12 +340,16 @@ export function applyKimiFrame(state, frame) {
     const next = existing ? { ...existing, ...frame.item } : frame.item
     if (existing?.text && !next.text) next.text = existing.text
     upsertById(turn.items, next)
+    markTurnChanged(state, turn)
     return
   }
   if (type === 'item.updated') {
     const turn = turnOf(state, frame.turn_id)
     const item = turn.items.find(entry => entry?.item_id === frame.item_id)
-    if (item && frame.set && typeof frame.set === 'object') Object.assign(item, frame.set)
+    if (item && frame.set && typeof frame.set === 'object') {
+      Object.assign(item, frame.set)
+      markTurnChanged(state, turn)
+    }
     return
   }
   if (type === 'item.delta') {
@@ -311,11 +362,13 @@ export function applyKimiFrame(state, frame) {
     }
     const field = ['text', 'input_text', 'output'].includes(frame.field) ? frame.field : 'text'
     item[field] = String(item[field] || '') + String(frame.delta)
+    markTurnChanged(state, turn)
     return
   }
   if (type === 'item.removed') {
     const turn = turnOf(state, frame.turn_id)
     turn.items = turn.items.filter(item => item?.item_id !== frame.item_id)
+    markTurnChanged(state, turn)
     return
   }
   if (type === 'agent') {
@@ -407,6 +460,7 @@ export function mergePolledTurns(baseTurns, incomingTurns) {
       if (!previous.text && item.text) previous.text = item.text
     }
     if (!existing.status && turn.status) existing.status = turn.status
+    bumpTurn(existing)
   }
   return merged
 }
