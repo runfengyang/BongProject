@@ -80,7 +80,7 @@ Files:
   - Hidden unless a newer release is available, a download/install is in progress, or the panel was opened manually.
   - On mount reads version, subscribes to `update:progress` + `update:open`, runs a check after 1.5s and every 30 minutes; menu event opens panel and force-checks.
   - Pill text: `更新` / `下载中 N%` / `正在解压` / `正在安装`; panel shows version, notes, `下载更新` and `查看 Release`; no-release/personal-build/error states are displayed.
-- Current release v1.0.6: `https://github.com/runfengyang/BongProject/releases/tag/v1.0.6`, assets `BongProject-1.0.6-arm64-mac.zip`, `.blockmap`, `latest-mac.yml` (v1.0.0 / v1.0.1 releases were deleted when v1.0.1 / v1.0.2 shipped).
+- Current release v1.0.7: `https://github.com/runfengyang/BongProject/releases/tag/v1.0.7`, assets `BongProject-1.0.7-arm64-mac.zip`, `.blockmap`, `latest-mac.yml` (v1.0.0 / v1.0.1 releases were deleted when v1.0.1 / v1.0.2 shipped).
 - Upload note: `uploads.github.com` fails with `unexpected EOF` / `Broken pipe` through the Shadowrocket TUN default route (fake-IP `198.18.0.34`). Upload through the physical NIC with a real IP works: `curl --interface en0 --http1.1 --resolve uploads.github.com:443:20.205.243.161 -X POST ... https://uploads.github.com/repos/runfengyang/BongProject/releases/<id>/assets?name=<file>` (or `gh api --input`), using an uploaded asset name `BongProject-<ver>-arm64-mac.zip`, `.blockmap`, `latest-mac.yml`; then `gh release edit vX.Y.Z --draft=false --latest`.
 
 If you bump the update endpoint/owner, update `REPO_OWNER` / `REPO_NAME` in `update-service.js` and the release docs together.
