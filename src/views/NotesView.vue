@@ -1,5 +1,5 @@
 <template>
-  <div class="fade-in notepad-view">
+  <div class="notepad-view">
     <!-- Two-column layout like Apple Notes -->
     <div class="notepad-container" :class="{ 'is-sidebar-collapsed': sidebarCollapsed }">
       <!-- Left Sidebar - Note List -->
@@ -161,6 +161,10 @@
           <button v-if="menuTargetNotes.length === 1" type="button" class="context-menu-item" @click="duplicateContextNote">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/><path d="M14 11.5v5M11.5 14h5"/></svg></i>
             <span>创建副本</span>
+          </button>
+          <button v-if="menuTargetNotes.length === 1 && canOpenNoteInClone" type="button" class="context-menu-item" @click="openContextNoteInClone">
+            <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2.2"/><path d="M12 5v14"/></svg></i>
+            <span>在分身打开</span>
           </button>
           <div v-if="menuTargetNotes.length === 1" class="context-menu-divider" role="separator"></div>
           <button type="button" class="context-menu-item" @click="toggleContextNotePin">
@@ -530,7 +534,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch, nextTick } from 'vue'
+import { ref, computed, inject, onMounted, onBeforeUnmount, onUnmounted, watch, nextTick } from 'vue'
 import { useSlidingThumb } from '../composables/useSlidingThumb'
 import { useUndoStore } from '../stores/undo-store'
 import { errorMessage } from '../stores/project-store'
@@ -542,11 +546,14 @@ import { onLiveChange } from '../utils/live-sync.mjs'
 
 const props = defineProps({
   projectId: { type: Number, required: true },
-  projectName: { type: String, default: '当前项目' }
+  projectName: { type: String, default: '当前项目' },
+  paneKey: { type: String, default: 'main' },
+  openRequest: { type: Object, default: null }
 })
 
 const api = window.electronAPI
 const undoStore = useUndoStore()
+const parallelView = inject('projectParallelView', null)
 
 const UI_STATE_KEY = 'bongproject:notes-ui-state'
 const EDITOR_MODES = ['edit', 'split', 'preview']
@@ -567,12 +574,14 @@ const saving = ref(false)
 const saveState = ref('idle')
 
 const sidebarWidth = ref(260)
-const sidebarCollapsed = ref(localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1')
+const isClonePane = computed(() => props.paneKey === 'clone')
+const sidebarCollapsedStorageKey = () => (isClonePane.value ? `${SIDEBAR_COLLAPSED_KEY}:clone` : SIDEBAR_COLLAPSED_KEY)
+const sidebarCollapsed = ref(localStorage.getItem(sidebarCollapsedStorageKey()) === '1')
 const isResizing = ref(false)
 function toggleSidebarCollapsed() {
   sidebarCollapsed.value = !sidebarCollapsed.value
   try {
-    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed.value ? '1' : '0')
+    localStorage.setItem(sidebarCollapsedStorageKey(), sidebarCollapsed.value ? '1' : '0')
   } catch { /* storage can be disabled */ }
   nextTick(() => updateNoteIndicator())
 }
@@ -1569,7 +1578,7 @@ function onNoteItemClick(note, event) {
 }
 async function openNoteContextMenu(note, event) {
   const menuWidth = 204
-  const menuHeight = 270
+  const menuHeight = 304
   const x = Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8))
   const y = Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8))
   if (selectedNoteIds.value.includes(note.id) && selectedNoteIds.value.length > 1) {
@@ -1605,6 +1614,14 @@ async function copyContextNoteContent() {
     textarea.remove()
   }
   closeNoteContextMenu()
+}
+const canOpenNoteInClone = computed(() => !isClonePane.value && typeof parallelView?.openNoteInClone === 'function')
+function openContextNoteInClone() {
+  const note = getContextNote()
+  if (!note) return closeNoteContextMenu()
+  const noteId = note.id
+  closeNoteContextMenu()
+  parallelView?.openNoteInClone?.(noteId)
 }
 async function duplicateContextNote() {
   const note = getContextNote()
@@ -1834,7 +1851,7 @@ watch(() => selectedNote.value?.id, refreshNoteIndicator)
 watch(filteredNotes, refreshNoteIndicator, { flush: 'post' })
 
 function currentUiStateKey() {
-  return `${UI_STATE_KEY}:${props.projectId}`
+  return `${UI_STATE_KEY}:${props.projectId}${isClonePane.value ? ':clone' : ''}`
 }
 function readUiState() {
   try {
@@ -2052,6 +2069,27 @@ function onEditorInput() {
 const savedUiState = readUiState()
 restoreUiState(savedUiState)
 
+// 从笔记右键「在分身打开」传入：分身 NotesView 以预览模式打开指定便签并收起侧边栏。
+let appliedOpenToken = ''
+async function applyOpenRequest() {
+  const request = props.openRequest
+  if (!request || request.noteId == null) return
+  const token = String(request.token ?? request.noteId)
+  if (!token || token === appliedOpenToken || loading.value) return
+  const note = notes.value.find(item => String(item.id) === String(request.noteId))
+  if (!note) { appliedOpenToken = token; return }
+  appliedOpenToken = token
+  sidebarCollapsed.value = true
+  try { localStorage.setItem(sidebarCollapsedStorageKey(), '1') } catch { /* storage can be disabled */ }
+  noteArchiveMode.value = note.is_archived ? 'archived' : 'active'
+  editorMode.value = 'preview'
+  selectedCategory.value = ''
+  searchQuery.value = ''
+  await selectNote(note, { focus: false, mode: 'preview' })
+  nextTick(() => updateNoteIndicator())
+}
+watch([() => props.openRequest, loading], () => { applyOpenRequest() })
+
 async function loadImageBaseDir() {
   if (!api.getNoteImageBaseDir) return
   try {
@@ -2065,13 +2103,14 @@ onMounted(async () => {
   await Promise.all([load(), fetchCategories()])
   await loadImageBaseDir()
   const savedNoteId = Number(savedUiState?.noteId)
-  if (savedNoteId) {
+  if (savedNoteId && !props.openRequest) {
     const target = notes.value.find(note => note.id === savedNoteId)
     if (target) {
       noteArchiveMode.value = target.is_archived ? 'archived' : 'active'
       await selectNote(target, { focus: false, keepMode: true })
     }
   }
+  await applyOpenRequest()
   handleWindowResize()
   restoreScroll(savedUiState)
   updateNoteIndicator()
@@ -2106,6 +2145,7 @@ watch(() => props.projectId, async () => {
   notes.value = []
   categories.value = []
   scrollPositions.clear()
+  appliedOpenToken = ''
   clearSelection()
   closeNoteContextMenu()
   const state = readUiState()
@@ -2120,6 +2160,7 @@ watch(() => props.projectId, async () => {
       await selectNote(target, { focus: false, keepMode: true })
     }
   }
+  await applyOpenRequest()
   nextTick(() => {
     attachListObserver()
     updateNoteIndicator()
@@ -2282,7 +2323,6 @@ textarea {
   box-shadow: 0 1px 2px rgba(23, 24, 26, 0.02);
   overflow: hidden;
   transition: width 180ms cubic-bezier(0.2, 0.7, 0.3, 1), opacity 140ms ease, border-color 160ms ease;
-  animation: npCardIn 520ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
 }
 
 .notepad-sidebar.is-collapsed {
@@ -3399,7 +3439,6 @@ textarea {
   box-shadow: 0 1px 2px rgba(23, 24, 26, 0.02);
   overflow: hidden;
   transition: margin-left 180ms cubic-bezier(0.2, 0.7, 0.3, 1);
-  animation: npCardIn 560ms cubic-bezier(0.22, 1, 0.36, 1) 70ms backwards;
 }
 
 .notepad-editor-area::before {

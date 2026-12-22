@@ -31,6 +31,8 @@ const workbenchVisited = ref(false)
 const notesVisited = ref(false)
 const workspaceMainRef = ref(null)
 const cloneSection = ref('')
+const cloneNoteRequest = ref(null)
+let cloneNoteRequestSeq = 0
 const splitRatio = ref(0.5)
 const cloneWidth = ref(0)
 const splitDragging = ref(false)
@@ -197,6 +199,7 @@ provide('projectParallelView', {
   cloneSection,
   mainSection: computed(() => props.section),
   openInCloneWorkbench,
+  openNoteInClone,
   openClone,
   switchCloneTo,
   closeClone
@@ -207,6 +210,14 @@ function measureCloneWidth() {
   if (!host) return
   const total = Math.max(0, host.clientWidth - SPLIT_DIVIDER_WIDTH)
   cloneWidth.value = Math.round(total * (1 - splitRatio.value))
+}
+function openNoteInClone(noteId) {
+  if (noteId == null) return
+  closeRailMenu()
+  if (!cloneSection.value) openClone('notes')
+  else if (cloneSection.value !== 'notes') switchCloneTo('notes')
+  cloneNoteRequestSeq += 1
+  cloneNoteRequest.value = { noteId, token: cloneNoteRequestSeq }
 }
 function closeRailMenu() {
   if (!railMenu.value.visible) return
@@ -225,6 +236,7 @@ function openRailMenu(item, event) {
 function openClone(sectionId) {
   closeRailMenu()
   if (!sectionId || cloneSection.value) return
+  cloneNoteRequest.value = null
   const host = workspaceMainRef.value
   splitRatio.value = 0.5
   if (host) cloneWidth.value = Math.round(Math.max(0, host.clientWidth - SPLIT_DIVIDER_WIDTH) * 0.5)
@@ -234,12 +246,14 @@ function openClone(sectionId) {
 function switchCloneTo(sectionId) {
   closeRailMenu()
   if (!cloneSection.value || !sectionId || sectionId === cloneSection.value) return
+  cloneNoteRequest.value = null
   cloneSection.value = sectionId
   saveSplitState()
 }
 function closeClone() {
   closeRailMenu()
   if (!cloneSection.value) return
+  cloneNoteRequest.value = null
   cloneSection.value = ''
   cloneWidth.value = 0
   saveSplitState()
@@ -616,7 +630,7 @@ onBeforeUnmount(() => {
                 <ProjectDetailView v-else-if="cloneSection === 'detail'" :project="project" @updated="onProjectUpdated" />
                 <LiteratureView v-else-if="cloneSection === 'literature'" :project-id="projectId" />
                 <ProjectTasksView v-else-if="cloneSection === 'tasks'" :project-id="projectId" :project-name="project.name" :project-status="project.status" />
-                <NotesView v-else-if="cloneSection === 'notes'" :project-id="projectId" :project-name="project.name" />
+                <NotesView v-else-if="cloneSection === 'notes'" :project-id="projectId" :project-name="project.name" pane-key="clone" :open-request="cloneNoteRequest" />
                 <AiChatView v-else-if="cloneSection === 'chat'" :project-id="projectId" pane-key="clone" />
               </div>
             </div>
