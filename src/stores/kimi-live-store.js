@@ -1349,7 +1349,9 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       errorNotice.value = null
       api.getSession(target).then(session => mergeSessionStatus(session)).catch(() => {})
       refreshInteractions().catch(() => {})
-      await Promise.allSettled([refreshPrompts(), loadSkills(target)])
+      await refreshPrompts().catch(() => {})
+      // 技能列表可能因 OpenCode 懒加载而轮询数秒，不阻塞会话打开
+      loadSkills(target).catch(() => {})
     } catch (failure) {
       if (serial === subscribeSerial) {
         error.value = errorMessage(failure)

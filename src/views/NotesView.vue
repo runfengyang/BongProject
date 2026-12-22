@@ -5,7 +5,7 @@
       <!-- Left Sidebar - Note List -->
       <div
         class="notepad-sidebar"
-        :class="{ 'is-mode-switching': sidebarSwitchingMode, 'is-collapsed': sidebarCollapsed }"
+        :class="{ 'is-mode-switching': sidebarSwitchingMode, 'is-list-motion-muted': listMotionMuted, 'is-collapsed': sidebarCollapsed }"
         :inert="sidebarCollapsed"
         :aria-hidden="sidebarCollapsed ? 'true' : undefined"
         :style="{ width: sidebarCollapsed ? '0px' : sidebarWidth + 'px' }"
@@ -119,7 +119,7 @@
               </div>
               <div class="note-meta-row">
                 <span class="note-date">{{ formatDate(note.updated_at) }}</span>
-                <span class="note-content-preview">{{ renderMarkdownPreview(note.content) || '无附加文本' }}</span>
+                <span class="note-content-preview">{{ renderMarkdownPreview(note) || '无附加文本' }}</span>
               </div>
               <div class="note-folder-row">
                 <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg></i>
@@ -128,12 +128,13 @@
             </div>
           </div>
 
+        </transition-group>
+
           <!-- Empty state in sidebar -->
           <div v-if="filteredNotes.length === 0" class="sidebar-empty">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h12v16H6z"/><path d="M9 8h6M9 12h6M9 16h4"/></svg></i>
             <p>{{ sidebarEmptyText }}</p>
           </div>
-        </transition-group>
         </div>
 
         <div class="sidebar-footer">
@@ -595,6 +596,23 @@ const showCategoryManager = ref(false)
 const newCategoryName = ref('')
 const toolbarCollapsed = ref(localStorage.getItem(TOOLBAR_COLLAPSED_KEY) === '0')
 const sidebarSwitchingMode = ref(false)
+// 首次加载（尤其是分身每次重新挂载）时不播放列表入场动画，避免便签条目先下沉再回位。
+const listMotionMuted = ref(true)
+let listMotionTimer = null
+function muteListMotion() {
+  if (listMotionTimer) {
+    window.clearTimeout(listMotionTimer)
+    listMotionTimer = null
+  }
+  listMotionMuted.value = true
+}
+function releaseListMotion() {
+  if (listMotionTimer) window.clearTimeout(listMotionTimer)
+  listMotionTimer = window.setTimeout(() => {
+    listMotionMuted.value = false
+    listMotionTimer = null
+  }, 380)
+}
 
 const selectedNote = ref(null)
 const archiveModeSelection = { active: null, archived: null }
@@ -804,10 +822,18 @@ function formatFullDate(value) {
   if (Number.isNaN(date.getTime())) return String(value).slice(0, 16)
   return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
 }
-function renderMarkdownPreview(content) {
+const previewTextCache = new Map()
+function renderMarkdownPreview(note) {
+  const content = note?.content
   if (!content) return '无内容'
+  const key = `${note.id || ''}:${note.content_hash || note.updated_at || ''}:${String(content).length}`
+  const cached = previewTextCache.get(key)
+  if (cached !== undefined) return cached
   // List rows only need the first sentence; long notes can be megabytes.
-  return extractPreview(String(content).slice(0, 2000), 120)
+  const text = extractPreview(String(content).slice(0, 2000), 120)
+  if (previewTextCache.size > 600) previewTextCache.clear()
+  previewTextCache.set(key, text)
+  return text
 }
 
 /* ------------------------------------------------------------------ */
@@ -1820,11 +1846,16 @@ function updateNoteIndicator() {
   const parent = indicatorRef.value?.offsetParent instanceof Element ? indicatorRef.value.offsetParent : list
   const parentRect = parent.getBoundingClientRect()
   const itemRect = active.getBoundingClientRect()
+  // The indicator is absolutely positioned inside the scrolling list, so its
+  // translate lives in content coordinates: add the container's scroll offset
+  // back in, otherwise it drifts by scrollTop whenever the active row changes.
+  const scrollLeft = Number(parent.scrollLeft) || 0
+  const scrollTop = Number(parent.scrollTop) || 0
   noteIndicatorStyle.value = {
     opacity: 1,
     width: `${itemRect.width}px`,
     height: `${itemRect.height}px`,
-    transform: `translate(${itemRect.left - parentRect.left - parent.clientLeft}px, ${itemRect.top - parentRect.top - parent.clientTop}px)`
+    transform: `translate(${itemRect.left - parentRect.left - parent.clientLeft + scrollLeft}px, ${itemRect.top - parentRect.top - parent.clientTop + scrollTop}px)`
   }
 }
 function attachListObserver() {
@@ -1845,6 +1876,8 @@ function refreshNoteIndicator() {
     attachListObserver()
     updateNoteIndicator()
     window.setTimeout(updateNoteIndicator, 160)
+    // 保存后便签按 updated_at 重新排序，列表会有 320ms 的移动过渡；过渡结束再对一次位置。
+    window.setTimeout(updateNoteIndicator, 380)
   })
 }
 watch(() => selectedNote.value?.id, refreshNoteIndicator)
@@ -2115,6 +2148,7 @@ onMounted(async () => {
   restoreScroll(savedUiState)
   updateNoteIndicator()
   window.setTimeout(updateNoteIndicator, 200)
+  releaseListMotion()
   document.addEventListener('keydown', handleKeydown)
   document.addEventListener('click', handleDocumentClick)
   document.addEventListener('scroll', handleContextMenuDismiss, true)
@@ -2127,7 +2161,9 @@ onMounted(async () => {
   unsubscribeProject = api.onProjectDbChange?.(scheduleReload)
   unsubscribeNotesLive = onLiveChange(props.projectId, 'notes', scheduleReload)
   nextTick(() => {
-    listScrollEl()?.addEventListener('scroll', schedulePersistUiState, { passive: true })
+    const listEl = listScrollEl()
+    listEl?.addEventListener('scroll', schedulePersistUiState, { passive: true })
+    listEl?.addEventListener('transitionend', updateNoteIndicator, true)
     attachListObserver()
   })
   noteRefreshTimer = window.setInterval(() => {
@@ -2142,6 +2178,7 @@ watch(
 
 watch(() => props.projectId, async () => {
   await flushPendingSave().catch(() => {})
+  muteListMotion()
   notes.value = []
   categories.value = []
   scrollPositions.clear()
@@ -2161,6 +2198,7 @@ watch(() => props.projectId, async () => {
     }
   }
   await applyOpenRequest()
+  releaseListMotion()
   nextTick(() => {
     attachListObserver()
     updateNoteIndicator()
@@ -2182,6 +2220,10 @@ onUnmounted(() => {
   clearTimeout(saveStateTimer)
   clearTimeout(reloadTimer)
   if (sidebarSwitchTimer !== null) window.clearTimeout(sidebarSwitchTimer)
+  if (listMotionTimer !== null) {
+    window.clearTimeout(listMotionTimer)
+    listMotionTimer = null
+  }
   if (noteRefreshTimer) {
     window.clearInterval(noteRefreshTimer)
     noteRefreshTimer = null
@@ -2201,7 +2243,9 @@ onUnmounted(() => {
   stopScrollRestore()
   listResizeObserver?.disconnect()
   listResizeObserver = null
-  listScrollEl()?.removeEventListener('scroll', schedulePersistUiState)
+  const listEl = listScrollEl()
+  listEl?.removeEventListener('scroll', schedulePersistUiState)
+  listEl?.removeEventListener('transitionend', updateNoteIndicator, true)
   closeNoteContextMenu()
 })
 </script>
@@ -2994,19 +3038,25 @@ textarea {
    new list appears immediately instead of waiting on leave transitions. */
 .notepad-sidebar.is-mode-switching .note-list-motion-move,
 .notepad-sidebar.is-mode-switching .note-list-motion-enter-active,
-.notepad-sidebar.is-mode-switching .note-list-motion-leave-active {
+.notepad-sidebar.is-mode-switching .note-list-motion-leave-active,
+.notepad-sidebar.is-list-motion-muted .note-list-motion-move,
+.notepad-sidebar.is-list-motion-muted .note-list-motion-enter-active,
+.notepad-sidebar.is-list-motion-muted .note-list-motion-leave-active {
   transition: none !important;
   animation: none !important;
 }
 
 .notepad-sidebar.is-mode-switching .note-list-motion-enter-from,
-.notepad-sidebar.is-mode-switching .note-list-motion-leave-to {
+.notepad-sidebar.is-mode-switching .note-list-motion-leave-to,
+.notepad-sidebar.is-list-motion-muted .note-list-motion-enter-from,
+.notepad-sidebar.is-list-motion-muted .note-list-motion-leave-to {
   opacity: 1;
   transform: none;
 }
 
 .notepad-sidebar.is-mode-switching .note-list-indicator,
-.notepad-sidebar.is-mode-switching .archive-switch-thumb {
+.notepad-sidebar.is-mode-switching .archive-switch-thumb,
+.notepad-sidebar.is-list-motion-muted .note-list-indicator {
   transition: none !important;
 }
 

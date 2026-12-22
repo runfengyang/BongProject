@@ -5,10 +5,10 @@ const zlib = require('node:zlib')
 const crypto = require('node:crypto')
 const Database = require('better-sqlite3')
 
-const MAX_TEXT = 60000
-const MAX_REASONING = 12000
-const MAX_TOOL_INPUT = 8000
-const MAX_TOOL_OUTPUT = 12000
+const MAX_TEXT = 200000
+const MAX_REASONING = 50000
+const MAX_TOOL_INPUT = 20000
+const MAX_TOOL_OUTPUT = 40000
 const MAX_SUMMARY = 4000
 const PREVIEW_LIMIT = 400
 const PREVIEW_CHARS = 8000
@@ -83,15 +83,43 @@ function normalizeUserText(text) {
   return String(text || '').replace(/\r\n/g, '\n').trim()
 }
 
+// Codex 会把它自己注入的上下文（环境、技能正文、插件清单、hook 提示等）
+// 也写成 role=user 的 message；这些不是用户输入，导入时要剔掉。
+const INJECTED_USER_TAGS = [
+  /^#\s*AGENTS\.md instructions/i,
+  /^<environment_context>/i,
+  /^<permissions instructions>/i,
+  /^<permissions\b/i,
+  /^<user_instructions>/i,
+  /^<INSTRUCTIONS>/i,
+  /^<turn_aborted>/i,
+  /^<recommended_plugins>/i,
+  /^<skill>/i,
+  /^<subagent_notification>/i,
+  /^<codex_internal_context\b/i,
+  /^<hook_prompt\b/i,
+  /^<send_user_message_question_reply>/i,
+  /^<external_codex_apps_/i,
+  /^<thread_goal\b/i
+]
+
 function isInjectedUserText(text) {
   const value = String(text || '').trim()
   if (!value) return true
-  return /^#\s*AGENTS\.md instructions/i.test(value)
-    || /^<environment_context>/i.test(value)
-    || /^<permissions instructions>/i.test(value)
-    || /^<user_instructions>/i.test(value)
-    || /^<INSTRUCTIONS>/i.test(value)
-    || /^<turn_aborted>/i.test(value)
+  return INJECTED_USER_TAGS.some(pattern => pattern.test(value))
+}
+
+// 浏览器上下文块里真正由用户输入的内容在 "## My request for Codex:" 之后，其余直接丢弃。
+function normalizeRolloutUserText(text) {
+  const raw = String(text || '')
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  if (/^<in-app-browser-context\b/i.test(trimmed)) {
+    const marker = trimmed.match(/^##\s*My request for Codex:\s*([\s\S]*)$/im)
+    return marker ? marker[1] : ''
+  }
+  if (isInjectedUserText(trimmed)) return ''
+  return raw
 }
 
 function cloneStringMap(source, depth = 0, limit = 80) {
@@ -420,9 +448,9 @@ function buildTurnsFromRolloutLines(lines) {
     if (itemType === 'message') {
       const role = String(payload.role || '')
       if (role !== 'user' && role !== 'assistant') continue
-      const text = contentText(payload.content)
+      const rawText = contentText(payload.content)
+      const text = role === 'user' ? normalizeRolloutUserText(rawText) : rawText
       if (!text.trim()) continue
-      if (role === 'user' && isInjectedUserText(text)) continue
       const turn = ensureTurn()
       if (!turn.startedAt) turn.startedAt = ts
       const entries = turn.entries
@@ -442,6 +470,24 @@ function buildTurnsFromRolloutLines(lines) {
       const last = entries[entries.length - 1]
       if (last && last.kind === 'reasoning' && last.text === text) continue
       entries.push({ kind: 'reasoning', id: String(payload.id || ''), time: ts, endTime: ts, text })
+      continue
+    }
+    if (itemType === 'web_search_call') {
+      const turn = ensureTurn()
+      if (!turn.startedAt) turn.startedAt = ts
+      const action = payload.action && typeof payload.action === 'object' ? payload.action : {}
+      const query = String(action.query || (Array.isArray(action.queries) ? action.queries.join('\n') : '') || action.url || '')
+      turn.entries.push({
+        kind: 'tool',
+        id: String(payload.id || payload.call_id || ''),
+        time: ts,
+        endTime: ts,
+        name: 'web_search',
+        input: { query },
+        output: '',
+        failed: false,
+        errorMessage: ''
+      })
       continue
     }
     if (itemType === 'function_call' || itemType === 'custom_tool_call') {
@@ -973,9 +1019,10 @@ class CodexImportService {
   }
 
   previewRollout(thread) {
-    const file = this.pickRolloutFile(thread.id, thread.rolloutPath || '', null)
-    if (!file) return []
+    const file = this.resolveThreadRollout(thread)
+    if (!file) return null
     const turns = this.loadRolloutTurns(file)
+    if (!turns.length) return null
     const messages = []
     for (const turn of turns || []) {
       for (const entry of turn.entries || []) {
@@ -990,7 +1037,8 @@ class CodexImportService {
     const threadId = typeof input === 'string' ? input : input?.id
     const thread = this.findThread(threadId)
     if (!thread) return { ok: false, error: '没有找到这个 Codex 对话' }
-    const result = this.previewHistory(thread) || this.previewRollout(thread) || { messages: [], total: 0 }
+    // Rollout JSONL 是全量记录；thread_history 只是 Codex 自己的分页投影，缺命令执行等条目。
+    const result = this.previewRollout(thread) || this.previewHistory(thread) || { messages: [], total: 0 }
     return { ok: true, thread, messages: result.messages || [], total: result.total || 0, truncated: (result.total || 0) > (result.messages || []).length }
   }
 
@@ -1005,7 +1053,20 @@ class CodexImportService {
     return parsed.turns || []
   }
 
+  resolveThreadRollout(thread) {
+    if (thread.rolloutPath) return thread.rolloutPath
+    if (!this.rolloutIndex) this.rolloutIndex = this.buildRolloutIndex()
+    return this.pickRolloutFile(thread.id, '', this.rolloutIndex)
+  }
+
+  // 优先读完整 rollout（含全部工具调用与思考）；只有 rollout 缺失/解析为空时才退回
+  // thread_history，避免「导入后只剩部分消息」。
   loadTurns(thread) {
+    const file = this.resolveThreadRollout(thread)
+    if (file) {
+      const turns = this.loadRolloutTurns(file)
+      if (turns.length) return turns
+    }
     const historyDb = this.openReadonly(this.findCodexDb('thread_history_'))
     if (historyDb) {
       try {
@@ -1015,13 +1076,11 @@ class CodexImportService {
           const itemRows = historyDb.prepare('SELECT turn_id, rollout_ordinal, item_type, item_id, created_at_ms, started_at_ms, completed_at_ms, item_json FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal').all(thread.id)
           return buildTurnsFromHistoryRows(turnRows, itemRows)
         }
-      } catch { /* fall back to rollout */ } finally {
+      } catch { /* history unavailable */ } finally {
         try { historyDb.close() } catch { /* ignore */ }
       }
     }
-    const file = this.pickRolloutFile(thread.id, thread.rolloutPath || '', null)
-    if (!file) return []
-    return this.loadRolloutTurns(file)
+    return []
   }
 
   resolveProject(thread, requestedProjectId) {
@@ -1201,6 +1260,7 @@ class CodexImportService {
 
   invalidate() {
     this.cache = null
+    this.rolloutIndex = null
   }
 }
 

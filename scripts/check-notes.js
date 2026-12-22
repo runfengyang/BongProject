@@ -6,6 +6,7 @@ const Database = require('better-sqlite3')
 const { DatabaseService } = require('../electron/services/database-service')
 const { LocalNotesService } = require('../electron/services/local-notes-service')
 const { BongMasterService } = require('../electron/services/bongmaster-service')
+const { syncProjects, migrateProjectNotes } = require('../electron/services/project-sync-service')
 
 const database = new DatabaseService(':memory:')
 const project = database.saveProject({ name: '探索便签', status: '探索中' })
@@ -87,7 +88,15 @@ bmDb.exec(`
     deleted_at TEXT,
     PRIMARY KEY (note_id, project_id)
   );
-  CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL);
+  CREATE TABLE categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    uuid TEXT,
+    deleted_at TEXT,
+    sync_version INTEGER DEFAULT 1,
+    last_modified_at TEXT,
+    sync_state TEXT DEFAULT 'clean'
+  );
 `)
 bmDb.close()
 const bongmaster = new BongMasterService(bmPath)
@@ -142,6 +151,28 @@ assert.throws(() => bongmaster.updateProject(999999, { name: '不存在' }), /�
 bongmaster.deleteProject(pushed.projectId, pushed.noteIds)
 assert.deepEqual(bongmaster.listNotes(pushed.projectId), [])
 assert.equal(bongmaster.ensure().prepare('SELECT id FROM projects WHERE id = ?').get(pushed.projectId), undefined)
+
+// 同步推送新项目时，本地便签必须跟着一起迁移到 BongMaster，否则关联后便签页读不到。
+const syncResult = syncProjects(database, bongmaster)
+assert.ok(syncResult.notesMigrated >= 2)
+for (const local of [database.getProject(edited.id), database.getProject(failed.id)]) {
+  assert.ok(local.bongmaster_id > 0)
+  assert.deepEqual(notes.listNotes(local.id), [])
+}
+assert.equal(bongmaster.listNotes(database.getProject(edited.id).bongmaster_id)[0].content, '编辑状态不迁移')
+assert.equal(bongmaster.listNotes(database.getProject(failed.id).bongmaster_id)[0].title, '探索笔记')
+
+// 老数据：项目已在 BongMaster 关联但便签还留在 local_notes，打开便签页时迁移且不重复导入。
+const legacyRemote = bongmaster.insertProject({ name: '已关联项目', status: '进行中' })
+const legacyLocal = database.saveProject({ name: '已关联项目', status: '进行中' })
+database.linkBongmasterProject(legacyLocal.id, legacyRemote)
+notes.createNote(legacyLocal.id, { title: '旧本地便签', content: '同步 bug 修复', category: '研究资料' })
+const linkedLegacy = database.getProject(legacyLocal.id)
+assert.equal(migrateProjectNotes(database, bongmaster, linkedLegacy), 1)
+assert.deepEqual(notes.listNotes(legacyLocal.id), [])
+assert.deepEqual(bongmaster.listNotes(legacyRemote).map(note => note.title), ['旧本地便签'])
+assert.equal(migrateProjectNotes(database, bongmaster, linkedLegacy), 0)
+assert.equal(bongmaster.listNotes(legacyRemote).length, 1)
 
 bongmaster.db.close()
 database.db.close()

@@ -10,7 +10,7 @@ const { listShareServices, shareWithService } = require('./services/share-servic
 const { LiteratureService } = require('./services/literature-service')
 const { PdfMarkService } = require('./services/pdf-mark-service')
 const { BongMasterService } = require('./services/bongmaster-service')
-const { syncProjects: syncBongmasterProjects } = require('./services/project-sync-service')
+const { syncProjects: syncBongmasterProjects, migrateProjectNotes } = require('./services/project-sync-service')
 const { LocalNotesService } = require('./services/local-notes-service')
 const { NoteImageService } = require('./services/note-image-service')
 const { ChatService } = require('./services/chat-service')
@@ -573,24 +573,32 @@ function scheduleOpenCodeSync(sessionId = '', delay = 450) {
 async function runSyncOpenCodeSessions() {
   const sessions = await opencodeKernel.listSessions()
   const valid = new Set()
+  let legacyCheckedOk = true
   for (const session of sessions) {
     const id = String(session?.id || '')
     if (!id) continue
     valid.add(id)
     const updatedAt = Date.parse(session.updated_at) || Date.now()
+    if (chatService.hasLegacyCompaction(`opencode:${id}`)) legacyCheckedOk = false
     if (!chatService.needsOpenCodeSync(id, updatedAt)) continue
     try {
       await syncOpenCodeSession(id)
+      chatService.forgetLegacyCompaction(`opencode:${id}`)
     } catch { /* skip session on transient failure */ }
   }
   if (!opencodeKernel.lastSessionsTruncated) chatService.pruneOpenCodeSessions(valid)
   chatService.refreshProjectLinks()
+  if (!opencodeKernel.lastSessionsTruncated && legacyCheckedOk) chatService.markLegacyCompactionClean()
   return sessions.length
 }
 
+let openCodeFullSync = null
 function syncOpenCodeSessions() {
-  openCodeSyncChain = openCodeSyncChain.catch(() => {}).then(runSyncOpenCodeSessions)
-  return openCodeSyncChain
+  if (openCodeFullSync) return openCodeFullSync
+  openCodeFullSync = openCodeSyncChain.catch(() => {}).then(runSyncOpenCodeSessions)
+  openCodeSyncChain = openCodeFullSync.catch(() => {})
+  openCodeFullSync.finally(() => { openCodeFullSync = null }).catch(() => {})
+  return openCodeFullSync
 }
 
 function syncProjectToBongmaster(project) {
@@ -1567,6 +1575,9 @@ function setupHandlers() {
       return { linked: false, local: true, available: true, notes: localNotes.listNotes(projectId), error: '', path: '' }
     }
     const status = bongmaster.status()
+    if (status.available) {
+      try { migrateProjectNotes(database, bongmaster, project) } catch { /* 迁移失败时仍展示 BongMaster 现有便签 */ }
+    }
     return { linked: true, local: false, notes: status.available ? bongmaster.listNotes(project.bongmaster_id) : [], ...status }
   })
   receive('bongmaster:note:create', (projectId, input) => {

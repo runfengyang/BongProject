@@ -232,6 +232,11 @@ class ChatService {
     this.userDataDir = options.dataDir || ''
     this.excludeKimiUsage = Boolean(options.excludeKimiUsage)
     this.skipKimiScan = Boolean(options.skipKimiScan)
+    this.legacyCompactionCache = new Map()
+    this.legacyCompactionClean = null
+    try {
+      this.db.exec('CREATE TABLE IF NOT EXISTS chat_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    } catch { /* 只影响一次性迁移标记的持久化 */ }
   }
 
   onIndexChange(callback) {
@@ -349,14 +354,56 @@ class ChatService {
 
   refreshProjectLinks() {
     const sessions = this.db.prepare("SELECT id, cwd, source FROM chat_sessions WHERE link_mode NOT IN ('manual', 'imported')").all()
+    if (!sessions.length) return
+    // 一次性读取来源/项目，避免在每个会话上重复查询（上千会话时会卡主进程数百毫秒）。
+    const directorySources = this.db.prepare("SELECT project_id, path FROM sources WHERE kind = 'directory'").all()
+      .map(source => ({ projectId: source.project_id, base: normalizeText(source.path).replace(/\/+$/, '') }))
+      .filter(source => source.base)
+    const projects = this.db.prepare('SELECT id, name FROM projects').all()
+    const projectsByKey = new Map()
+    for (const project of projects) {
+      const key = projectKey(project.name)
+      if (!key) continue
+      const list = projectsByKey.get(key) || []
+      list.push(project.id)
+      projectsByKey.set(key, list)
+    }
+    const projectSources = new Map()
+    const projectSourceBasenames = projectId => {
+      if (!projectSources.has(projectId)) {
+        projectSources.set(projectId, this.db.prepare("SELECT path FROM sources WHERE project_id = ? AND kind = 'directory'").all(projectId)
+          .map(source => projectKey(path.basename(normalizeText(source.path).replace(/\/+$/, '')))))
+      }
+      return projectSources.get(projectId)
+    }
     const update = this.db.prepare('UPDATE chat_sessions SET project_id = ?, link_mode = ? WHERE id = ?')
     const run = this.db.transaction(() => {
       for (const session of sessions) {
-        let projectId = this.findProjectId(session.cwd)
+        const target = normalizeText(session.cwd).replace(/\/+$/, '')
+        let projectId = null
+        if (target) {
+          let match = null
+          for (const source of directorySources) {
+            if (target === source.base || target.startsWith(`${source.base}/`)) {
+              if (!match || source.base.length > match.base.length) match = source
+            }
+          }
+          if (match) projectId = match.projectId
+        }
         let mode = projectId ? 'cwd' : ''
         if (!projectId) {
-          projectId = this.findProjectByName(session.cwd)
-          mode = projectId ? 'name' : ''
+          const base = projectKey(path.basename(target))
+          const matched = base ? projectsByKey.get(base) : null
+          if (matched?.length === 1) {
+            projectId = matched[0]
+            mode = 'name'
+          } else if (matched?.length > 1) {
+            const byName = matched.find(id => projectSourceBasenames(id).includes(base))
+            if (byName) {
+              projectId = byName
+              mode = 'name'
+            }
+          }
         }
         update.run(projectId, mode, session.id)
       }
@@ -858,14 +905,50 @@ class ChatService {
     return row?.project_id || null
   }
 
+  // 旧版 compaction 元数据修复（commit 8fde7e4）：只应作为一次性迁移执行。
+  // 逐会话扫描大对话的 chat_messages 在冷缓存下可达数秒，曾导致进入 AI 对话时主进程卡死。
+  legacyCompactionChecked() {
+    if (this.legacyCompactionClean !== null) return this.legacyCompactionClean
+    try {
+      this.legacyCompactionClean = Boolean(this.db.prepare("SELECT 1 FROM chat_meta WHERE key = 'chat_compaction_metadata_v2'").get())
+    } catch {
+      this.legacyCompactionClean = false
+    }
+    return this.legacyCompactionClean
+  }
+
+  hasLegacyCompaction(sessionId) {
+    if (this.legacyCompactionChecked()) return false
+    if (this.legacyCompactionCache.has(sessionId)) return this.legacyCompactionCache.get(sessionId)
+    let hit = false
+    try {
+      hit = Boolean(this.db.prepare("SELECT 1 AS hit FROM chat_messages WHERE session_id = ? AND role = 'compaction' AND (metadata_json NOT LIKE ? OR metadata_json NOT LIKE ?) LIMIT 1").get(sessionId, '%"compactionReason"%', '%"tokensBasis":2%'))
+    } catch {
+      hit = false
+    }
+    this.legacyCompactionCache.set(sessionId, hit)
+    return hit
+  }
+
+  forgetLegacyCompaction(sessionId) {
+    this.legacyCompactionCache.delete(sessionId)
+  }
+
+  markLegacyCompactionClean() {
+    this.legacyCompactionCache.clear()
+    this.legacyCompactionClean = true
+    try {
+      this.db.prepare("INSERT INTO chat_meta (key, value) VALUES ('chat_compaction_metadata_v2', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(new Date().toISOString())
+    } catch { /* chat_meta 不可用时只保留内存标记 */ }
+  }
+
   needsOpenCodeSync(sourceId, updatedAt) {
     const id = `opencode:${String(sourceId || '')}`
     const row = this.db.prepare('SELECT updated_at, parser_version FROM chat_sessions WHERE id = ?').get(id)
     if (!row) return true
     if (Number(row.parser_version || 0) !== CHAT_PARSER_VERSION) return true
     if (Number(row.updated_at || 0) !== Number(updatedAt || 0)) return true
-    const staleCompaction = this.db.prepare("SELECT 1 AS hit FROM chat_messages WHERE session_id = ? AND role = 'compaction' AND (metadata_json NOT LIKE ? OR metadata_json NOT LIKE ?) LIMIT 1").get(id, '%"compactionReason"%', '%"tokensBasis":2%')
-    return Boolean(staleCompaction)
+    return this.hasLegacyCompaction(id)
   }
 
   upsertOpenCodeSession(session, messages = [], usageRows = [], options = {}) {

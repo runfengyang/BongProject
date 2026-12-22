@@ -512,7 +512,7 @@ class BongMasterService {
       note.is_archived ? 1 : 0,
       note.created_at || new Date().toISOString(),
       note.updated_at || new Date().toISOString(),
-      crypto.randomUUID()
+      note.uuid || crypto.randomUUID()
     )
     const noteId = Number(result.lastInsertRowid)
     db.prepare('INSERT INTO note_project_links (note_id, project_id, created_at, uuid) VALUES (?, ?, CURRENT_TIMESTAMP, ?)')
@@ -530,9 +530,31 @@ class BongMasterService {
     return create()
   }
 
+  linkExistingNote(noteId, projectId) {
+    const db = this.ensure()
+    const link = db.prepare('SELECT note_id, deleted_at FROM note_project_links WHERE note_id = ? AND project_id = ?')
+      .get(Number(noteId), Number(projectId))
+    if (!link) {
+      db.prepare('INSERT INTO note_project_links (note_id, project_id, created_at, uuid) VALUES (?, ?, CURRENT_TIMESTAMP, ?)')
+        .run(Number(noteId), Number(projectId), crypto.randomUUID())
+      return
+    }
+    if (link.deleted_at) db.prepare('UPDATE note_project_links SET deleted_at = NULL WHERE note_id = ? AND project_id = ?').run(Number(noteId), Number(projectId))
+  }
+
   importNotes(projectId, notes = []) {
     const db = this.ensure()
-    const importAll = db.transaction(() => notes.map(note => this.insertNote(projectId, note)))
+    const importAll = db.transaction(() => notes.map(note => {
+      if (note.uuid) {
+        const existing = db.prepare('SELECT id, deleted_at FROM desktop_notes WHERE uuid = ?').get(String(note.uuid))
+        if (existing) {
+          if (existing.deleted_at) db.prepare('UPDATE desktop_notes SET deleted_at = NULL WHERE id = ?').run(existing.id)
+          this.linkExistingNote(existing.id, projectId)
+          return existing.id
+        }
+      }
+      return this.insertNote(projectId, note)
+    }))
     return importAll()
   }
 

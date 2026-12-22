@@ -1065,18 +1065,31 @@ function handleDocumentPointerUp() {
 let _selectionWatcher = null
 let _pointerUpWatcher = null
 
+const READ_ONLY_RENDER_DELAY = 160
+function scheduleReadOnlyRender() {
+  if (chunkedRenderTimer) {
+    window.clearTimeout(chunkedRenderTimer)
+    chunkedRenderTimer = null
+  }
+  // 分屏模式下每次按键 props.content 都会变；整段 marked + DOMPurify 重渲染在
+  // 2 万字以上的笔记上每次要几十毫秒（实测 36K 约 60ms），所以输入期间只在停顿后渲染一次。
+  chunkedRenderTimer = window.setTimeout(() => {
+    chunkedRenderTimer = null
+    resetUndoHistory()
+    renderContent()
+  }, READ_ONLY_RENDER_DELAY)
+}
+
 function scheduleChunkedRender() {
   if (chunkedRenderTimer) {
     window.clearTimeout(chunkedRenderTimer)
     chunkedRenderTimer = null
   }
-  // In split mode the textarea updates the preview on every keystroke; long
-  // notes rebuild their chunks a beat later instead of blocking typing.
   if (!props.editable && chunkState) {
     chunkedRenderTimer = window.setTimeout(() => {
       chunkedRenderTimer = null
       renderContent()
-    }, 160)
+    }, READ_ONLY_RENDER_DELAY)
     return
   }
   resetUndoHistory()
@@ -1086,6 +1099,12 @@ function scheduleChunkedRender() {
 watch(
   () => props.content,
   () => {
+    // Split mode (non-editable preview pane backed by the textarea): coalesce
+    // keystroke-driven content updates into one trailing render.
+    if (!props.editable) {
+      scheduleReadOnlyRender()
+      return
+    }
     if (isLongMarkdown(props.content)) {
       lastEmittedContent = null
       scheduleChunkedRender()

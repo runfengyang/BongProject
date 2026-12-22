@@ -17,6 +17,7 @@ class LocalNotesService {
       is_archived: Boolean(row.is_archived),
       created_at: row.created_at,
       updated_at: row.updated_at,
+      uuid: row.uuid || '',
       content_hash: hashNoteContent(row.content)
     }
   }

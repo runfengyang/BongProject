@@ -5,6 +5,7 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
 const { pathToFileURL } = require('node:url')
+const Database = require('better-sqlite3')
 
 const START_TIMEOUT = 30000
 const REQUEST_TIMEOUT = 20000
@@ -2751,7 +2752,7 @@ class OpenCodeKernelService {
         } else if (item.type === 'tool_call') {
           messages.push({
             role: 'tool',
-            content: String(item.input || '').slice(0, 4000),
+            content: String(item.input || '').slice(0, 20000),
             createdAt: created,
             toolName: String(item.name || 'tool'),
             metadata: {
@@ -2759,7 +2760,7 @@ class OpenCodeKernelService {
               ordinal: turn.ordinal,
               toolCallId: String(item.item_id || ''),
               status: item.status === 'ended' ? (item.outcome === 'failed' ? 'error' : 'done') : 'running',
-              result: String(item.output || '').slice(0, 8000),
+              result: String(item.output || '').slice(0, 40000),
               display: item.display || null,
               error: String(item.error || ''),
               durationMs: Number(item.duration_ms) || 0
@@ -3552,11 +3553,7 @@ class OpenCodeKernelService {
         if (agentId === 'main') {
           this.emitFor(sessionId, { type: 'todo', items: latestTodosFromTurns(data.turns || []), session_id: sessionId })
           try {
-            const jobs = await this.apiData('GET', '/api/experimental/job', {
-              query: { sessionID: sessionId, kind: 'shell', status: 'running' },
-              timeout: 5000
-            })
-            const tasks = (Array.isArray(jobs) ? jobs : []).map(taskFromShellJob).filter(Boolean)
+            const tasks = await this.listRunningShellJobs(sessionId)
             this.emitFor(sessionId, { type: 'task.list', tasks, session_id: sessionId })
           } catch { /* jobs are optional */ }
           try {
@@ -3614,6 +3611,82 @@ class OpenCodeKernelService {
     this.emitFor(sessionId, { type: 'task.output', task_id: String(taskId || ''), offset: 0, text })
   }
 
+  opencodeDbPath() {
+    return path.join(this.profileDir, 'data', 'opencode', 'opencode.db')
+  }
+
+  // OpenCode 重启后内存里的 shell 注册表是空的，但 job 表里上一进程留下的行仍是
+  // 'running'；POST /api/experimental/job/:id/cancel 对这类孤儿任务直接返回 204 而不改库，
+  // 于是「后台任务」会一直显示且停止按钮无效。这里直接把孤儿行标成 cancelled。
+  markShellJobCancelled(taskId) {
+    const id = String(taskId || '')
+    if (!id) return false
+    const file = this.opencodeDbPath()
+    if (!fs.existsSync(file)) return false
+    let db = null
+    try {
+      db = new Database(file, { timeout: 2000 })
+      const result = db.prepare("UPDATE job SET status = 'cancelled', time_updated = ? WHERE id = ? AND kind = 'shell' AND status = 'running'")
+        .run(Date.now(), id)
+      return result.changes > 0
+    } catch {
+      return false
+    } finally {
+      try { db?.close() } catch { /* ignore */ }
+    }
+  }
+
+  async shellExists(taskId) {
+    try {
+      await this.request('GET', `/api/shell/${encodeURIComponent(taskId)}`, { timeout: 5000 })
+      return true
+    } catch (error) {
+      if (Number(error?.status) === 404) return false
+      return true
+    }
+  }
+
+  runningShellJobRows(sessionId) {
+    const file = this.opencodeDbPath()
+    if (!fs.existsSync(file)) return []
+    let db = null
+    try {
+      db = new Database(file, { readonly: true, timeout: 2000 })
+      return db.prepare("SELECT id, title FROM job WHERE session_id = ? AND kind = 'shell' AND status = 'running'").all(String(sessionId))
+    } catch {
+      return []
+    } finally {
+      try { db?.close() } catch { /* ignore */ }
+    }
+  }
+
+  async listRunningShellJobs(sessionId) {
+    const jobs = await this.apiData('GET', '/api/experimental/job', {
+      query: { sessionID: sessionId, kind: 'shell', status: 'running' },
+      timeout: 5000
+    })
+    const tasks = []
+    const listed = new Set()
+    for (const job of Array.isArray(jobs) ? jobs : []) {
+      const task = taskFromShellJob(job)
+      if (!task) continue
+      listed.add(task.task_id)
+      if (!(await this.shellExists(task.task_id))) {
+        this.markShellJobCancelled(task.task_id)
+        continue
+      }
+      tasks.push(task)
+    }
+    // 服务端 job.list 有时不返回上一个进程留在 job 表里的孤儿行；它们在本进程里
+    // 没有对应的 shell（GET /api/shell/:id 404），顺手标记为已取消，避免旧记录一直
+    // 以 running 留在库里。
+    for (const row of this.runningShellJobRows(sessionId)) {
+      if (listed.has(row.id)) continue
+      if (!(await this.shellExists(row.id))) this.markShellJobCancelled(row.id)
+    }
+    return tasks
+  }
+
   async taskCommand(type, input = {}) {
     const sessionId = String(input.sessionId || '')
     const taskId = String(input.taskId || '')
@@ -3628,11 +3701,21 @@ class OpenCodeKernelService {
       return { ok: true }
     }
     if (type === 'task.stop') {
-      await this.request('POST', `/api/experimental/job/${encodeURIComponent(taskId)}/cancel`).catch(async () => {
-        const session = await this.getSession(sessionId).catch(() => null)
-        const cwd = String(session?.cwd || '')
-        await this.request('DELETE', `/api/shell/${encodeURIComponent(taskId)}`, { query: cwd ? { 'location[directory]': cwd } : undefined })
-      })
+      const session = await this.getSession(sessionId).catch(() => null)
+      const cwd = String(session?.cwd || '')
+      const query = cwd ? { 'location[directory]': cwd } : undefined
+      const cancel = () => this.request('POST', `/api/experimental/job/${encodeURIComponent(taskId)}/cancel`, { timeout: 10000 })
+        .catch(() => this.request('DELETE', `/api/shell/${encodeURIComponent(taskId)}`, { query }))
+      await cancel().catch(() => {})
+      // 服务端不认识这条任务（孤儿行）时 cancel 是空操作：确认 shell 是否还在，
+      // 不在就关掉，仍在就再走 DELETE /api/shell/:id 终止进程。
+      if (!(await this.shellExists(taskId))) {
+        this.markShellJobCancelled(taskId)
+      } else {
+        await this.request('DELETE', `/api/shell/${encodeURIComponent(taskId)}`, { query }).catch(() => {})
+        this.markShellJobCancelled(taskId)
+      }
+      this.taskWatchers.delete(taskId)
       const task = taskFromShellJob({ shellID: taskId, status: 'cancelled', time: { completed: Date.now() } })
       if (task) this.emitFor(sessionId, { type: 'task', ...task, session_id: sessionId })
       return { ok: true }

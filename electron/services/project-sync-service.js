@@ -1,3 +1,5 @@
+const { LocalNotesService } = require('./local-notes-service')
+
 const SYNC_STATUSES = ['未开始', '进行中', '已暂停', '已完成']
 const SYNC_PRIORITIES = ['高', '中', '低']
 const SYNC_FIELDS = ['name', 'description', 'status', 'priority', 'start_date', 'due_date', 'overview', 'progress']
@@ -29,6 +31,21 @@ function remoteUpdatedAt(value) {
 const sameSyncFields = (local, remote) => SYNC_FIELDS.every(key => String(local?.[key] ?? '') === String(remote?.[key] ?? ''))
 const isExploring = project => project?.status === '探索中' || project?.explore_state === 'exploring'
 
+// 项目关联 BongMaster 后，便签统一读写 BongMaster；把仍在 local_notes 里的便签补迁过去再清掉本地副本。
+function migrateProjectNotes(database, bongmaster, project) {
+  const remoteId = Number(project?.bongmaster_id)
+  if (!Number.isSafeInteger(remoteId) || remoteId <= 0) return 0
+  const localNotes = new LocalNotesService(database.db)
+  const notes = localNotes.listNotes(project.id)
+  if (!notes.length) return 0
+  const categories = localNotes.listCategories(project.id)
+  for (const name of categories) bongmaster.ensureCategory(name)
+  bongmaster.importNotes(remoteId, notes)
+  database.db.prepare('DELETE FROM local_notes WHERE project_id = ? AND deleted_at IS NULL').run(project.id)
+  database.db.prepare('DELETE FROM local_note_categories WHERE project_id = ?').run(project.id)
+  return notes.length
+}
+
 function syncProjects(database, bongmaster) {
   const remoteRows = bongmaster.listProjectsForSync()
   const remoteById = new Map(remoteRows.map(row => [Number(row.id), row]))
@@ -43,6 +60,7 @@ function syncProjects(database, bongmaster) {
   let pushedUpdated = 0
   let skippedExploring = 0
   let skipped = 0
+  let notesMigrated = 0
   const countedExploring = new Set()
 
   for (const remote of remoteRows) {
@@ -57,6 +75,7 @@ function syncProjects(database, bongmaster) {
       if (!countedExploring.has(local.id)) { skippedExploring += 1; countedExploring.add(local.id) }
       continue
     }
+    try { notesMigrated += migrateProjectNotes(database, bongmaster, local) } catch { /* 便签迁移失败不阻塞项目同步 */ }
     if (sameSyncFields(local, remote)) { skipped += 1; continue }
     if (remoteUpdatedAt(remote.updated_at) > Number(local.updated_at || 0)) {
       database.saveProject({ id: local.id, ...syncFields(remote) })
@@ -78,8 +97,9 @@ function syncProjects(database, bongmaster) {
     }
     try {
       const remoteId = bongmaster.insertProject({ ...syncFields(local), is_ongoing: Boolean(local.focus) })
-      database.linkBongmasterProject(local.id, remoteId)
+      const linked = database.linkBongmasterProject(local.id, remoteId)
       pushedNew += 1
+      try { notesMigrated += migrateProjectNotes(database, bongmaster, linked) } catch { /* 项目已推送，便签下次同步/打开时再迁移 */ }
     } catch {
       skipped += 1
     }
@@ -93,8 +113,9 @@ function syncProjects(database, bongmaster) {
     pushedNew,
     pushedUpdated,
     skippedExploring,
-    skipped
+    skipped,
+    notesMigrated
   }
 }
 
-module.exports = { syncProjects }
+module.exports = { syncProjects, migrateProjectNotes }

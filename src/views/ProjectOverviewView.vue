@@ -223,7 +223,7 @@ async function syncProjects() {
     const result = await store.syncProjects()
     if (result) {
       search.value = ''
-      notice.value = `同步完成：拉取 ${result.pulled} 个（新增 ${result.pulledNew}、更新 ${result.pulledUpdated}），推送 ${result.pushed} 个（新建 ${result.pushedNew}、更新 ${result.pushedUpdated}）；跳过 ${result.skippedExploring} 个探索中项目。`
+      notice.value = `同步完成：拉取 ${result.pulled} 个（新增 ${result.pulledNew}、更新 ${result.pulledUpdated}），推送 ${result.pushed} 个（新建 ${result.pushedNew}、更新 ${result.pushedUpdated}）；跳过 ${result.skippedExploring} 个探索中项目。${result.notesMigrated ? `迁移便签 ${result.notesMigrated} 条。` : ''}`
     }
   } catch (failure) {
     error.value = errorMessage(failure)

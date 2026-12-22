@@ -26,6 +26,7 @@ function makeCodexHome(tmp) {
   insertThread.run('22222222-2222-4222-8222-222222222222', '', 1797237000, 1797237100, 'vscode', '/tmp/other', 'Archived chat', 1, 'old thread', 'gpt-6', 'Archived chat', 'old thread')
   insertThread.run('33333333-3333-4333-8333-333333333333', '', 1797237600, 1797237700, '{"subagent":{"thread_spawn":{"parent_thread_id":"11111111-1111-4111-8111-111111111111"}}}', '/tmp/project', 'Subagent work', 0, 'sub', 'gpt-6', '', '')
   insertThread.run('44444444-4444-4444-8444-444444444444', '', 1797236000, 1797236100, 'cli', '/tmp/legacy', 'Legacy rollout', 0, 'hello from rollout', 'gpt-5', '', 'hello from rollout')
+  insertThread.run('66666666-6666-4666-8666-666666666666', '', 1797237700, 1797237800, 'vscode', '/tmp/project', 'Full rollout with partial history', 0, '检查 rollout', 'gpt-6', 'Full rollout with partial history', '检查 rollout')
   state.close()
 
   const history = new Database(path.join(codexHome, 'thread_history_1.sqlite'))
@@ -45,7 +46,26 @@ function makeCodexHome(tmp) {
   insertTurn.run('55555555-5555-4555-8555-555555555555', 'bb000000-0000-4000-8000-000000000001', 1, 'completed', null, 1797235000, 1797235100)
   insertItem.run('55555555-5555-4555-8555-555555555555', 'bb000000-0000-4000-8000-000000000001', 'item-1', 1, 1797235000000, JSON.stringify({ type: 'userMessage', id: 'item-1', content: [{ type: 'text', text: '很久以前的问题' }] }), 'userMessage', null, null)
   insertItem.run('55555555-5555-4555-8555-555555555555', 'bb000000-0000-4000-8000-000000000001', 'item-2', 2, 1797235001000, JSON.stringify({ type: 'agentMessage', id: 'msg-1', text: '很久以前的回答' }), 'agentMessage', 1797235001000, 1797235001000)
+  // history 只是 Codex 的分页投影（缺 commandExecution 等条目）；同一对话有 rollout 时必须用完整 rollout
+  insertTurn.run('66666666-6666-4666-8666-666666666666', 'cc000000-0000-4000-8000-000000000001', 1, 'completed', null, 1797237700, 1797237800)
+  insertItem.run('66666666-6666-4666-8666-666666666666', 'cc000000-0000-4000-8000-000000000001', 'item-1', 1, 1797237700000, JSON.stringify({ type: 'userMessage', id: 'item-1', content: [{ type: 'text', text: '检查 rollout' }] }), 'userMessage', null, null)
+  insertItem.run('66666666-6666-4666-8666-666666666666', 'cc000000-0000-4000-8000-000000000001', 'item-2', 2, 1797237701000, JSON.stringify({ type: 'agentMessage', id: 'msg-1', text: 'history 里只有这条' }), 'agentMessage', 1797237701000, 1797237701000)
   history.close()
+
+  // Both history and rollout exist for 6666: rollout wins (full tool calls + web search).
+  const fullRolloutLines = [
+    { timestamp: '2026-12-14T08:10:00.000Z', type: 'session_meta', payload: { id: '66666666-6666-4666-8666-666666666666', cwd: '/tmp/project' } },
+    { timestamp: '2026-12-14T08:10:01.000Z', type: 'event_msg', payload: { type: 'task_started', turn_id: 'turn-9', started_at: 1797237701 } },
+    { timestamp: '2026-12-14T08:10:02.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<recommended_plugins>noise</recommended_plugins>' }] } },
+    { timestamp: '2026-12-14T08:10:02.100Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '检查 rollout' }] } },
+    { timestamp: '2026-12-14T08:10:03.000Z', type: 'response_item', payload: { type: 'reasoning', summary: ['**Checking**'], content: [] } },
+    { timestamp: '2026-12-14T08:10:04.000Z', type: 'response_item', payload: { type: 'function_call', call_id: 'call_9', name: 'exec_command', arguments: JSON.stringify({ cmd: 'ls' }) } },
+    { timestamp: '2026-12-14T08:10:05.000Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_9', output: 'Process exited with code 0\nOutput:\na.txt' } },
+    { timestamp: '2026-12-14T08:10:06.000Z', type: 'response_item', payload: { type: 'web_search_call', id: 'ws_9', status: 'completed', action: { type: 'search', query: 'vix options' } } },
+    { timestamp: '2026-12-14T08:10:07.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'rollout 的完整回答' }] } },
+    { timestamp: '2026-12-14T08:10:08.000Z', type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-9', completed_at: 1797237800 } }
+  ].map(line => JSON.stringify(line)).join('\n')
+  fs.writeFileSync(path.join(codexHome, 'sessions', '2026', '12', '14', 'rollout-2026-12-14T08-10-00-66666666-6666-4666-8666-666666666666.jsonl'), fullRolloutLines)
 
   // Rollout-only thread（只有 rollout 文件，不在 thread_history 里）
   const rolloutLines = [
@@ -143,7 +163,7 @@ async function run() {
     assert.equal(main.turns, 2)
     assert.equal(scan.threads.find(thread => thread.id === '22222222-2222-4222-8222-222222222222').archived, true)
     // 按 Codex 项目归类：项目顺序沿用 project-order；显式分配优先，其次按工作目录匹配 rootPaths
-    assert.deepEqual(scan.codexProjects.map(project => `${project.name}:${project.threadCount}`), ['Project B:1', 'Project A:1'])
+    assert.deepEqual(scan.codexProjects.map(project => `${project.name}:${project.threadCount}`), ['Project B:1', 'Project A:2'])
     assert.equal(main.codexProjectId, 'proj-a', 'cwd 落在 Project A 的 rootPaths 下')
     assert.equal(main.codexProjectName, 'Project A')
     const rolloutThread = scan.threads.find(thread => thread.id === '44444444-4444-4444-8444-444444444444')
@@ -176,6 +196,20 @@ async function run() {
     const rolloutTool = rolloutBuilt.messages.flatMap(message => message.content || []).find(part => part.type === 'tool')
     assert.equal(rolloutTool.name, 'Bash')
     assert.match(rolloutTool.state.input.command, /pwd/)
+
+    // 同一对话既有分页 history 又有完整 rollout：导入必须用 rollout（含工具调用与 web search），
+    // 并剔掉 Codex 注入的 <recommended_plugins> 伪用户消息。
+    const fullThread = scan.threads.find(thread => thread.id === '66666666-6666-4666-8666-666666666666')
+    assert.ok(fullThread, 'dual-source thread listed')
+    const fullBuilt = service.buildPayload(fullThread, { id: 7, name: 'P' })
+    assert.deepEqual(fullBuilt.messages.filter(message => message.type === 'user').map(message => message.text), ['检查 rollout'])
+    const fullParts = fullBuilt.messages.flatMap(message => message.content || [])
+    assert.ok(fullParts.some(part => part.type === 'tool' && part.name === 'Bash' && /ls/.test(part.state.input.command)), 'rollout tool call imported')
+    assert.ok(fullParts.some(part => part.type === 'tool' && part.name === 'web_search' && part.state.input.query === 'vix options'), 'rollout web search imported')
+    assert.ok(fullParts.some(part => part.type === 'text' && part.text === 'rollout 的完整回答'), 'rollout assistant text imported, not partial history')
+    const fullPreview = service.preview(fullThread.id)
+    assert.equal(fullPreview.ok, true)
+    assert.ok(fullPreview.messages.some(message => /rollout 的完整回答/.test(message.text)), 'preview also reads the full rollout')
 
     const result = await service.importThreads({ ids: [main.id], projectId: 7 })
     assert.equal(result.imported, 1)

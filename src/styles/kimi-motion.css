@@ -43,9 +43,6 @@
   to { background: transparent; }
 }
 
-/* Message entrance: Kimi's kimi-card-in, shortened for transcript rows. */
-.bp-chat-msg { animation: kimi-msg-in var(--kimi-duration-slow) var(--kimi-ease-out); }
-
 /* Tool / reasoning disclosures open natively. Animating ::details-content
    height with content-visibility can leave the thread's scroll overflow stale,
    which makes the transcript stop scrolling after expanding a group. */
@@ -102,7 +99,7 @@ details[open] > summary .bp-chat-activity-chevron { transform: rotate(90deg); }
 .bp-chat-rename[open] { animation: kimi-card-in var(--kimi-duration-slow) var(--kimi-ease-out); }
 
 /* Working indicator row. */
-.bp-kimi-working-row { display: flex; align-items: center; padding: 2px 18px 4px; animation: kimi-card-in var(--kimi-duration-slow) var(--kimi-ease-out); }
+.bp-kimi-working-row { display: flex; align-items: center; padding: 2px 18px 4px; }
 
 @media (prefers-reduced-motion: reduce) {
   .bp-chat-msg,
