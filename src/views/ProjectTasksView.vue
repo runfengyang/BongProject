@@ -811,9 +811,6 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
 <template>
   <div class="bp-tasks">
     <header class="bp-tasks-head">
-      <div class="bp-tasks-heading">
-        <h1>任务与提醒</h1>
-      </div>
       <div ref="pageSwitchRef" class="bp-task-pages" role="tablist" aria-label="任务视图">
         <span class="bp-task-pages-glider" :style="pageGliderStyle" aria-hidden="true"></span>
         <button type="button" :ref="el => setPageButton(el, 'tasks')" :class="{ active: page === 'tasks' }" :aria-selected="page === 'tasks'" @click="switchPage('tasks')">任务 <span>{{ activeTaskCount }}</span></button>
@@ -1114,7 +1111,8 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
     </div>
 
     <Teleport to="body">
-      <aside v-if="detail && edit" class="bp-task-detail bp-task-detail-pop" :class="{ 'is-calendar': edit.source === 'calendar' }" aria-label="详情">
+      <div v-if="detail && edit" class="bp-task-detail-overlay" @click.self="closeDetail">
+      <aside class="bp-task-detail bp-task-detail-pop" :class="{ 'is-calendar': edit.source === 'calendar' }" aria-label="详情">
         <header class="bp-task-detail-head">
           <div><p class="bp-eyebrow">{{ edit.source === 'calendar' ? '日程详情' : edit.source === 'bm-task' ? '项目任务' : '提醒详情' }}</p><strong>{{ edit.source === 'calendar' ? (edit.all_day ? '全天' : edit.start_date) : edit.source === 'bm-task' ? (edit.status || '待办') : edit.is_completed ? '已完成' : '进行中' }}</strong></div>
           <button type="button" class="rm-task-delete" title="关闭" aria-label="关闭详情" @click="closeDetail">×</button>
@@ -1148,7 +1146,10 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
           </template>
 
           <template v-else>
-            <label v-if="edit.source !== 'bm-task'" class="bp-check-line"><input v-model="edit.is_completed" type="checkbox" :disabled="saving" @change="saveTask"> 已完成</label>
+            <div v-if="edit.source !== 'bm-task'" class="bp-task-checks">
+              <label class="bp-check-line"><input v-model="edit.is_completed" type="checkbox" :disabled="saving" @change="saveTask"> 已完成</label>
+              <label class="bp-check-line"><input v-model="edit.is_flagged" type="checkbox"> 加旗标</label>
+            </div>
             <div class="bp-task-grid">
               <label v-if="edit.source === 'bm-task'" class="bp-task-field"><span>状态</span>
                 <select v-model="edit.status" class="bm-form-control">
@@ -1179,11 +1180,10 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
               <label v-if="edit.source !== 'bm-task' && edit.recurrence_type !== 'none'" class="bp-task-field"><span>重复参数</span><input v-model="edit.recurrence_value" class="bm-form-control" placeholder="如 1,3,5 或 15"></label>
               <label v-if="edit.source !== 'bm-task' && edit.recurrence_type !== 'none'" class="bp-task-field"><span>重复截止</span><input v-model="edit.recurrence_end_date" type="date" class="bm-form-control"></label>
             </div>
-            <label v-if="edit.source !== 'bm-task'" class="bp-check-line"><input v-model="edit.is_flagged" type="checkbox"> 加旗标</label>
             <label v-if="edit.source !== 'bm-task' && edit.recurrence_type !== 'none'" class="bp-check-line"><input v-model="edit.repeat_from_completion" type="checkbox"> 完成后才开始下一次</label>
             <label class="bp-task-field"><span>标签</span><input v-model="edit.tags" class="bm-form-control" placeholder="用逗号分隔"></label>
             <label v-if="edit.source !== 'bm-task'" class="bp-task-field"><span>链接</span><input v-model="edit.url" class="bm-form-control" placeholder="https://"></label>
-            <label class="bp-task-field"><span>备注</span><textarea v-model="edit.notes" class="bm-form-control" rows="4"></textarea></label>
+            <label class="bp-task-field"><span>备注</span><textarea v-model="edit.notes" class="bm-form-control" rows="2"></textarea></label>
           </template>
 
           <div class="bp-task-detail-actions">
@@ -1223,6 +1223,7 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
           </template>
         </div>
       </aside>
+      </div>
     </Teleport>
 
     <footer class="bp-tasks-foot">{{ isExplore ? '探索项目：任务仅保存在本地；提醒与日程写回 BongMaster。' : state.linked ? '项目任务直接读写 BongMaster 的正式任务；提醒与日程也同步到 BongMaster。' : '本地项目：任务保存在本地；提醒与日程写回 BongMaster。' }}</footer>
@@ -1293,7 +1294,7 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
 
 <style scoped>
 .bp-tasks { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 14px 18px 10px; overflow: hidden; }
-.bp-tasks-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; flex: none; }
+.bp-tasks-head { display: flex; align-items: center; justify-content: flex-start; gap: 14px; flex-wrap: wrap; flex: none; }
 .bp-tasks-head h1 { display: inline-block; margin: 0; color: var(--bm-text-primary); font: 600 19px/1.15 var(--bm-font-display); letter-spacing: -.02em; transform-origin: left bottom; transition: transform 260ms cubic-bezier(.34, 1.56, .64, 1), color 180ms ease; }
 .bp-tasks-head h1:hover { transform: rotate(-2deg) scale(1.03); color: color-mix(in srgb, var(--bm-text-primary) 78%, var(--bm-accent-blue)); }
 .bp-tasks-actions { display: flex; align-items: center; gap: 6px; }
@@ -1367,8 +1368,9 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
 .rm-task-delete { width: 24px; height: 24px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--bm-text-muted); font-size: 17px; line-height: 1; }
 .rm-task-delete:hover { background: color-mix(in srgb, var(--bm-accent-danger) 12%, var(--bm-bg-card)); color: var(--bm-accent-danger); }
 .bp-task-detail { flex: none; width: 340px; min-height: 0; display: flex; flex-direction: column; border: 1px solid var(--bm-border-default); border-radius: 9px; background: var(--bm-bg-card); overflow: hidden; }
-.bp-task-detail-pop { position: fixed; top: 88px; right: 14px; bottom: 14px; z-index: 1200; width: min(384px, calc(100vw - 28px)); border-radius: 14px; box-shadow: 0 18px 50px rgba(0,0,0,.18), 0 0 0 .5px rgba(0,0,0,.05); animation: bpTaskDetailIn 200ms cubic-bezier(.2,.8,.2,1); }
-@keyframes bpTaskDetailIn { from { opacity: 0; transform: translateX(18px); } to { opacity: 1; transform: translateX(0); } }
+.bp-task-detail-overlay { position: fixed; inset: 0; z-index: 1200; display: grid; place-items: center; padding: 14px; background: rgba(20, 21, 18, .18); }
+.bp-task-detail-pop { width: min(384px, calc(100vw - 24px)); max-height: min(680px, calc(100vh - 32px)); border-radius: 12px; box-shadow: 0 24px 64px rgba(0,0,0,.22), 0 0 0 .5px rgba(0,0,0,.05); animation: bpTaskDetailIn 200ms cubic-bezier(.2,.8,.2,1); }
+@keyframes bpTaskDetailIn { from { opacity: 0; transform: translateY(10px) scale(.98); } to { opacity: 1; transform: translateY(0) scale(1); } }
 .bp-task-detail-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--bm-border-subtle); background: #fbfaf8; }
 .bp-task-detail-head strong { font-size: 14px; }
 .bp-task-detail-head .bp-eyebrow { font-size: 12px; }
@@ -1379,9 +1381,30 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
 .bp-task-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .bp-check-line { display: flex; align-items: center; gap: 6px; color: var(--bm-text-secondary); font-size: 13px; }
 .bp-check-line input { width: auto; }
+.bp-task-checks { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; }
 .bp-task-detail-actions { display: flex; justify-content: flex-end; }
 .bp-task-subsection { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--bm-border-subtle); }
 .bp-task-subsection h3 { margin: 0; font-size: 13px; color: var(--bm-text-secondary); }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-detail-head { padding: 7px 8px 7px 12px; gap: 6px; }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-detail-head > div { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-detail-head .bp-eyebrow { margin: 0; font-size: 11px; font-weight: 500; letter-spacing: .04em; color: var(--bm-text-muted); }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-detail-head strong { font-size: 13px; font-weight: 600; }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-detail-head .rm-task-delete { width: 22px; height: 22px; font-size: 15px; }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-detail-body { gap: 5px; padding: 8px 10px 10px; }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-field { gap: 2px; font-size: 11px; font-weight: 500; line-height: 1.3; }
+.bp-task-detail-pop:not(.is-calendar) .bm-form-control { height: 30px; padding: 3px 8px; border-radius: 7px; font-size: 12.5px; line-height: 1.3; }
+.bp-task-detail-pop:not(.is-calendar) select.bm-form-control { padding-right: 24px; background-position: right 8px center; background-size: 10px 10px; }
+.bp-task-detail-pop:not(.is-calendar) textarea.bm-form-control { height: auto; min-height: 44px; padding: 6px 8px; line-height: 1.45; }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-grid { gap: 5px 6px; }
+.bp-task-detail-pop:not(.is-calendar) .bp-check-line { font-size: 12px; gap: 4px; }
+.bp-task-detail-pop:not(.is-calendar) .bp-check-line input { width: 13px; height: 13px; accent-color: var(--bm-text-primary); }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-detail-actions .bm-btn { height: 27px; padding: 0 12px; border-radius: 7px; font-size: 12px; }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-subsection { gap: 4px; padding-top: 6px; }
+.bp-task-detail-pop:not(.is-calendar) .bp-task-subsection h3 { font-size: 11px; font-weight: 600; letter-spacing: .02em; color: var(--bm-text-muted); }
+.bp-task-detail-pop:not(.is-calendar) .bp-subtask { font-size: 12.5px; padding: 1px 2px; }
+.bp-task-detail-pop:not(.is-calendar) .bp-subtask-add .bm-form-control { height: 26px; font-size: 12px; }
+.bp-task-detail-pop:not(.is-calendar) .bp-subtask-add .bm-btn,
+.bp-task-detail-pop:not(.is-calendar) .bp-task-subsection > .bm-btn { height: 26px; padding: 0 9px; font-size: 11.5px; }
 .bp-subtask-list, .bp-attachment-list { display: grid; gap: 2px; }
 .bp-subtask { display: flex; align-items: center; gap: 6px; padding: 2px; font-size: 13.5px; }
 .bp-subtask.completed span { color: var(--bm-text-muted); text-decoration: line-through; }

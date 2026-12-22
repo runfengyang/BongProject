@@ -1332,7 +1332,7 @@ onBeforeUnmount(() => {
       </button>
       <input ref="fileInput" type="file" multiple hidden @change="pickFiles">
       <button type="button" data-menu="mode" class="bp-kimi-tool bp-kimi-mode-btn" :class="{ 'is-danger': effectivePermission === 'auto' }" :disabled="!writable" :title="`权限：${modeLabel}`" :aria-label="`权限：${modeLabel}`" @click="menu = menu === 'mode' ? '' : 'mode'">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><circle cx="12" cy="16.4" r=".9" fill="currentColor" stroke="none"/></svg>
         <span class="bp-kimi-tool-text">{{ modeLabel }}</span>
       </button>
       <span v-if="queueCount && isBusy" class="bp-kimi-queue-count">队列 {{ queueCount }}</span>

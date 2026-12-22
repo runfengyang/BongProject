@@ -3,6 +3,7 @@ const fsp = require('node:fs/promises')
 const os = require('node:os')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
+const { randomUUID } = require('node:crypto')
 const { z } = require('zod')
 const { McpServer, ResourceTemplate } = require('@modelcontextprotocol/sdk/server/mcp.js')
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js')
@@ -210,6 +211,60 @@ async function fetchPaper(context, paperId) {
     abstract: detail.abstract_text || paper.abstract_text || '',
     rr: detail.rr || null
   }
+}
+
+const BOOKMARK_LIMIT = 600
+const BOOKMARK_FOLDER_LIMIT = 40
+function normalizeBookmarkUrl(value) {
+  const raw = String(value || '').trim()
+  if (!raw) throw new Error('请提供网址 url')
+  let parsed
+  try { parsed = new URL(raw) } catch { throw new Error(`无效的网址：${raw}`) }
+  if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('书签只支持 http/https 网址')
+  return parsed.href
+}
+function bookmarkView(state) {
+  const folderName = new Map((state.bookmarkFolders || []).map(folder => [folder.id, folder.name]))
+  return {
+    projectId: state.projectId,
+    folders: (state.bookmarkFolders || []).map(folder => ({
+      id: folder.id,
+      name: folder.name,
+      count: state.bookmarks.filter(item => item.folderId === folder.id).length
+    })),
+    bookmarks: state.bookmarks.map(item => ({
+      key: item.key,
+      type: item.type,
+      name: item.name || '',
+      url: item.url || '',
+      folderId: item.folderId && folderName.has(item.folderId) ? item.folderId : '',
+      folder: item.folderId && folderName.has(item.folderId) ? folderName.get(item.folderId) : '',
+      ...(item.path ? { path: item.path } : {})
+    })),
+    total: state.bookmarks.length
+  }
+}
+function saveBookmarks(context, projectId, state) {
+  context.database.saveWorkbench(projectId, {
+    files: state.files,
+    active: state.active,
+    history: state.history,
+    cursor: state.cursor,
+    bookmarks: state.bookmarks,
+    bookmarkFolders: state.bookmarkFolders,
+    importedChromeUrls: state.importedChromeUrls,
+    webHistory: state.webHistory,
+    scroll: state.scroll
+  })
+  return context.database.getWorkbench(projectId)
+}
+function findBookmark(state, { key, url }) {
+  if (key) return state.bookmarks.find(item => item.key === key) || null
+  if (url) {
+    const target = String(url).trim().toLowerCase()
+    return state.bookmarks.find(item => String(item.url || '').toLowerCase() === target) || null
+  }
+  return null
 }
 
 function createMcpServer(context, options = {}) {
@@ -450,10 +505,123 @@ function createMcpServer(context, options = {}) {
     title: '读取工作台状态', description: '读取项目工作台的打开文件、活动标签、历史、书签和滚动位置。', inputSchema: { projectId }, annotations: read
   }, ({ projectId }) => context.database.getWorkbench(projectId))
   registerTool(server, 'workbench_save', {
-    title: '保存工作台状态', description: '保存项目工作台状态，结构遵循 files/active/history/cursor/bookmarks/webHistory/scroll；webHistory 是当前项目的网页访问记录。', inputSchema: {
+    title: '保存工作台状态', description: '保存项目工作台状态，结构遵循 files/active/history/cursor/bookmarks/bookmarkFolders/webHistory/scroll；webHistory 是当前项目的网页访问记录。', inputSchema: {
       projectId, state: z.record(z.string(), z.any())
     }, annotations: write
   }, ({ projectId, state }) => context.database.saveWorkbench(projectId, state))
+
+  registerTool(server, 'bookmark_list', {
+    title: '列出书签', description: '列出项目工作台的网页书签、书签文件夹以及每个书签所属文件夹。书签与从 Chrome/Edge 导入的书签合并保存在同一空间。', inputSchema: { projectId }, annotations: read
+  }, ({ projectId }) => {
+    const state = context.database.getWorkbench(projectId)
+    return bookmarkView({ ...state, projectId })
+  })
+  registerTool(server, 'bookmark_save', {
+    title: '新建或修改书签', description: '新建书签（传 url），或修改已有书签的名称/网址/所属文件夹（传 key 或 url 定位）。folderId 传空字符串 "" 表示移出文件夹放到书签栏根级；传文件夹名也可定位（见 bookmark_list）。', inputSchema: {
+      projectId,
+      key: z.string().min(1).max(600).describe('书签 key（bookmark_list 返回），修改已有书签时可传').optional(),
+      url: z.string().url().describe('书签网址 http/https').optional(),
+      name: z.string().min(1).max(300).describe('书签名称').optional(),
+      folderId: z.string().max(80).describe('文件夹 ID 或名称；空字符串表示根级').optional()
+    }, annotations: write
+  }, ({ projectId, key, url, name, folderId }) => {
+    const state = context.database.getWorkbench(projectId)
+    const folders = state.bookmarkFolders || []
+    const resolveFolder = value => {
+      if (value === undefined) return undefined
+      const text = String(value || '').trim()
+      if (!text) return ''
+      const match = folders.find(folder => folder.id === text || folder.name === text)
+      if (!match) throw new Error(`找不到书签文件夹：${text}（可用 bookmark_list 查看）`)
+      return match.id
+    }
+    const nextFolder = resolveFolder(folderId)
+    const existing = findBookmark(state, { key, url: key ? '' : url })
+    if (existing) {
+      const next = { ...existing }
+      if (name !== undefined) next.name = String(name).trim().slice(0, 300)
+      if (url !== undefined) {
+        if (existing.type !== 'web') throw new Error('只有网页书签可以修改网址')
+        next.url = normalizeBookmarkUrl(url)
+      }
+      if (nextFolder !== undefined) next.folderId = nextFolder
+      state.bookmarks = state.bookmarks.map(item => (item.key === existing.key ? next : item))
+      const saved = saveBookmarks(context, projectId, state)
+      return { created: false, updated: true, bookmark: bookmarkView({ ...saved, projectId }).bookmarks.find(item => item.key === existing.key) }
+    }
+    if (!url) throw new Error('新建书签需要提供 url')
+    const normalizedUrl = normalizeBookmarkUrl(url)
+    if (state.bookmarks.length >= BOOKMARK_LIMIT) throw new Error(`书签数量已达上限 ${BOOKMARK_LIMIT}`)
+    const parsedHost = new URL(normalizedUrl).hostname.replace(/^www\./, '')
+    const bookmark = {
+      type: 'web',
+      key: `web:${randomUUID()}`,
+      name: String(name || parsedHost || normalizedUrl).trim().slice(0, 300),
+      kind: 'web',
+      url: normalizedUrl,
+      ...(nextFolder ? { folderId: nextFolder } : {})
+    }
+    state.bookmarks = [...state.bookmarks, bookmark]
+    const saved = saveBookmarks(context, projectId, state)
+    return { created: true, updated: false, bookmark: bookmarkView({ ...saved, projectId }).bookmarks.find(item => item.key === bookmark.key) }
+  })
+  registerTool(server, 'bookmark_delete', {
+    title: '删除书签', description: '按 key 或 url 删除一个书签；不会删除文件夹。', inputSchema: {
+      projectId,
+      key: z.string().min(1).max(600).optional(),
+      url: z.string().min(1).max(2000).optional()
+    }, annotations: destructive
+  }, ({ projectId, key, url }) => {
+    if (!key && !url) throw new Error('请提供要删除书签的 key 或 url')
+    const state = context.database.getWorkbench(projectId)
+    const target = findBookmark(state, { key, url })
+    if (!target) throw new Error('找不到这个书签')
+    state.bookmarks = state.bookmarks.filter(item => item.key !== target.key)
+    saveBookmarks(context, projectId, state)
+    return { deleted: true, bookmark: { key: target.key, name: target.name || '', url: target.url || '' } }
+  })
+  registerTool(server, 'bookmark_folder', {
+    title: '管理书签文件夹', description: '列出、新建、重命名或删除书签文件夹。删除文件夹时，其中的书签会移动到书签栏根级而不会删除。', inputSchema: {
+      projectId,
+      action: z.enum(['list', 'create', 'rename', 'delete']),
+      name: z.string().min(1).max(120).optional(),
+      folderId: z.string().min(1).max(80).describe('文件夹 ID（bookmark_list 返回）或名称').optional()
+    }, annotations: write
+  }, ({ projectId, action, name, folderId }) => {
+    const state = context.database.getWorkbench(projectId)
+    const folders = [...(state.bookmarkFolders || [])]
+    if (action === 'list') return bookmarkView({ ...state, projectId }).folders
+    if (action === 'create') {
+      const folderName = String(name || '').trim().slice(0, 120)
+      if (!folderName) throw new Error('请提供文件夹名称 name')
+      if (folders.length >= BOOKMARK_FOLDER_LIMIT) throw new Error(`书签文件夹数量已达上限 ${BOOKMARK_FOLDER_LIMIT}`)
+      const duplicate = folders.find(folder => folder.name === folderName)
+      if (duplicate) return { created: false, folder: duplicate }
+      const folder = { id: `bmf:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 7)}`, name: folderName }
+      state.bookmarkFolders = [...folders, folder]
+      saveBookmarks(context, projectId, state)
+      return { created: true, folder }
+    }
+    if (!folderId) throw new Error('请提供文件夹 folderId 或名称')
+    const text = String(folderId).trim()
+    const target = folders.find(folder => folder.id === text || folder.name === text)
+    if (!target) throw new Error(`找不到书签文件夹：${text}`)
+    if (action === 'rename') {
+      const folderName = String(name || '').trim().slice(0, 120)
+      if (!folderName) throw new Error('请提供新名称 name')
+      state.bookmarkFolders = folders.map(folder => (folder.id === target.id ? { ...folder, name: folderName } : folder))
+      saveBookmarks(context, projectId, state)
+      return { renamed: true, folder: { id: target.id, name: folderName } }
+    }
+    state.bookmarkFolders = folders.filter(folder => folder.id !== target.id)
+    state.bookmarks = state.bookmarks.map(item => {
+      if (item.folderId !== target.id) return item
+      const { folderId: _removed, ...rest } = item
+      return rest
+    })
+    saveBookmarks(context, projectId, state)
+    return { deleted: true, folderId: target.id, name: target.name }
+  })
 
   registerTool(server, 'literature_collections', {
     title: '管理文献分类', description: '列出、新建、删除或恢复文献分类（软删除）。', inputSchema: {

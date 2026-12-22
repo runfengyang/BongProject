@@ -69,7 +69,37 @@ function normalizeFile(file) {
 function normalizeState(input = {}) {
   const files = (Array.isArray(input.files) ? input.files : []).map(normalizeFile).filter(Boolean).slice(0, MAX_WORKBENCH_FILES)
   const keys = new Set(files.map(file => file.key))
-  const bookmarks = (Array.isArray(input.bookmarks) ? input.bookmarks : []).map(normalizeFile).filter(Boolean).slice(0, 60)
+  const rawFolders = (Array.isArray(input.bookmarkFolders) ? input.bookmarkFolders : [])
+    .map(folder => ({
+      id: String(folder?.id || '').trim().slice(0, 80),
+      name: String(folder?.name || '').trim().slice(0, 120),
+      parentId: String(folder?.parentId || '').trim().slice(0, 80)
+    }))
+    .filter(folder => folder.id && folder.name)
+    .filter((folder, index, list) => list.findIndex(item => item.id === folder.id) === index)
+    .slice(0, 80)
+  const folderIds = new Set(rawFolders.map(folder => folder.id))
+  const parentOf = new Map(rawFolders.map(folder => [folder.id, folder.parentId]))
+  const bookmarkFolders = rawFolders.map(folder => {
+    const direct = folderIds.has(folder.parentId) && folder.parentId !== folder.id ? folder.parentId : ''
+    if (!direct) return { id: folder.id, name: folder.name }
+    let cursor = direct
+    let steps = 0
+    while (cursor && steps < rawFolders.length + 1) {
+      if (cursor === folder.id) return { id: folder.id, name: folder.name }
+      cursor = folderIds.has(parentOf.get(cursor)) ? parentOf.get(cursor) : ''
+      steps += 1
+    }
+    return { id: folder.id, name: folder.name, parentId: direct }
+  })
+  const bookmarks = (Array.isArray(input.bookmarks) ? input.bookmarks : []).map(item => {
+    const normalized = normalizeFile(item)
+    if (!normalized) return null
+    const folderId = String(item?.folderId || '')
+    return folderIds.has(folderId) ? { ...normalized, folderId } : normalized
+  }).filter(Boolean).slice(0, 600)
+  const importedChromeUrls = (Array.isArray(input.importedChromeUrls) ? input.importedChromeUrls : [])
+    .map(item => String(item || '').slice(0, 2000)).filter(Boolean).slice(0, 6000)
   const active = keys.has(String(input.active || '')) ? String(input.active) : (files[0]?.key || '')
   let history = Array.isArray(input.history) ? input.history.map(String).filter(key => keys.has(key)) : []
   history = history.filter((key, index) => index === 0 || key !== history[index - 1])
@@ -87,7 +117,7 @@ function normalizeState(input = {}) {
     }
   }
   const webHistory = normalizeWebHistory(input.webHistory)
-  return { files, active, history, cursor, bookmarks, webHistory, scroll }
+  return { files, active, history, cursor, bookmarks, bookmarkFolders, importedChromeUrls, webHistory, scroll }
 }
 
 function blankFile() {
@@ -212,6 +242,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
         history: [...current.history],
         cursor: current.cursor,
         bookmarks: current.bookmarks.map(file => ({ ...file })),
+        bookmarkFolders: (current.bookmarkFolders || []).map(folder => ({ ...folder })),
+        importedChromeUrls: [...(current.importedChromeUrls || [])],
         webHistory: current.webHistory.map(entry => ({ ...entry })),
         scroll: { ...current.scroll }
       })
@@ -354,6 +386,229 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     scheduleSave(projectId)
   }
 
+  function renameBookmark(projectId, key, name) {
+    const current = states.value[projectId]
+    const nextName = String(name || '').trim().slice(0, 300)
+    if (!current || !key || !nextName) return false
+    const index = current.bookmarks.findIndex(item => item.key === key)
+    if (index < 0) return false
+    if (current.bookmarks[index].name === nextName) return true
+    current.bookmarks = current.bookmarks.map((item, i) => (i === index ? { ...item, name: nextName } : item))
+    scheduleSave(projectId)
+    return true
+  }
+
+  function removeBookmark(projectId, key) {
+    const current = states.value[projectId]
+    if (!current || !key) return false
+    const next = current.bookmarks.filter(item => item.key !== key)
+    if (next.length === current.bookmarks.length) return false
+    current.bookmarks = next
+    scheduleSave(projectId)
+    return true
+  }
+
+  function createBookmarkFolder(projectId, name, parentId = '') {
+    const current = states.value[projectId]
+    const nextName = String(name || '').trim().slice(0, 120)
+    if (!current || !nextName) return ''
+    current.bookmarkFolders = current.bookmarkFolders || []
+    if (current.bookmarkFolders.length >= 80) return ''
+    const parent = current.bookmarkFolders.some(folder => folder.id === parentId) ? parentId : ''
+    const id = `bmf:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 7)}`
+    current.bookmarkFolders = [...current.bookmarkFolders, parent ? { id, name: nextName, parentId: parent } : { id, name: nextName }]
+    scheduleSave(projectId)
+    return id
+  }
+
+  function bookmarkFolderDescendants(folders, id) {
+    const out = new Set([id])
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const folder of folders) {
+        if (folder.parentId && out.has(folder.parentId) && !out.has(folder.id)) { out.add(folder.id); changed = true }
+      }
+    }
+    return out
+  }
+
+  function moveBookmarkFolder(projectId, id, parentId = '') {
+    const current = states.value[projectId]
+    if (!current || !id) return false
+    const folders = current.bookmarkFolders || []
+    const target = folders.find(folder => folder.id === id)
+    if (!target) return false
+    const nextParent = parentId && !bookmarkFolderDescendants(folders, id).has(parentId) && folders.some(folder => folder.id === parentId) ? parentId : ''
+    if ((target.parentId || '') === nextParent) return true
+    current.bookmarkFolders = folders.map(folder => {
+      if (folder.id !== id) return folder
+      if (!nextParent) { const { parentId: _removed, ...rest } = folder; return rest }
+      return { ...folder, parentId: nextParent }
+    })
+    scheduleSave(projectId)
+    return true
+  }
+
+  function renameBookmarkFolder(projectId, id, name) {
+    const current = states.value[projectId]
+    const nextName = String(name || '').trim().slice(0, 120)
+    if (!current || !id || !nextName) return false
+    const folders = current.bookmarkFolders || []
+    const index = folders.findIndex(folder => folder.id === id)
+    if (index < 0) return false
+    if (folders[index].name === nextName) return true
+    current.bookmarkFolders = folders.map((folder, i) => (i === index ? { ...folder, name: nextName } : folder))
+    scheduleSave(projectId)
+    return true
+  }
+
+  function removeBookmarkFolder(projectId, id) {
+    const current = states.value[projectId]
+    if (!current || !id) return false
+    const folders = current.bookmarkFolders || []
+    const target = folders.find(folder => folder.id === id)
+    if (!target) return false
+    const fallback = target.parentId && folders.some(folder => folder.id === target.parentId) ? target.parentId : ''
+    current.bookmarkFolders = folders
+      .filter(folder => folder.id !== id)
+      .map(folder => {
+        if (folder.parentId !== id) return folder
+        if (!fallback) { const { parentId: _removed, ...rest } = folder; return rest }
+        return { ...folder, parentId: fallback }
+      })
+    current.bookmarks = current.bookmarks.map(item => {
+      if (item.folderId !== id) return item
+      if (!fallback) { const { folderId: _removed, ...rest } = item; return rest }
+      return { ...item, folderId: fallback }
+    })
+    scheduleSave(projectId)
+    return true
+  }
+
+  function moveBookmark(projectId, key, folderId) {
+    const current = states.value[projectId]
+    if (!current || !key) return false
+    const folders = current.bookmarkFolders || []
+    const nextFolder = folders.some(folder => folder.id === folderId) ? folderId : ''
+    const index = current.bookmarks.findIndex(item => item.key === key)
+    if (index < 0) return false
+    if ((current.bookmarks[index].folderId || '') === nextFolder) return true
+    current.bookmarks = current.bookmarks.map((item, i) => {
+      if (i !== index) return item
+      if (!nextFolder) {
+        const { folderId, ...rest } = item
+        return rest
+      }
+      return { ...item, folderId: nextFolder }
+    })
+    scheduleSave(projectId)
+    return true
+  }
+
+  function placeBookmark(projectId, key, folderId, targetKey = '', side = 'before') {
+    const current = states.value[projectId]
+    if (!current || !key) return false
+    const folders = current.bookmarkFolders || []
+    const targetFolder = folders.some(folder => folder.id === folderId) ? folderId : ''
+    const index = current.bookmarks.findIndex(item => item.key === key)
+    if (index < 0) return false
+    const moving = current.bookmarks[index]
+    const rest = current.bookmarks.filter(item => item.key !== key)
+    const placed = targetFolder ? { ...moving, folderId: targetFolder } : (({ folderId: _removed, ...other }) => other)(moving)
+    if (!targetKey || targetKey === key) { rest.push(placed); current.bookmarks = rest; scheduleSave(projectId); return true }
+    const targetIndex = rest.findIndex(item => item.key === targetKey)
+    if (targetIndex < 0) { rest.push(placed); current.bookmarks = rest; scheduleSave(projectId); return true }
+    const insertAt = side === 'after' ? targetIndex + 1 : targetIndex
+    rest.splice(insertAt, 0, placed)
+    current.bookmarks = rest
+    scheduleSave(projectId)
+    return true
+  }
+
+  function reorderBookmarks(projectId, folderId, keys) {
+    const current = states.value[projectId]
+    if (!current || !Array.isArray(keys) || !keys.length) return false
+    const folders = current.bookmarkFolders || []
+    const targetFolder = folders.some(folder => folder.id === folderId) ? folderId : ''
+    const byKey = new Map(current.bookmarks.map(item => [item.key, item]))
+    const inFolder = item => {
+      const value = folders.some(folder => folder.id === item.folderId) ? item.folderId : ''
+      return value === targetFolder
+    }
+    const ordered = keys.map(key => byKey.get(key)).filter(item => item && inFolder(item))
+    if (ordered.length !== keys.length) return false
+    const slots = []
+    current.bookmarks.forEach((item, index) => { if (keys.includes(item.key)) slots.push(index) })
+    if (slots.length !== ordered.length) return false
+    const next = [...current.bookmarks]
+    slots.forEach((slot, index) => { next[slot] = ordered[index] })
+    if (next.every((item, index) => item === current.bookmarks[index])) return true
+    current.bookmarks = next
+    scheduleSave(projectId)
+    return true
+  }
+
+  function importChromeBookmarks(projectId, items) {
+    const current = states.value[projectId]
+    if (!current || !Array.isArray(items) || !items.length) return 0
+    const seen = new Set(current.importedChromeUrls || [])
+    const knownUrls = new Set(current.bookmarks.filter(item => item.type === 'web').map(item => String(item.url || '').toLowerCase()))
+    const folders = [...(current.bookmarkFolders || [])]
+    const additions = []
+    let imported = 0
+    const ROOT_LABEL = /^(?:chrome|edge)?\s*[·•-]?\s*(书签栏|其他书签|移动设备书签|收藏夹栏|其他收藏夹|移动设备收藏夹)$/i
+    for (const item of items) {
+      const rawUrl = String(item?.url || '').trim()
+      if (!rawUrl) continue
+      const normalized = normalizeFile({ type: 'web', url: rawUrl, name: item?.name || '' })
+      if (!normalized) continue
+      const urlKey = normalized.url.toLowerCase()
+      if (seen.has(urlKey) || knownUrls.has(urlKey)) continue
+      seen.add(urlKey)
+      const parts = String(item?.folder || '').split(' / ').map(part => part.trim()).filter(Boolean)
+      while (parts.length && ROOT_LABEL.test(parts[0])) parts.shift()
+      let folderId = ''
+      if (parts.length) {
+        let parentId = ''
+        for (const rawPart of parts) {
+          const part = rawPart.slice(0, 120)
+          if (!part) continue
+          const existingFolder = folders.find(folder => folder.name === part && (folder.parentId || '') === parentId)
+          if (existingFolder) { folderId = existingFolder.id; parentId = folderId; continue }
+          if (folders.length >= 80) break
+          const nextId = `bmf:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 7)}`
+          folders.push(parentId ? { id: nextId, name: part, parentId } : { id: nextId, name: part })
+          folderId = nextId
+          parentId = nextId
+        }
+      }
+      additions.push(folderId ? { ...normalized, folderId } : normalized)
+      knownUrls.add(urlKey)
+      imported += 1
+    }
+    if (!imported) return 0
+    current.bookmarkFolders = folders
+    current.bookmarks = [...current.bookmarks, ...additions].slice(0, 600)
+    current.importedChromeUrls = [...seen].slice(0, 6000)
+    scheduleSave(projectId)
+    return imported
+  }
+
+  async function refreshBookmarks(projectId) {
+    const current = states.value[projectId]
+    if (!current || timers.has(projectId)) return
+    let saved = null
+    try { saved = await window.electronAPI.getWorkbench(projectId) } catch { return }
+    if (!saved) return
+    const next = normalizeState(saved)
+    const signature = value => JSON.stringify([value.bookmarks || [], value.bookmarkFolders || [], value.importedChromeUrls || []])
+    if (signature(next) === signature(current)) return
+    current.bookmarks = next.bookmarks
+    current.bookmarkFolders = next.bookmarkFolders
+    current.importedChromeUrls = next.importedChromeUrls
+  }
+
   function setScroll(projectId, key, value, scope = 'main') {
     const target = targetState(projectId, scope)
     if (!target) return
@@ -406,5 +661,5 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     return open(projectId, blankFile(), scope)
   }
 
-  return { states, cloneStates, ensure, ensureClone, state, viewState, open, openWeb, updateWeb, recordWebHistory, clearWebHistory, newTab, activate, move, reorder, close, closeAll, back, forward, toggleBookmark, setScroll, saveNow }
+  return { states, cloneStates, ensure, ensureClone, state, viewState, open, openWeb, updateWeb, recordWebHistory, clearWebHistory, newTab, activate, move, reorder, close, closeAll, back, forward, toggleBookmark, renameBookmark, removeBookmark, reorderBookmarks, placeBookmark, createBookmarkFolder, renameBookmarkFolder, removeBookmarkFolder, moveBookmark, moveBookmarkFolder, importChromeBookmarks, refreshBookmarks, setScroll, saveNow }
 })

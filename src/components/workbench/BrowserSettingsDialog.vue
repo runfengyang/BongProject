@@ -199,7 +199,7 @@ defineExpose({ show, hide })
         </div>
 
         <div v-else-if="tab === 'chrome'" class="bs-panel">
-          <p class="bs-lead">导入 Google Chrome 或 Microsoft Edge 的收藏夹和部分浏览器设置，单向同步到 BongProject（浏览器里的改动会自动更新，本应用不会写回浏览器）。</p>
+          <p class="bs-lead">导入 Google Chrome 或 Microsoft Edge 的收藏夹和部分浏览器设置，单向导入到 BongProject（不会自动同步，需要更新时点「立即同步」；本应用不会写回浏览器）。</p>
           <div class="bs-browsers" role="tablist" aria-label="选择浏览器">
             <button
               v-for="item in browsers"
@@ -242,7 +242,7 @@ defineExpose({ show, hide })
               <button v-if="chromeState.profileDir" type="button" class="bm-btn bm-btn-ghost" :disabled="importing" @click="clearChrome">清除导入</button>
             </div>
             <p v-if="chromeState.profileDir" class="bs-status">
-              正在单向同步「{{ chromeState.profile }}」· {{ bookmarkCount }} 个收藏<span v-if="chromeState.syncedAt"> · 上次同步 {{ new Date(chromeState.syncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}</span>
+              「{{ chromeState.profile }}」· {{ bookmarkCount }} 个收藏<span v-if="chromeState.syncedAt"> · 上次同步 {{ new Date(chromeState.syncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}</span>
             </p>
             <p class="bs-hint">密码、Cookie 和浏览器扩展不会被导入：浏览器对它们做了系统级加密，Electron 内嵌浏览器也无法运行 Chrome 扩展。</p>
           </template>

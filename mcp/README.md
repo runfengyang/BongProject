@@ -91,6 +91,7 @@ BONG_PDF_OCR_MODELS
 | 来源 | `source_list` `source_add` `source_reconnect` `source_unlink` `source_refresh` `source_check` |
 | 资产 | `asset_list` `asset_transfer` `asset_rename` `asset_compress` `asset_trash` `asset_undo` `asset_restore` `asset_pull` `asset_resolve_path` |
 | 文件与工作台 | `file_resolve` `file_read` `file_write` `file_action` `open_external` `workbench_get` `workbench_save` |
+| 书签 | `bookmark_list` `bookmark_save` `bookmark_delete` `bookmark_folder` |
 | 顶刊检索 | `paper_search` `paper_get` `paper_library_stats` `paper_save_to_project` |
 | 文献 | `literature_collections` `literature_list` `literature_get` `literature_save` `literature_delete` `literature_restore` `literature_import_bib` `literature_import_pdf` `literature_attach` `literature_resolve_attachment` |
 | 便签 | `note_list` `note_get` `note_save` `note_delete` `note_restore` `note_categories` |
@@ -100,6 +101,8 @@ BONG_PDF_OCR_MODELS
 `pdf_open_editor` 接收 `projectId` 和 PDF 文件引用（`ref`），通过 BongProject 桌面应用的本地桥接在窗口内嵌的 Darkline 编辑器中打开该 PDF，AI 在后台调用后会弹出应用内编辑界面，由用户交互编辑并保存（保存时询问覆盖原文件或另存为副本）。应用未运行时返回错误，不会排队。
 
 `open_external` 接收 `url` 和可选 `projectId`。HTTP(S) 链接优先进入指定项目或当前项目的工作台，返回 `target: "workbench"`；应用未运行、没有当前项目或本机桥接不可用时回退到 Google Chrome／系统默认浏览器，返回 `target: "external"`。请求不会排队，`mailto:` 始终交给系统。网页标签和收藏按项目隔离，Cookie/缓存使用工作台自己的共享浏览器会话，不读取系统 Chrome 配置。
+
+书签工具操作项目工作台的书签栏（与从 Chrome/Edge 增量导入的书签合并保存在同一空间）：`bookmark_list` 列出书签和文件夹（含所属文件夹），`bookmark_save` 按 `url` 新建或按 `key`/`url` 修改名称、网址、所属文件夹（`folderId` 支持文件夹 ID 或名称，空字符串表示根级），`bookmark_delete` 按 `key` 或 `url` 删除书签，`bookmark_folder` 管理文件夹（`list`/`create`/`rename`/`delete`，删除文件夹时其中书签移到根级）。桌面应用运行时修改后书签栏会自动刷新。
 
 文件工具统一使用工作台引用：
 

@@ -498,7 +498,9 @@ class DatabaseService {
       ['cursor', 'INTEGER NOT NULL DEFAULT -1'],
       ['bookmarks_json', "TEXT NOT NULL DEFAULT '[]'"],
       ['web_history_json', "TEXT NOT NULL DEFAULT '[]'"],
-      ['scroll_json', "TEXT NOT NULL DEFAULT '{}'"]
+      ['scroll_json', "TEXT NOT NULL DEFAULT '{}'"],
+      ['bookmark_folders_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['bookmark_layout_json', "TEXT NOT NULL DEFAULT '{}'"]
     ]) {
       if (!workbenchColumns.has(name)) this.db.exec(`ALTER TABLE project_workspaces ADD COLUMN ${name} ${definition}`)
     }
@@ -535,7 +537,7 @@ class DatabaseService {
 
   getWorkbench(projectId) {
     this.getProject(projectId)
-    const row = this.db.prepare(`SELECT files_json, active_key, history_json, cursor, bookmarks_json, web_history_json, scroll_json
+    const row = this.db.prepare(`SELECT files_json, active_key, history_json, cursor, bookmarks_json, bookmark_folders_json, bookmark_layout_json, web_history_json, scroll_json
       FROM project_workspaces WHERE project_id = ?`).get(projectId)
     if (!row) return this.normalizeWorkbenchState({})
     const parse = (value, fallback) => { try { return JSON.parse(value) } catch { return fallback } }
@@ -545,6 +547,8 @@ class DatabaseService {
       history: parse(row.history_json, []),
       cursor: row.cursor,
       bookmarks: parse(row.bookmarks_json, []),
+      bookmarkFolders: parse(row.bookmark_folders_json, []),
+      importedChromeUrls: parse(row.bookmark_layout_json, {})?.importedUrls || [],
       webHistory: parse(row.web_history_json, []),
       scroll: parse(row.scroll_json, {})
     })
@@ -584,7 +588,39 @@ class DatabaseService {
   normalizeWorkbenchState(input = {}) {
     const files = this.normalizeWorkbenchFiles(input.files)
     const openKeys = new Set(files.map(file => file.key))
-    const bookmarks = this.normalizeWorkbenchFiles(input.bookmarks, 60)
+    const rawFolders = (Array.isArray(input.bookmarkFolders) ? input.bookmarkFolders : [])
+      .map(folder => ({
+        id: String(folder?.id || '').trim().slice(0, 80),
+        name: String(folder?.name || '').trim().slice(0, 120),
+        parentId: String(folder?.parentId || '').trim().slice(0, 80)
+      }))
+      .filter(folder => folder.id && folder.name)
+      .filter((folder, index, list) => list.findIndex(item => item.id === folder.id) === index)
+      .slice(0, 80)
+    const folderIds = new Set(rawFolders.map(folder => folder.id))
+    const parentIds = new Map(rawFolders.map(folder => [folder.id, folder.parentId]))
+    const bookmarkFolders = rawFolders.map(folder => {
+      const direct = folderIds.has(folder.parentId) && folder.parentId !== folder.id ? folder.parentId : ''
+      if (!direct) return { id: folder.id, name: folder.name }
+      let cursor = direct
+      let steps = 0
+      while (cursor && steps < rawFolders.length + 1) {
+        if (cursor === folder.id) return { id: folder.id, name: folder.name }
+        cursor = folderIds.has(parentIds.get(cursor)) ? parentIds.get(cursor) : ''
+        steps += 1
+      }
+      return { id: folder.id, name: folder.name, parentId: direct }
+    })
+    const folderByKey = new Map()
+    for (const item of Array.isArray(input.bookmarks) ? input.bookmarks : []) {
+      const key = String(item?.key || '')
+      const folderId = String(item?.folderId || '')
+      if (key && folderIds.has(folderId)) folderByKey.set(key, folderId)
+    }
+    const bookmarks = this.normalizeWorkbenchFiles(input.bookmarks, 600)
+      .map(item => (folderByKey.has(item.key) ? { ...item, folderId: folderByKey.get(item.key) } : item))
+    const importedChromeUrls = (Array.isArray(input.importedChromeUrls) ? input.importedChromeUrls : [])
+      .map(item => String(item || '').slice(0, 2000)).filter(Boolean).slice(0, 6000)
     const webHistory = normalizeWorkbenchHistory(input.webHistory)
     const active = openKeys.has(String(input.active || '')) ? String(input.active) : (files[0]?.key || '')
     let history = Array.isArray(input.history)
@@ -604,21 +640,23 @@ class DatabaseService {
         if (openKeys.has(key) && Number.isFinite(Number(value))) scroll[key] = Math.max(0, Number(value))
       }
     }
-    return { files, active, history, cursor, bookmarks, webHistory, scroll }
+    return { files, active, history, cursor, bookmarks, bookmarkFolders, importedChromeUrls, webHistory, scroll }
   }
 
   saveWorkbench(projectId, input) {
     this.getProject(projectId)
     const state = this.normalizeWorkbenchState(input)
     const now = Date.now()
+    const bookmarkLayout = { importedUrls: state.importedChromeUrls }
     this.db.prepare(`INSERT INTO project_workspaces
-      (project_id, files_json, layout_json, active_key, history_json, cursor, bookmarks_json, web_history_json, scroll_json, updated_at)
-      VALUES (?, ?, '{}', ?, ?, ?, ?, ?, ?, ?)
+      (project_id, files_json, layout_json, active_key, history_json, cursor, bookmarks_json, bookmark_folders_json, bookmark_layout_json, web_history_json, scroll_json, updated_at)
+      VALUES (?, ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(project_id) DO UPDATE SET
         files_json = excluded.files_json, active_key = excluded.active_key, history_json = excluded.history_json,
-        cursor = excluded.cursor, bookmarks_json = excluded.bookmarks_json, web_history_json = excluded.web_history_json,
-        scroll_json = excluded.scroll_json, updated_at = excluded.updated_at`)
-      .run(projectId, JSON.stringify(state.files), state.active, JSON.stringify(state.history), state.cursor, JSON.stringify(state.bookmarks), JSON.stringify(state.webHistory), JSON.stringify(state.scroll), now)
+        cursor = excluded.cursor, bookmarks_json = excluded.bookmarks_json, bookmark_folders_json = excluded.bookmark_folders_json,
+        bookmark_layout_json = excluded.bookmark_layout_json,
+        web_history_json = excluded.web_history_json, scroll_json = excluded.scroll_json, updated_at = excluded.updated_at`)
+      .run(projectId, JSON.stringify(state.files), state.active, JSON.stringify(state.history), state.cursor, JSON.stringify(state.bookmarks), JSON.stringify(state.bookmarkFolders), JSON.stringify(bookmarkLayout), JSON.stringify(state.webHistory), JSON.stringify(state.scroll), now)
     return state
   }
 

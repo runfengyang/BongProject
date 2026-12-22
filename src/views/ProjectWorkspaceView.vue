@@ -14,6 +14,7 @@ import { onLiveChange } from '../utils/live-sync.mjs'
 import { useTabsStore } from '../stores/tab-store'
 import { useWorkbenchStore } from '../stores/workbench-store'
 
+const isMacPlatform = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')
 const props = defineProps({ projectId: { type: Number, required: true }, section: { type: String, default: 'assets' } })
 const api = window.electronAPI
 const tabs = useTabsStore()
@@ -572,7 +573,7 @@ onBeforeUnmount(() => {
           <RouterLink v-for="item in SECTIONS" :key="item.id" :ref="el => setRailLink(el, item.id)" :to="{ name: 'Project', params: { id: projectId, section: item.id } }" class="bp-rail-link" :class="{ active: section === item.id }" :data-label="item.label" :aria-label="item.label" :aria-current="section === item.id ? 'page' : undefined" draggable="false" @dragstart.prevent @pointerdown="startRailDrag(item.id, $event)" @contextmenu.prevent="openRailMenu(item, $event)">
             <RailIcon :name="item.id" />
           </RouterLink>
-          <button type="button" class="bp-rail-shot" title="截图 · 捕获区域（右键更多）" aria-label="截图 · 捕获区域" @click="startScreenshot()" @contextmenu.prevent.stop="openShotMenu">
+          <button type="button" class="bp-rail-shot" :title="`截图 · 捕获区域（${isMacPlatform ? '⌘⇧X' : 'Ctrl+Shift+X'}，右键更多）`" aria-label="截图 · 捕获区域" @click="startScreenshot()" @contextmenu.prevent.stop="openShotMenu">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M6.6 3.5v12.9a1 1 0 0 0 1 1h12.9"/>
               <path d="M3.5 6.6h12.9a1 1 0 0 1 1 1v12.9"/>

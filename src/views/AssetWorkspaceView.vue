@@ -59,6 +59,11 @@ const searchOpen = ref(false)
 const searchInputEl = ref(null)
 const tabs = ref([])
 const folderTabsEl = ref(null)
+const truncatedTabId = ref('')
+function onTabPointerEnter(tab, event) {
+  const title = event?.currentTarget?.querySelector?.('.bp-finder-tab-title')
+  truncatedTabId.value = title && title.scrollWidth > title.clientWidth + 1 ? tab.id : ''
+}
 let folderTabDrag = null
 const activeTabId = ref('')
 let tabSeq = 0
@@ -3723,24 +3728,24 @@ onBeforeUnmount(() => {
         <div class="bp-finder-content">
           <header class="bp-finder-tabbar" :class="{ 'is-drop-target': tabbarDropActive }" @dragover="onTabbarDragOver" @dragleave="onTabbarDragLeave" @drop="onTabbarDrop">
             <div class="bp-finder-nav">
-              <button type="button" class="bp-finder-tool" title="返回上一个位置 (⌘[)" aria-label="返回上一个位置" :disabled="!navigationHistory.length" @click="goBack"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m14.5 5-7 7 7 7"/></svg></button>
-              <button type="button" class="bp-finder-tool" title="前进 (⌘])" aria-label="前进" :disabled="!forwardHistory.length" @click="goForward"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9.5 5 7 7-7 7"/></svg></button>
-              <button type="button" class="bp-finder-tool" title="返回上一级 (⌘↑)" aria-label="返回上一级" :disabled="(!sourceId && !localPath) || localPath === '/' || filtering" @click="goUp"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 14.5 7-7 7 7"/></svg></button>
+              <button type="button" class="bp-finder-tool" data-tip="返回上一个位置 (⌘[)" aria-label="返回上一个位置" :disabled="!navigationHistory.length" @click="goBack"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m14.5 5-7 7 7 7"/></svg></button>
+              <button type="button" class="bp-finder-tool" data-tip="前进 (⌘])" aria-label="前进" :disabled="!forwardHistory.length" @click="goForward"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m9.5 5 7 7-7 7"/></svg></button>
+              <button type="button" class="bp-finder-tool" data-tip="返回上一级 (⌘↑)" aria-label="返回上一级" :disabled="(!sourceId && !localPath) || localPath === '/' || filtering" @click="goUp"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m5 14.5 7-7 7 7"/></svg></button>
             </div>
             <div ref="folderTabsEl" class="bp-finder-tabs" role="tablist" aria-label="文件夹标签">
-              <div v-for="tab in tabs" :key="tab.id" class="bp-finder-tab" :class="{ active: tab.id === activeTabId, 'is-copy-target': tabDropId === tab.id }" role="tab" :aria-selected="tab.id === activeTabId" :title="tabTitle(tab)" :data-drag-key="tab.id" @click="activateTab(tab.id)" @dragover="onTabDragOver($event, tab)" @dragleave="onTabDragLeave($event, tab.id)" @drop="onTabDrop($event, tab)">
+              <div v-for="tab in tabs" :key="tab.id" class="bp-finder-tab" :class="{ active: tab.id === activeTabId, 'is-copy-target': tabDropId === tab.id, 'is-truncated': truncatedTabId === tab.id }" role="tab" :aria-selected="tab.id === activeTabId" :data-tip="truncatedTabId === tab.id ? tabTitle(tab) : undefined" :data-drag-key="tab.id" @click="activateTab(tab.id)" @pointerenter="onTabPointerEnter(tab, $event)" @dragover="onTabDragOver($event, tab)" @dragleave="onTabDragLeave($event, tab.id)" @drop="onTabDrop($event, tab)">
                 <span class="bp-finder-folder-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M1.6 3.9c0-.7.6-1.3 1.3-1.3h2.9l1.5 1.7h5.4c.7 0 1.3.6 1.3 1.3v6.1c0 .7-.6 1.3-1.3 1.3H2.9c-.7 0-1.3-.6-1.3-1.3Z"/></svg></span>
                 <span class="bp-finder-tab-title">{{ tabTitle(tab) }}</span>
                 <button type="button" class="bp-finder-tab-close" title="关闭标签" aria-label="关闭标签" @click.stop="closeTab(tab.id)">×</button>
               </div>
-              <button type="button" class="bp-finder-tab-add" title="新标签页（全部来源）" aria-label="新建标签页" :disabled="tabs.length >= 12" @click="openNewTab()">＋</button>
+              <button type="button" class="bp-finder-tab-add" data-tip="新标签页（全部来源）" aria-label="新建标签页" :disabled="tabs.length >= 12" @click="openNewTab()">＋</button>
             </div>
             <div class="bp-finder-icon-tools">
-              <button v-if="undoStack.length" type="button" class="bp-finder-tool" :title="`撤销 ${undoStack.at(-1).label}（⌘Z）`" :aria-label="`撤销 ${undoStack.at(-1).label}`" :disabled="!!busy" @click="undoLast"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a5 5 0 0 1 0 10h-2"/></svg></button>
-              <button v-if="!searchOpen" type="button" class="bp-finder-tool" title="搜索 / 筛选" aria-label="搜索" @click="toggleSearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg></button>
+              <button v-if="undoStack.length" type="button" class="bp-finder-tool" :data-tip="`撤销 ${undoStack.at(-1).label}（⌘Z）`" :aria-label="`撤销 ${undoStack.at(-1).label}`" :disabled="!!busy" @click="undoLast"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a5 5 0 0 1 0 10h-2"/></svg></button>
+              <button v-if="!searchOpen" type="button" class="bp-finder-tool" data-tip="搜索 / 筛选" aria-label="搜索" @click="toggleSearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg></button>
               <label v-else class="bp-finder-search bp-finder-search-inline"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><input ref="searchInputEl" v-model="query" type="search" :placeholder="`${localPath || sourceId ? '筛选当前文件夹' : '筛选全部来源'}：报告、baogao、ext: pdf、size:>1mb、dm:today`" title="支持：type: image/video/audio/document/archive/code；ext: pdf;docx；size: >10mb / 1mb..10mb / large；dm: today / 7d / 2026-11；file: / folder:；' 精确匹配；* 与 ? 通配；拼音全拼与首字母" aria-label="在当前文件夹内筛选文件名或路径，支持过滤语法与拼音" @keydown.esc.prevent="closeSearch"><button type="button" aria-label="关闭搜索" @click="closeSearch">×</button></label>
-              <button type="button" class="bp-finder-tool" :class="{ active: sideCollapsed }" :title="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-label="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-pressed="sideCollapsed" @click="toggleSidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path :d="sideCollapsed ? 'm13 9 3 3-3 3' : 'm16 9-3 3 3 3'"/></svg></button>
-              <button type="button" class="bp-finder-tool" :class="{ active: inspectorOpen && inspectorVisible }" title="显示或隐藏详情" aria-label="显示或隐藏详情" :aria-pressed="inspectorOpen && inspectorVisible" :disabled="!canInspect" @click="toggleInspector"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
+              <button type="button" class="bp-finder-tool" :class="{ active: sideCollapsed }" :data-tip="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-label="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-pressed="sideCollapsed" @click="toggleSidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path :d="sideCollapsed ? 'm13 9 3 3-3 3' : 'm16 9-3 3 3 3'"/></svg></button>
+              <button type="button" class="bp-finder-tool" :class="{ active: inspectorOpen && inspectorVisible }" data-tip="显示或隐藏详情" aria-label="显示或隐藏详情" :aria-pressed="inspectorOpen && inspectorVisible" :disabled="!canInspect" @click="toggleInspector"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></button>
             </div>
           </header>
 

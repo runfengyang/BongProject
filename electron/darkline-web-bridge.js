@@ -23,14 +23,26 @@
   } catch { /* ignore */ }
   window.__bongDarklineClient = { isDirty: () => dirty }
 
-  // 内嵌编辑器只服务当前这一个 PDF：视图顶部上移裁掉 Darkline 标签栏后，
-  // 用与工具栏同色的小块盖住左侧「边栏」开关。
+  // 内嵌编辑器只服务当前这一个 PDF：把 Darkline 自己的顶部标签栏（44px）整页上移裁掉，
+  // 改用 BongProject 弹窗的标题栏。上移在页面内完成，原生 WebContentsView 不再越出弹窗。
+  const CROP_TOP = 44
+  function installCropStyle() {
+    if (document.getElementById('bong-crop-style')) return
+    const style = document.createElement('style')
+    style.id = 'bong-crop-style'
+    style.textContent = `
+      body > canvas, body > div:has(> nav) { height: calc(100% + ${CROP_TOP}px) !important; transform: translateY(-${CROP_TOP}px) !important; }
+    `
+    ;(document.head || document.documentElement).appendChild(style)
+  }
+  installCropStyle()
+  // 用与工具栏同色的小块盖住左侧「边栏」开关（上移后位于顶部 8px）。
   function installMask() {
     if (!document.body || document.getElementById('bong-sidebar-mask')) return
     const style = document.createElement('style')
     style.id = 'bong-chrome-style'
     style.textContent = `
-      #bong-sidebar-mask { position: fixed; left: 8px; top: 52px; width: 36px; height: 39px; z-index: 2147483647; background: #ffffff; }
+      #bong-sidebar-mask { position: fixed; left: 8px; top: 8px; width: 36px; height: 39px; z-index: 2147483647; background: #ffffff; }
       @media (prefers-color-scheme: dark) { #bong-sidebar-mask { background: #161616; } }
     `
     document.head.append(style)
@@ -39,6 +51,7 @@
     mask.setAttribute('aria-hidden', 'true')
     document.body.append(mask)
   }
+  window.addEventListener('load', () => { try { window.dispatchEvent(new Event('resize')) } catch { /* ignore */ } })
   // 内嵌编辑器只打开当前这一个文件：拦截「打开 PDF」（文件选择框）和拖入其他文件。
   let initialDrop = false
   function guardOpen() {

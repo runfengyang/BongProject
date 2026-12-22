@@ -135,7 +135,7 @@ async function main() {
     service.open({ projectId: 1, ref: { type: 'asset', assetId: 1 }, filePath: original, bounds: { x: 0, y: 0, width: 1000, height: 640 } })
     const session = service.session
     service.setBounds({ x: 10, y: 20, width: 500, height: 400 })
-    assert.deepEqual(session.view.getBounds(), { x: 10, y: 20 - 44, width: 500, height: 400 + 44 })
+    assert.deepEqual(session.view.getBounds(), { x: 10, y: 20, width: 500, height: 400 })
     const chrome = await waitFor(() => session.contents.executeJavaScript(`(() => {
       if (!document.getElementById('bong-sidebar-mask')) return null
       const input = document.createElement('input')
@@ -151,12 +151,13 @@ async function main() {
       return {
         header: Boolean(document.getElementById('bong-editor-header')),
         mask: Boolean(document.getElementById('bong-sidebar-mask')),
+        crop: Boolean(document.getElementById('bong-crop-style')),
         notice: document.documentElement.classList.contains('notice'),
         fileClickBlocked: click.defaultPrevented,
         foreignDropBlocked: drop.defaultPrevented
       }
     })()`))
-    assert.deepEqual(chrome, { header: false, mask: true, notice: false, fileClickBlocked: true, foreignDropBlocked: true })
+    assert.deepEqual(chrome, { header: false, mask: true, crop: true, notice: false, fileClickBlocked: true, foreignDropBlocked: true })
     const titleAfter = await waitFor(async () => {
       const value = await session.contents.executeJavaScript('document.title')
       return /sample\.pdf/.test(value) ? value : ''

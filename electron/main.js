@@ -2,7 +2,7 @@ const path = require('node:path')
 const { pathToFileURL, fileURLToPath } = require('node:url')
 const fs = require('node:fs')
 const { randomUUID } = require('node:crypto')
-const { app, BrowserWindow, Menu, Tray, Notification, ipcMain, dialog, shell, clipboard, nativeImage, systemPreferences, screen } = require('electron')
+const { app, BrowserWindow, Menu, Tray, Notification, ipcMain, dialog, shell, clipboard, nativeImage, systemPreferences, screen, globalShortcut } = require('electron')
 const { DatabaseService, assetTypeLabel } = require('./services/database-service')
 const { BackupService } = require('./services/backup-service')
 const { AssetService } = require('./services/asset-service')
@@ -37,6 +37,7 @@ const { BrowserSettingsService } = require('./services/browser-settings-service'
 const { ChromeImportService, browserConfig, mergeImportStates } = require('./services/chrome-import-service')
 const { PaperWatchService } = require('./services/paper-watch-service')
 const { ScreenshotService } = require('./services/screenshot-service')
+const { PasswordService } = require('./services/password-service')
 const { editableContextMenuTemplate } = require('./services/edit-context-menu')
 const { listenForBrowserOpens, normalizeExternalUrl } = require('./services/browser-bridge-service')
 const { listenForPdfEditRequests } = require('./services/pdf-edit-bridge-service')
@@ -167,6 +168,8 @@ let activityService
 let quotaService
 let quotaSettings
 let browserService
+let passwordService = null
+let passwordIpcRegistered = false
 let darklineWebService
 let browserBridge
 let pdfEditBridge
@@ -320,13 +323,26 @@ function openProjectInApp(item) {
 function startScreenshotFromMenu() {
   if (!screenshotService) return
   // 托盘菜单点击后 macOS 还要一点时间收起菜单，稍等再抓屏，避免把菜单拍进截图
-  setTimeout(() => {
-    screenshotService.start({ fromApp: false }).then(result => {
-      if (result && result.ok === false && result.error && !result.permission) {
-        if (Notification.isSupported()) new Notification({ title: 'BongProject', body: result.error }).show()
-      }
-    }).catch(() => {})
-  }, 180)
+  setTimeout(() => runBackgroundScreenshot(), 180)
+}
+function runBackgroundScreenshot() {
+  if (!screenshotService) return
+  screenshotService.start({ fromApp: false }).then(result => {
+    if (result && result.ok === false && result.error && !result.permission) {
+      if (Notification.isSupported()) new Notification({ title: 'BongProject', body: result.error }).show()
+    }
+  }).catch(() => {})
+}
+const SCREENSHOT_SHORTCUT = 'CommandOrControl+Shift+X'
+function registerScreenshotShortcut() {
+  try {
+    globalShortcut.unregister(SCREENSHOT_SHORTCUT)
+    if (!globalShortcut.register(SCREENSHOT_SHORTCUT, () => runBackgroundScreenshot())) {
+      console.warn('[screenshot] 全局快捷键注册失败:', SCREENSHOT_SHORTCUT)
+    }
+  } catch (error) {
+    console.warn('[screenshot] 全局快捷键注册异常:', error?.message || error)
+  }
 }
 
 function buildTrayMenu() {
@@ -2190,6 +2206,18 @@ function createWindow() {
     },
     getDownloadDirectory: () => browserSettings?.downloadDirectory(app.getPath('downloads')) || app.getPath('downloads')
   })
+  if (!passwordService) passwordService = new PasswordService({ userData: app.getPath('userData'), getWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null) })
+  if (!passwordIpcRegistered) {
+    passwordIpcRegistered = true
+    ipcMain.handle('browser-password:lookup', (event, payload) => {
+      if (!browserService || !browserService.ownsSender(event.sender)) return null
+      return passwordService.lookup(payload?.origin)
+    })
+    ipcMain.on('browser-password:capture', (event, payload) => {
+      if (!browserService || !browserService.ownsSender(event.sender)) return
+      passwordService.capture(payload).catch(() => {})
+    })
+  }
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', event => event.preventDefault())
   window.webContents.on('context-menu', (_event, params) => {
@@ -2621,6 +2649,7 @@ if (!app.requestSingleInstanceLock()) {
       }
     })
     screenshotService.install()
+    registerScreenshotShortcut()
     createWindow()
     createTray()
     setTimeout(function backfillAssetPinyin() {
@@ -2659,6 +2688,7 @@ function askKeepKimiKernel() {
   return choice === 0
 }
 app.on('will-quit', event => {
+  globalShortcut.unregister(SCREENSHOT_SHORTCUT)
   screenshotService?.dispose()
   workbenchWatch.dispose()
   learningService?.dispose()

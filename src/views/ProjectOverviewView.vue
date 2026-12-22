@@ -31,6 +31,7 @@ let livePoll = null
 const loading = ref(true)
 const notice = ref('')
 const error = ref('')
+let noticeTimer = null
 
 const STATUS_ORDER = ['进行中', '探索中', '未开始', '已暂停', '已完成']
 const DAY = 86400000
@@ -176,7 +177,7 @@ async function toggleFocus(item) {
   if (focusPending.value) return
   focusPending.value = item.id
   error.value = ''
-  notice.value = ''
+  showNotice('')
   try {
     if (Number(item.focus) === 1) {
       await store.setFocus(item.id, false)
@@ -211,6 +212,12 @@ function onTableScroll(event) {
   if (event.target.closest?.('.bp-rest-groups')) closeRowMenu()
 }
 
+function showNotice(text, ms = 5000) {
+  clearTimeout(noticeTimer)
+  notice.value = text || ''
+  if (!notice.value) return
+  noticeTimer = setTimeout(() => { noticeTimer = null; notice.value = '' }, ms)
+}
 async function load() {
   try { await store.load() } catch (failure) { error.value = errorMessage(failure) } finally { loading.value = false }
 }
@@ -218,12 +225,12 @@ async function syncProjects() {
   if (OPENCODE_ONLY) return
   pending.value = true
   error.value = ''
-  notice.value = ''
+  showNotice('')
   try {
     const result = await store.syncProjects()
     if (result) {
       search.value = ''
-      notice.value = `同步完成：拉取 ${result.pulled} 个（新增 ${result.pulledNew}、更新 ${result.pulledUpdated}），推送 ${result.pushed} 个（新建 ${result.pushedNew}、更新 ${result.pushedUpdated}）；跳过 ${result.skippedExploring} 个探索中项目。${result.notesMigrated ? `迁移便签 ${result.notesMigrated} 条。` : ''}`
+      showNotice(`同步完成：拉取 ${result.pulled} 个（新增 ${result.pulledNew}、更新 ${result.pulledUpdated}），推送 ${result.pushed} 个（新建 ${result.pushedNew}、更新 ${result.pushedUpdated}）；跳过 ${result.skippedExploring} 个探索中项目。${result.notesMigrated ? `迁移便签 ${result.notesMigrated} 条。` : ''}`, 6000)
     }
   } catch (failure) {
     error.value = errorMessage(failure)
@@ -263,6 +270,8 @@ onBeforeUnmount(() => {
   for (const unsubscribe of unsubscribeLive) unsubscribe()
   unsubscribeLive = []
   clearTimeout(liveTimer)
+  clearTimeout(noticeTimer)
+  noticeTimer = null
   clearInterval(livePoll)
   window.removeEventListener('resize', scheduleViewGlider)
   document.removeEventListener('click', onDocumentClick)

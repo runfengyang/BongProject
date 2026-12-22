@@ -158,6 +158,11 @@ class BrowserService {
     this.session.on('will-download', this.downloadListener)
   }
 
+  ownsSender(contents) {
+    if (!contents) return false
+    return [...this.views.values()].some(record => record.contents === contents)
+  }
+
   id(projectId, key) {
     const id = Number(projectId)
     const value = String(key || '')
@@ -183,6 +188,7 @@ class BrowserService {
     const view = new WebContentsView({
       webPreferences: {
         partition: PARTITION,
+        preload: path.join(__dirname, '..', 'browser-preload.js'),
         nodeIntegration: false,
         contextIsolation: true,
         sandbox: true,

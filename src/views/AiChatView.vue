@@ -490,6 +490,8 @@ const pendingMessages = computed(() => visiblePending.value.map((item, index) =>
 }))
 const MESSAGE_WINDOW = 24
 const messageWindow = ref(MESSAGE_WINDOW)
+const expandedBudgets = new Map()
+let prevThreadScrollTop = null
 function dedupeUserMessages(messages) {
   const rows = []
   const seen = new Map()
@@ -855,11 +857,6 @@ const listSwitchFrom = ref('right')
 const threadSwitchFrom = ref('right')
 const tabIndex = computed(() => statusFilter.value === 'done' ? 1 : 0)
 const selectedDescription = computed(() => [selected.value?.model, selected.value?.cwd].filter(Boolean).join('\n'))
-const selectedCwdShort = computed(() => {
-  const raw = draftMode.value ? kimi.draft.cwd : (selected.value?.cwd || '')
-  if (!raw) return '本地会话'
-  return String(raw).replace(/^\/Users\/[^/]+/, '~')
-})
 const threadScrolled = ref(false)
 const groupedSessions = computed(() => {
   const visible = sessions.value.filter(item => {
@@ -1156,13 +1153,17 @@ function onThreadScroll() {
   if (threadMenu.value.visible) closeThreadMenu()
   hideSelectionBubble()
   if (!thread.value) return
-  const remaining = thread.value.scrollHeight - thread.value.scrollTop - thread.value.clientHeight
+  const top = thread.value.scrollTop
+  const scrollingUp = prevThreadScrollTop !== null && top < prevThreadScrollTop - 2
+  prevThreadScrollTop = top
+  const remaining = thread.value.scrollHeight - top - thread.value.clientHeight
   const atBottom = remaining <= 24
   const scrollable = thread.value.scrollHeight > thread.value.clientHeight + 2
   showLatest.value = !suppressLatest && scrollable && !atBottom
-  threadScrolled.value = thread.value.scrollTop > 6
+  threadScrolled.value = top > 6
   if (!suppressLatest) stickBottom = atBottom
-  if (selectedId.value) scrollPositions.set(selectedId.value, { top: thread.value.scrollTop, atBottom })
+  if (selectedId.value) scrollPositions.set(selectedId.value, { top, atBottom })
+  if (scrollingUp && top <= 90 && hiddenMessageCount.value > 0 && !earlierLoading.value) loadEarlierMessages()
   if (jumpFrame) cancelAnimationFrame(jumpFrame)
   jumpFrame = requestAnimationFrame(updateActiveJump)
 }
@@ -1251,8 +1252,15 @@ async function loadEarlierMessages() {
     }
   }
   messageWindow.value += MESSAGE_WINDOW
+  if (selectedId.value) expandedBudgets.set(selectedId.value, messageWindow.value)
   await nextTick()
-  if (element) element.scrollTop += element.scrollHeight - before
+  if (element) {
+    const delta = element.scrollHeight - before
+    if (delta) {
+      element.scrollTop += delta
+      prevThreadScrollTop = element.scrollTop
+    }
+  }
 }
 
 function playTranscriptSwitch(from = 'right') {
@@ -1278,10 +1286,12 @@ function keepThreadPinned() {
 function applyThreadPosition(id, options = {}) {
   const element = thread.value
   if (!element || !id || id !== selectedId.value) return
+  prevThreadScrollTop = null
   const saved = !options.bottom && viewedSessions.has(id) ? scrollPositions.get(id) : null
   if (saved && !saved.atBottom) {
     stickBottom = false
     element.scrollTop = Math.min(saved.top, Math.max(0, element.scrollHeight - element.clientHeight))
+    prevThreadScrollTop = element.scrollTop
     onThreadScroll()
     return
   }
@@ -1309,6 +1319,7 @@ function restoreThreadPosition(id, options = {}) {
 function scrollToBottom(smooth = false) {
   const element = thread.value
   if (!element) return
+  prevThreadScrollTop = null
   stickBottom = true
   const target = element.scrollHeight
   const distance = Math.abs(target - element.scrollTop)
@@ -2234,7 +2245,8 @@ async function openSession(id, force = false, options = {}) {
     selectedStamp = String(session.updated_at || '')
     const openingRunning = sessionIsRunning(session)
     if (id !== previousId) {
-      messageWindow.value = MESSAGE_WINDOW
+      messageWindow.value = Math.max(MESSAGE_WINDOW, expandedBudgets.get(id) || MESSAGE_WINDOW)
+      prevThreadScrollTop = null
       const order = sessions.value.map(item => item.id)
       const fromIndex = order.indexOf(previousId)
       const toIndex = order.indexOf(id)
@@ -3218,11 +3230,6 @@ watch(transcriptRef, (element, previous) => {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </button>
         <h2 v-else :title="draftMode ? kimi.draft.cwd : (selectedDescription || selected.title)"><img v-if="!draftMode && sessionEmojiSrc(selected)" class="bp-chat-head-emoji" :src="sessionEmojiSrc(selected)" alt="" aria-hidden="true">{{ draftMode ? '新对话' : selected.title }}</h2>
-        <span class="bp-chat-head-meta" :title="draftMode ? kimi.draft.cwd : (selectedDescription || selected?.cwd || '')">
-          <span class="bp-chat-head-tag">{{ kernelLabel }}</span>
-          <span class="bp-chat-head-sep"></span>
-          <span class="bp-chat-head-path">{{ selectedCwdShort }}</span>
-        </span>
         <button v-if="canChat && !draftMode" type="button" class="bp-chat-side-btn" :class="{ active: kimi.sideVisible, 'is-running': kimi.sideVisible && kimi.sideBusy }" :title="kimi.sideVisible ? (kimi.sideBusy ? '侧边聊天进行中 · 点击收起' : '关闭侧边聊天') : '打开侧边聊天'" @click="toggleSideChat">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h10a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3H8l-4 4V6Z"/><path d="M20 8v8a2 2 0 0 1-2 2h-3"/></svg>
           侧边聊天
@@ -3243,8 +3250,8 @@ watch(transcriptRef, (element, previous) => {
       <div class="bp-chat-thread-wrap">
         <div ref="thread" class="bp-chat-thread" :class="{ 'is-switching': transcriptSwitch, 'from-left': threadSwitchFrom === 'left', 'is-scrolled': threadScrolled }" @scroll.passive="onThreadScroll" @wheel.passive="cancelRestoreThreadPosition" @pointerdown="cancelRestoreThreadPosition" @click="handleThreadClick" @copy="handleThreadCopy" @contextmenu.prevent="openThreadMenu">
           <div v-if="selected || draftMode" ref="transcriptRef" class="bp-chat-transcript" :style="{ '--bp-chat-user-tint': userTint, '--bp-chat-link': linkTint }">
-            <div v-if="hiddenMessageCount" class="bp-chat-load-earlier">
-              <button type="button" title="仅统计对话消息，不含思考过程与工具调用" @click="loadEarlierMessages">载入更早的消息 · 还有 {{ hiddenMessageCount }} 条</button>
+            <div v-if="earlierLoading" class="bp-chat-load-earlier" role="status" aria-live="polite">
+              <span class="bp-chat-load-earlier-hint">正在载入更早的消息…</span>
             </div>
             <template v-for="item in transcript" :key="item.key">
               <article v-if="item.type === 'user'" class="bp-chat-msg bp-chat-user" :class="{ 'is-chip-only': !item.message.content && !item.message.metadata.images?.length }" :data-key="item.key" :data-jump-seq="item.message.seq">
@@ -3830,6 +3837,7 @@ watch(transcriptRef, (element, previous) => {
 .bp-kimi-working-row.is-static .wi-label { display: none; }
 .bp-chat-transcript { width: min(100%, 1600px); min-height: 100%; margin: 0 auto; padding: 24px 40px 12px; user-select: text; -webkit-user-select: text; }
 .bp-chat-load-earlier { display: flex; justify-content: center; padding: 4px 0 14px; }
+.bp-chat-load-earlier-hint { padding: 3px 10px; border-radius: 999px; color: var(--ink-5); font-size: 10.5px; }
 .bp-chat-load-earlier button { height: 26px; padding: 0 12px; border: 1px solid var(--bm-border-subtle); border-radius: 999px; background: var(--bm-bg-card); color: var(--bm-text-secondary); font-size: 10.5px; }
 .bp-chat-load-earlier button:hover { border-color: var(--bm-border-default); color: var(--bm-text-primary); }
 .bp-chat-markdown, .bp-chat-user-text { user-select: text; -webkit-user-select: text; }
@@ -4578,19 +4586,20 @@ watch(transcriptRef, (element, previous) => {
   height: 32px;
   min-width: 0;
   padding: 0 7px 0 11px;
-  border: 1px solid transparent;
+  border: 1px solid var(--bm-primary);
   border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--ink);
+  background: var(--bm-primary);
+  color: #fff;
   font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--bm-primary) 22%, transparent);
   transition: background .15s ease, border-color .15s ease, color .15s ease, transform .2s var(--ease-spring);
 }
-.bp-chat-new-session:hover:not(:disabled) { background: var(--surface-3); border-color: transparent; color: var(--ink); }
+.bp-chat-new-session:hover:not(:disabled) { background: var(--bm-primary-hover); border-color: var(--bm-primary-hover); color: #fff; }
 .bp-chat-new-session:active:not(:disabled) { transform: scale(.97); }
 .bp-chat-new-session:disabled { opacity: .5; }
-.bp-chat-new-session svg { width: 14px; height: 14px; flex: none; color: var(--ink-3); }
+.bp-chat-new-session svg { width: 14px; height: 14px; flex: none; color: currentColor; }
 .bp-chat-new-kbd { margin-left: auto; padding: 0 6px; border-radius: 5px; background: rgba(23, 24, 26, .06); color: var(--ink-4); font: 10px/18px var(--font-mono); letter-spacing: 0; }
 .bp-chat-new-row .bp-chat-search-toggle {
   display: grid;
@@ -4676,14 +4685,10 @@ watch(transcriptRef, (element, previous) => {
 
 /* Main + header */
 .bp-chat-main { background: #fff; }
-.bp-chat-head { min-height: 58px; gap: 8px; padding: 16px 28px 10px; border-bottom: 0; }
+.bp-chat-head { min-height: 46px; gap: 8px; padding: 9px 28px 6px; border-bottom: 0; }
 .bp-chat-head h2 { color: var(--ink); font: 500 15px/1.2 var(--font-ui); letter-spacing: -.015em; }
 .bp-chat-head-title { gap: 4px; margin: -3px 0 -3px -6px; padding: 3px 6px; border: 1px solid transparent; border-radius: 8px; color: var(--ink); font: 500 15px/1.2 var(--font-ui); letter-spacing: -.015em; }
 .bp-chat-head-title:hover, .bp-chat-head-title.active { background: var(--surface); border-color: transparent; color: var(--ink); }
-.bp-chat-head-meta { display: inline-flex; align-items: center; gap: 7px; min-width: 0; max-width: 340px; flex: none; color: var(--ink-5); font-size: 10.5px; }
-.bp-chat-head-tag { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: 10px; font-weight: 500; white-space: nowrap; }
-.bp-chat-head-sep { width: 1px; height: 10px; flex: none; background: var(--edge-strong); }
-.bp-chat-head-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-5); font: 10px var(--font-mono); }
 .bp-chat-side-btn { gap: 4px; height: 28px; padding: 0 11px; border: 1px solid var(--edge); border-radius: 999px; background: #fff; color: var(--ink-3); font-size: 11px; font-weight: 500; transition: background .14s ease, border-color .14s ease, color .14s ease, transform .2s var(--ease-spring); }
 .bp-chat-side-btn:hover { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); }
 .bp-chat-side-btn:active { transform: scale(.95); }
@@ -4851,7 +4856,9 @@ watch(transcriptRef, (element, previous) => {
 .bp-kimi-working-row.is-static { display: none; }
 .bp-chat-jumps { left: 6px; gap: 4px; padding-right: 12px; }
 .bp-chat-jumps::before { content: ''; position: absolute; inset: -14px -16px -14px -10px; }
-.bp-chat-jump { position: relative; width: 12px; height: 3px; border-radius: 2px; background: rgba(23, 24, 26, .18); transition: width .2s cubic-bezier(.22, 1, .36, 1), background .18s ease; }
+.bp-chat-jump { position: relative; width: 12px; height: 3px; border-radius: 2px; background: rgba(23, 24, 26, .22); transition: width .2s cubic-bezier(.22, 1, .36, 1), background .18s ease; }
+.bp-chat-jumps:not(:hover):not(:focus-within) .bp-chat-jump { width: 7px; background: rgba(23, 24, 26, .16); }
+.bp-chat-jumps:not(:hover):not(:focus-within) .bp-chat-jump.active { width: 7px; background: rgba(23, 24, 26, .55); }
 .bp-chat-jump::after { content: ''; position: absolute; left: -8px; right: -8px; top: -3.5px; bottom: -3.5px; }
 .bp-chat-jump:hover, .bp-chat-jump.active, .bp-chat-jump.is-focus { width: 20px; background: var(--ink); }
 .bp-chat-jump span { display: none; }
@@ -5032,7 +5039,6 @@ watch(transcriptRef, (element, previous) => {
 .bp-chat :deep(.bp-kimi-settings .bm-btn-primary:hover:not(:disabled)) { background: var(--bm-primary-hover); border-color: var(--bm-primary-hover); }
 
 @media (max-width: 1100px) {
-  .bp-chat-head-meta { max-width: 200px; }
   .bp-chat :deep(.bp-chat-jumps) { display: none; }
 }
 @media (max-width: 900px) {
@@ -5040,8 +5046,6 @@ watch(transcriptRef, (element, previous) => {
   .bp-chat-head { padding-inline: 18px; }
   .bp-chat-transcript { padding-inline: 18px; }
   .bp-chat-user-card { max-width: 90%; }
-  .bp-chat-head-meta .bp-chat-head-path { display: none; }
-  .bp-chat-head-sep { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .bp-chat-new-session, .bp-chat-rail-icon, .bp-chat-refresh, .bp-chat-side-btn, .bp-chat-copy-all-btn, .bp-chat-error-retry, .bp-chat-latest { transition: none; }
@@ -5164,17 +5168,19 @@ watch(transcriptRef, (element, previous) => {
   height: 34px;
   min-width: 0;
   padding: 0 14px 0 12px;
-  border: 1px solid #5c5b56;
+  border: 1px solid var(--bm-primary);
   border-radius: 999px;
-  background: #5c5b56;
+  background: linear-gradient(180deg, color-mix(in srgb, white 10%, transparent), transparent), var(--bm-primary);
   color: #fff;
   font-size: 12.5px;
   font-weight: 500;
   white-space: nowrap;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08), 0 1px 2px rgba(23, 24, 26, .08);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--bm-primary) 22%, transparent);
   transition: background .16s ease, border-color .16s ease, transform .22s var(--ease-spring), box-shadow .16s ease;
 }
-.bp-chat-new-session:hover:not(:disabled) { background: #6a6964; border-color: #6a6964; color: #fff; }
+.bp-chat-new-session:hover:not(:disabled) { background: var(--bm-primary-hover); border-color: var(--bm-primary-hover); color: #fff; }
+html[data-theme='mono'] .bp-chat-new-session { border-color: #5c5b56; background: #5c5b56; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .08), 0 1px 2px rgba(23, 24, 26, .08); }
+html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color: #6a6964; background: #6a6964; }
 .bp-chat-new-session:active:not(:disabled) { transform: scale(.975); }
 .bp-chat-new-session svg {
   width: 15px;

@@ -289,8 +289,6 @@ class ChromeImportService {
     this.timer = null
     this.syncing = null
     this.data = this.load()
-    this.watch()
-    if (this.data.profileDir) this.sync().catch(() => {})
   }
 
   load() {
@@ -411,7 +409,6 @@ class ChromeImportService {
       syncedAt: Date.now()
     }
     this.persist()
-    this.watch()
     this.emit()
     return {
       ...this.state(),
@@ -448,7 +445,6 @@ class ChromeImportService {
       syncedAt: Date.now()
     }
     this.persist()
-    this.watch()
     this.emit()
     return { ...this.state(), importedBookmarks: parsed.flat.length }
   }
@@ -496,24 +492,12 @@ class ChromeImportService {
       syncedAt: 0
     }
     this.persist()
-    this.watch()
     this.emit()
     return this.state()
   }
 
-  watch() {
-    if (this.watcher) { this.watcher.close(); this.watcher = null }
-    const target = this.data.profileDir
-    if (!target || !fs.existsSync(target)) return
-    try {
-      this.watcher = fs.watch(target, { persistent: false }, (_event, filename) => {
-        const name = String(filename || '')
-        if (name && !/^(Bookmarks|Preferences)$/.test(name)) return
-        clearTimeout(this.timer)
-        this.timer = setTimeout(() => { this.sync().catch(() => {}) }, 1200)
-      })
-    } catch { this.watcher = null }
-  }
+  // 默认不做自动同步：只有手动 立即同步 / 导入 才会读取 Chrome/Edge 数据。
+  watch() {}
 
   dispose() {
     if (this.watcher) this.watcher.close()

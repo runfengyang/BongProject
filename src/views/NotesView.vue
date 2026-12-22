@@ -122,7 +122,6 @@
                 <span class="note-content-preview">{{ renderMarkdownPreview(note) || '无附加文本' }}</span>
               </div>
               <div class="note-folder-row">
-                <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg></i>
                 <span class="note-folder-name">{{ note.category || '备忘录' }}</span>
               </div>
             </div>
@@ -2978,10 +2977,6 @@ textarea {
   font-size: 10.5px;
 }
 
-.note-folder-row i {
-  display: none;
-}
-
 .note-folder-name {
   flex: none;
   max-width: 100%;
@@ -3176,8 +3171,8 @@ textarea {
 .note-context-menu {
   position: fixed;
   z-index: 1200;
-  min-width: 204px;
-  padding: 6px;
+  min-width: 143px;
+  padding: 5px;
   border: 1px solid var(--np-edge);
   border-radius: 14px;
   background: #fff;
@@ -3191,8 +3186,8 @@ textarea {
   height: 34px;
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 0 10px;
+  gap: 7px;
+  padding: 0 8px;
   border: 0;
   border-radius: 9px;
   background: transparent;

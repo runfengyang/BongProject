@@ -17,32 +17,6 @@ function stepSpring(spring, dt, eps = 0.05, veps = 0.3, k = SPRING_K, c = SPRING
   return Math.abs(spring.x - spring.target) < eps && Math.abs(spring.v) < veps
 }
 
-function easeOutCubic(value) {
-  const t = clamp(value, 0, 1)
-  const inverted = 1 - t
-  return 1 - inverted * inverted * inverted
-}
-
-export function settleDuration(from, to) {
-  return clamp(100 + Math.abs(to - from) * 0.5, 110, 230)
-}
-
-/**
- * Release tween: cubic Hermite from `from` to `to` in `dur` ms, starting with `v0` px/s
- * and coming to rest on arrival. Replaces the spring settle so the drag ends in a fixed,
- * short time instead of waiting for an exponential tail (~400ms) to cross a sub-pixel
- * threshold, which read as a stall before the order committed.
- */
-export function settleValue(from, to, v0, dur, t) {
-  const s = clamp(t / dur, 0, 1)
-  const span = Math.abs(to - from)
-  const maxV = span < 4 ? 0 : (span * 1.5 + 24) / (dur / 1000)
-  const v = clamp(v0, -maxV, maxV)
-  const s2 = s * s
-  const s3 = s2 * s
-  return (2 * s3 - 3 * s2 + 1) * from + (s3 - 2 * s2 + s) * (dur / 1000) * v + (3 * s2 - 2 * s3) * to
-}
-
 export function tabInsertionIndex(slots, index, center) {
   let ins = 0
   for (let i = 0; i < slots.length; i++) {
@@ -108,7 +82,6 @@ export function createFloatingTabDrag(container, options = {}) {
 
   let pending = null
   let drag = null
-  let settle = null
   let raf = 0
   let lastT = 0
   let suppressClickUntil = 0
@@ -116,7 +89,7 @@ export function createFloatingTabDrag(container, options = {}) {
   let destroyed = false
 
   function onPointerDown(event) {
-    if (event.button !== 0 || drag || settle || pending || committing || isDisabled()) return
+    if (event.button !== 0 || drag || pending || committing || isDisabled()) return
     if (ignoreSelector && event.target.closest?.(ignoreSelector)) return
     const item = event.target.closest?.(itemSelector)
     if (!item || !container.contains(item)) return
@@ -216,11 +189,11 @@ export function createFloatingTabDrag(container, options = {}) {
       startPointerY: startY,
       gx: base.left,
       gy: base.top,
+      startPointerY: startY,
       vx: 0,
       lastX: startX,
       lastXTime: performance.now(),
-      springY: { x: base.top, v: 0, target: base.top - 4 },
-      springP: { x: 0, v: 0, target: 0 },
+      lastPath: '',
       ins: index,
       layer,
       wrap,
@@ -241,8 +214,7 @@ export function createFloatingTabDrag(container, options = {}) {
     d.lastX = x
     d.lastXTime = now
     d.gx = x - d.grabDX
-    const pull = clamp(d.startPointerY - y, -3, 28)
-    d.springY.target = d.base.top - (4 + pull)
+    d.gy = d.base.top + (y - d.startPointerY)
     updateShifts()
   }
 
@@ -264,29 +236,19 @@ export function createFloatingTabDrag(container, options = {}) {
     if (!d) return
     drag = null
     const target = d.slots[d.ins]
-    const fromX = d.gx
-    const duration = settleDuration(fromX, target.left)
-    for (const spring of d.springs.values()) {
-      spring.from = spring.x
-      spring.to = spring.target
-    }
-    settle = {
-      ...d,
-      settleStart: performance.now(),
-      settleDur: duration,
-      fromX,
-      fromVX: d.vx,
-      fromY: d.gy,
-      toX: target.left,
-      toY: target.top,
-      fromP: clamp(d.springP.x, 0, 1)
-    }
-    ensureLoop()
+    d.gx = target.left
+    d.gy = target.top
+    renderGhost(d, 0)
+    commitDrop(d)
   }
 
   function renderGhost(d, p) {
     d.wrap.style.transform = `translate3d(${d.gx.toFixed(2)}px, ${d.gy.toFixed(2)}px, 0)`
-    d.path.setAttribute('d', cardPath(d.gx, d.gy, d.base.width, d.base.height, p))
+    const nextPath = cardPath(d.gx, d.gy, d.base.width, d.base.height, p)
+    if (nextPath !== d.lastPath) {
+      d.lastPath = nextPath
+      d.path.setAttribute('d', nextPath)
+    }
   }
 
   function ensureLoop() {
@@ -301,46 +263,25 @@ export function createFloatingTabDrag(container, options = {}) {
         const cur = drag
         for (const [node, spring] of cur.springs) {
           const done = stepSpring(spring, dt)
-          node.style.transform = `translateX(${spring.x.toFixed(2)}px)`
+          const shown = spring.x.toFixed(2)
+          if (shown !== spring.shown) {
+            spring.shown = shown
+            node.style.transform = `translateX(${shown}px)`
+          }
           if (!done) alive = true
         }
         if (now - cur.lastXTime > 70) cur.vx *= Math.pow(0.0001, dt)
-        stepSpring(cur.springY, dt)
-        cur.gy = cur.springY.x
-        const lift = cur.base.top - cur.gy
-        cur.springP.x = smoothstep(0.2, 3.5, lift)
-        cur.springP.v = 0
-        renderGhost(cur, clamp(cur.springP.x, 0, 1))
+        renderGhost(cur, smoothstep(0.2, 3.5, cur.base.top - cur.gy))
         alive = true
-      } else if (settle) {
-        const cur = settle
-        const t = now - cur.settleStart
-        const eased = easeOutCubic(t / cur.settleDur)
-        cur.gx = settleValue(cur.fromX, cur.toX, cur.fromVX, cur.settleDur, t)
-        cur.gy = cur.fromY + (cur.toY - cur.fromY) * eased
-        renderGhost(cur, clamp(cur.fromP * (1 - eased), 0, 1))
-        for (const [node, spring] of cur.springs) {
-          const x = spring.from + (spring.to - spring.from) * eased
-          node.style.transform = `translateX(${x.toFixed(2)}px)`
-        }
-        if (t >= cur.settleDur) {
-          cur.gx = cur.toX
-          cur.gy = cur.toY
-          renderGhost(cur, 0)
-          commitSettle()
-        } else {
-          alive = true
-        }
       }
-      if (alive && (drag || settle)) raf = requestAnimationFrame(tick)
+      if (alive && drag) raf = requestAnimationFrame(tick)
     }
     raf = requestAnimationFrame(tick)
   }
 
-  async function commitSettle() {
-    if (!settle || committing || destroyed) return
+  async function commitDrop(d) {
+    if (!d || committing || destroyed) return
     committing = true
-    const d = settle
     const ordered = d.items.filter(node => node !== d.item)
     ordered.splice(d.ins, 0, d.item)
     const keys = ordered.map(node => node.dataset.dragKey)
@@ -357,7 +298,6 @@ export function createFloatingTabDrag(container, options = {}) {
     d.layer.remove()
     container.classList.remove('is-floating-tab-dragging')
     document.documentElement.classList.remove('is-floating-tab-dragging')
-    settle = null
     committing = false
     onCleanup?.()
   }
@@ -368,14 +308,12 @@ export function createFloatingTabDrag(container, options = {}) {
     if (raf) cancelAnimationFrame(raf)
     raf = 0
     pending = null
-    for (const d of [drag, settle]) {
-      if (!d) continue
-      for (const node of d.items) node.style.transform = ''
-      d.item?.classList.remove('floating-tab-source')
-      d.layer?.remove()
+    if (drag) {
+      for (const node of drag.items) node.style.transform = ''
+      drag.item?.classList.remove('floating-tab-source')
+      drag.layer?.remove()
     }
     drag = null
-    settle = null
     container.classList.remove('is-floating-tab-dragging')
     document.documentElement.classList.remove('is-floating-tab-dragging')
     container.removeEventListener('pointerdown', onPointerDown)

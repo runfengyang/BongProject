@@ -9,8 +9,6 @@ const ORIGIN = `${SCHEME}://${HOST}`
 const PRELOAD = path.join(__dirname, '..', 'darkline-web-preload.js')
 const BRIDGE = path.join(__dirname, '..', 'darkline-web-bridge.js')
 const INDEX_BRIDGE_TAG = '<script src="./bong-bridge.js"></script>\n'
-// Darkline 顶部标签栏高度（macOS TITLEBAR_H = 36 加 8 的内边距，实际行高 44pt）。
-const TAB_BAR_H = 44
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -199,10 +197,8 @@ class DarklineWebService {
       rect.height = Math.min(rect.height, Math.max(0, height - rect.y))
     }
     session.bounds = rect
-    // 视图向上偏移 TAB_BAR_H 并相应加高：Rune 拉起的整窗画布由窗口裁掉顶部标签栏，
-    // 底部多出的 TAB_BAR_H 恰好由页脚占位，页面内容区与可见区域完全对齐。
-    const viewRect = { x: rect.x, y: rect.y - TAB_BAR_H, width: rect.width, height: rect.height + TAB_BAR_H }
-    session.view.setBounds(viewRect)
+    // 视图严格贴合 host 区域，不再向上越出弹窗：Darkline 顶部标签栏由页面内 bridge 上移裁掉。
+    session.view.setBounds(rect)
     session.view.setVisible(rect.width > 0 && rect.height > 0)
     return true
   }
