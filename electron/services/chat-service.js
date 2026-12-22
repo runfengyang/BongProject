@@ -845,7 +845,7 @@ class ChatService {
     if (!row) return true
     if (Number(row.parser_version || 0) !== CHAT_PARSER_VERSION) return true
     if (Number(row.updated_at || 0) !== Number(updatedAt || 0)) return true
-    const staleCompaction = this.db.prepare("SELECT 1 AS hit FROM chat_messages WHERE session_id = ? AND role = 'compaction' AND metadata_json NOT LIKE ? LIMIT 1").get(id, '%"compactionReason"%')
+    const staleCompaction = this.db.prepare("SELECT 1 AS hit FROM chat_messages WHERE session_id = ? AND role = 'compaction' AND (metadata_json NOT LIKE ? OR metadata_json NOT LIKE ?) LIMIT 1").get(id, '%"compactionReason"%', '%"tokensBasis":2%')
     return Boolean(staleCompaction)
   }
 

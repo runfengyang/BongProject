@@ -2493,7 +2493,7 @@ class OpenCodeKernelService {
     const turns = []
     let current = null
     let ordinal = 0
-    let lastContextTokens = 0
+    let lastContext = { key: '', tokens: 0 }
     const ensureTurn = message => {
       if (current) return current
       const id = String(message?.id || `pre_${options.sessionId || 'session'}`)
@@ -2540,9 +2540,11 @@ class OpenCodeKernelService {
         const turn = ensureTurn(message)
         const created = Number(message.time?.created) || turn.started_at || Date.now()
         const content = Array.isArray(message.content) ? message.content : []
+        const key = modelKey(message.model) || lastContext.key
+        if (key && key !== lastContext.key) lastContext = { key, tokens: 0 }
         if (message.tokens && typeof message.tokens === 'object') {
           const used = (Number(message.tokens.input) || 0) + (Number(message.tokens.cache?.read) || 0) + (Number(message.tokens.cache?.write) || 0)
-          if (used > 0) lastContextTokens = used
+          if (used > 0) lastContext = { key, tokens: used }
         }
         // 实时事件里的 item_id 用同类型序号（text/reasoning 各自从 0 计数），历史转换必须用同一套编号，
         // 否则订阅中途刷新时同一段话会以 index 编号和 ordinal 编号各出现一次（重复语句）。
@@ -2617,11 +2619,13 @@ class OpenCodeKernelService {
         if (message.status === 'completed' && message.summary) {
           const compactTokens = message.tokens && typeof message.tokens === 'object' ? message.tokens : {}
           const promptTokens = (Number(compactTokens.input) || 0) + (Number(compactTokens.cache?.read) || 0) + (Number(compactTokens.cache?.write) || 0)
+          const compactModel = modelKey(message.model)
+          const modelContext = lastContext.key && (!compactModel || lastContext.key === compactModel) ? lastContext.tokens : 0
           turn.items.push({
             item_id: String(message.id),
             type: 'system',
             summary: String(message.summary),
-            tokens_before: lastContextTokens || promptTokens,
+            tokens_before: Math.max(modelContext, promptTokens),
             tokens_after: Number(compactTokens.output) || 0,
             compaction_reason: String(message.reason || ''),
             compacted_count: 0,
@@ -2760,7 +2764,7 @@ class OpenCodeKernelService {
             }
           })
         } else if (item.type === 'system' && item.summary) {
-          messages.push({ role: 'compaction', content: String(item.summary), createdAt: created, metadata: { turnId: turn.turn_id, tokensBefore: Number(item.tokens_before) || 0, tokensAfter: Number(item.tokens_after) || 0, compactionReason: String(item.compaction_reason || ''), compactedCount: Number(item.compacted_count) || 0 } })
+          messages.push({ role: 'compaction', content: String(item.summary), createdAt: created, metadata: { turnId: turn.turn_id, tokensBefore: Number(item.tokens_before) || 0, tokensAfter: Number(item.tokens_after) || 0, compactionReason: String(item.compaction_reason || ''), tokensBasis: 2, compactedCount: Number(item.compacted_count) || 0 } })
         }
       }
       if (turn.error?.message) {
