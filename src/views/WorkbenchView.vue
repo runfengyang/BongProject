@@ -36,6 +36,8 @@ let barFolderCloseTimer = null
 const barScrollEl = ref(null)
 const barOverflow = ref(false)
 const barOverflowOpen = ref(false)
+const hiddenBarFolderIds = ref(new Set())
+const hiddenBarBookmarkKeys = ref(new Set())
 let barResizeObserver = null
 const addressMenu = ref({ visible: false, x: 0, y: 0 })
 const tabMenu = ref({ visible: false, x: 0, y: 0, file: null })
@@ -192,23 +194,28 @@ const rootBarFolders = computed(() => foldersUnder(''))
 function folderHasContents(folderId) {
   return foldersUnder(folderId).length > 0 || bookmarksInFolder(folderId).length > 0
 }
-function flatTreeRows(parentId, expanded) {
+function flatTreeRows(parentId, expanded, only = null) {
   const rows = []
   const depthLimit = 24
-  const walk = (containerId, depth) => {
+  const walk = (containerId, depth, filter) => {
     if (depth > depthLimit) return
     for (const folder of foldersUnder(containerId)) {
+      if (filter && !filter.folders.has(folder.id)) continue
       const expandedNow = expanded.has(folder.id)
       rows.push({ id: `f:${folder.id}`, type: 'folder', folder, depth, expanded: expandedNow, hasChildren: folderHasContents(folder.id) })
-      if (expandedNow) walk(folder.id, depth + 1)
+      if (expandedNow) walk(folder.id, depth + 1, null)
     }
-    for (const file of bookmarksInFolder(containerId)) rows.push({ id: `b:${file.key}`, type: 'bookmark', file, depth, container: localFolderOf(file) })
+    for (const file of bookmarksInFolder(containerId)) {
+      if (filter && !filter.bookmarks.has(file.key)) continue
+      rows.push({ id: `b:${file.key}`, type: 'bookmark', file, depth, container: localFolderOf(file) })
+    }
   }
-  walk(parentId || '', 0)
+  walk(parentId || '', 0, only)
   return rows
 }
 const popTreeRows = computed(() => (openBarFolder.value ? flatTreeRows(openBarFolder.value, popTreeOpen.value) : []))
-const overflowTreeRows = computed(() => flatTreeRows('', overflowTreeOpen.value))
+// 向右展开只列书签栏放不下的根级项目（Chrome 逻辑），已显示在栏上的不重复出现。
+const overflowTreeRows = computed(() => flatTreeRows('', overflowTreeOpen.value, { folders: hiddenBarFolderIds.value, bookmarks: hiddenBarBookmarkKeys.value }))
 function isLocalDragging(file) {
   return Boolean(barDrag.value && barDrag.value.kind === 'bookmark' && barDrag.value.key === file?.key)
 }
@@ -222,10 +229,15 @@ function dropIndicator(key) {
 function intoIndicator(key) {
   return barDropTarget.value === `into:${key}` ? 'is-into' : ''
 }
-function importChromeBookmarksIntoLocal() {
-  if (!chromeBookmarks.value.length) return
-  const imported = store.importChromeBookmarks(props.projectId, chromeBookmarks.value)
+// 只有用户在「浏览器设置 → 收藏夹与导入」里手动导入 / 同步时才并入当前项目书签栏，绝不自动导入。
+function importChromeBookmarksIntoLocal(items = []) {
+  const source = Array.isArray(items) ? items : []
+  if (!source.length) return
+  const imported = store.importChromeBookmarks(props.projectId, source)
   if (imported) showToast(`已导入 ${imported} 个 Chrome 书签`)
+}
+function onChromeImported(payload) {
+  importChromeBookmarksIntoLocal(payload?.bookmarks)
 }
 function faviconTint(text) {
   const value = String(text || '')
@@ -257,7 +269,7 @@ function folderAnchor(folderId) {
   return null
 }
 function openBarFolderAt(folderId, rect) {
-  if (rect) barFolderPos.value = { x: Math.max(6, Math.min(rect.left, window.innerWidth - 236)), y: Math.round(rect.bottom + 4) }
+  if (rect) barFolderPos.value = { x: Math.max(6, Math.min(rect.left, window.innerWidth - 330)), y: Math.round(rect.bottom + 4) }
   if (openBarFolder.value !== folderId) popTreeOpen.value = new Set()
   openBarFolder.value = folderId
 }
@@ -318,9 +330,30 @@ function openFromBarMenu(item) {
   closeBarFolder()
   if (item) openChromeBookmark(item)
 }
+function sameSet(left, right) {
+  if (left.size !== right.size) return false
+  for (const value of left) if (!right.has(value)) return false
+  return true
+}
 function updateBarOverflow() {
   const el = barScrollEl.value
-  barOverflow.value = Boolean(el && el.scrollWidth > el.clientWidth + 2)
+  if (!el) { barOverflow.value = false; return }
+  const limit = el.getBoundingClientRect().right
+  const folders = new Set()
+  const bookmarks = new Set()
+  let clipped = false
+  for (const child of el.children) {
+    const folderId = child instanceof HTMLElement ? child.dataset.barFolder : ''
+    const bookmarkKey = child instanceof HTMLElement ? child.dataset.barBookmark : ''
+    if (!folderId && !bookmarkKey) continue
+    if (child.getBoundingClientRect().right <= limit + 1) continue
+    clipped = true
+    if (folderId) folders.add(folderId)
+    else bookmarks.add(bookmarkKey)
+  }
+  barOverflow.value = clipped
+  if (!sameSet(hiddenBarFolderIds.value, folders)) hiddenBarFolderIds.value = folders
+  if (!sameSet(hiddenBarBookmarkKeys.value, bookmarks)) hiddenBarBookmarkKeys.value = bookmarks
 }
 function observeBarScroll() {
   barResizeObserver?.disconnect()
@@ -343,7 +376,7 @@ function toggleBarOverflow(event) {
   if (barOverflowOpen.value) { barOverflowOpen.value = false; return }
   const el = event?.currentTarget instanceof Element ? event.currentTarget : null
   const rect = el ? el.getBoundingClientRect() : null
-  if (rect) barOverflowPos.value = { x: Math.max(6, Math.min(rect.left, window.innerWidth - 240)), y: Math.round(rect.bottom + 4) }
+  if (rect) barOverflowPos.value = { x: Math.max(6, Math.min(rect.left, window.innerWidth - 330)), y: Math.round(rect.bottom + 4) }
   overflowTreeOpen.value = new Set()
   barOverflowOpen.value = true
 }
@@ -458,11 +491,7 @@ async function loadBrowserSettings() {
   try { browserSettings.value = await window.electronAPI.browser.settings.get() } catch { /* 设置服务不可用时保留默认搜索引擎 */ }
 }
 async function loadChromeState() {
-  try {
-    chromeState.value = await window.electronAPI.browser.imports.state()
-    await store.ensure(props.projectId)
-    importChromeBookmarksIntoLocal()
-  } catch { /* 没有导入过 Chrome 数据 */ }
+  try { chromeState.value = await window.electronAPI.browser.imports.state() } catch { /* 没有导入过 Chrome 数据 */ }
 }
 function openSettings(tab = 'search') {
   moreOpen.value = false
@@ -1611,7 +1640,6 @@ onMounted(() => {
   unsubscribeBrowserQuote = window.electronAPI.browser.onQuote?.(onBrowserQuote) || null
   unsubscribeChromeState = window.electronAPI.browser.onImportState(state => {
     chromeState.value = state
-    importChromeBookmarksIntoLocal()
   })
   unsubscribeWorkbenchDb = window.electronAPI.onProjectDbChange?.(() => {
     clearTimeout(bookmarksRefreshTimer)
@@ -1674,7 +1702,11 @@ watch(() => [activeFile.value?.key, activeFile.value?.type], () => {
   closeFolderMenu()
   closeBarFolder()
 }, { immediate: true })
-watch([bookmarksOpen, bookmarkTotal, () => bookmarkFolders.value.length, () => bookmarks.value.length], async () => {
+const barItemsSignature = computed(() => [
+  ...rootBarFolders.value.map(folder => `f:${folder.id}:${folder.name}`),
+  ...rootLocalBookmarks.value.map(file => `b:${file.key}:${file.name}`)
+].join('|'))
+watch([bookmarksOpen, bookmarkTotal, () => bookmarkFolders.value.length, () => bookmarks.value.length, barItemsSignature], async () => {
   await nextTick()
   observeBarScroll()
 })
@@ -1770,7 +1802,7 @@ watch(activeFile, async file => {
     <div v-if="bookmarksOpen" class="wb-bookmarks-bar" role="toolbar" aria-label="书签栏" @contextmenu.prevent="openBarMenu($event)" @pointerleave="onBarPointerLeave">
       <div ref="barScrollEl" class="wb-bookmarks-bar-scroll" :class="{ 'is-drop-target': dragOverFolder === '' && barDrag }" @dragover="onContainerDragOver('', $event)" @dragleave="onRootDragLeave" @drop="dropOnContainer('', $event)">
         <template v-for="folder in rootBarFolders" :key="`folder:${folder.id}`">
-          <div class="wb-bm-bar-folder wb-bm-local-folder" :class="[intoIndicator(folder.id), { 'is-drop-target': dragOverFolder === folder.id }]" :data-bar-folder="folder.id" @click.stop @pointerenter="hoverBarFolderKey(folder.id, $event)" @dragover="onFolderRowDragOver(folder, $event)" @dragleave="onFolderDragLeave(folder.id, $event)" @drop="dropOnFolder(folder, $event)">
+          <div class="wb-bm-bar-folder wb-bm-local-folder" :class="[intoIndicator(folder.id), { 'is-drop-target': dragOverFolder === folder.id, 'wb-bm-bar-hidden': hiddenBarFolderIds.has(folder.id) }]" :data-bar-folder="folder.id" @click.stop @pointerenter="hoverBarFolderKey(folder.id, $event)" @dragover="onFolderRowDragOver(folder, $event)" @dragleave="onFolderDragLeave(folder.id, $event)" @drop="dropOnFolder(folder, $event)">
             <input v-if="folderEditingId === folder.id" v-model="folderEditDraft" class="wb-bookmark-rename wb-bm-folder-rename" type="text" :aria-label="`重命名文件夹 ${folder.name}`" @keydown.enter.prevent="commitFolderRename(folder)" @keydown.esc.prevent.stop="cancelFolderRename" @blur="commitFolderRename(folder)" @click.stop>
             <button v-else type="button" class="wb-bm-bar-item is-folder" :class="{ 'is-dragging': isFolderDragging(folder) }" draggable="true" :aria-expanded="openBarFolder === folder.id" :title="folder.name" @click="toggleBarFolderKey(folder.id, $event)" @contextmenu.prevent.stop="openFolderMenu(folder, $event)" @dragstart="onLocalFolderDragStart(folder, $event)" @dragend="onBarDragEnd">
               <svg class="wb-bm-folder-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
@@ -1780,7 +1812,7 @@ watch(activeFile, async file => {
         </template>
         <template v-for="file in rootLocalBookmarks" :key="`local:${file.key}`">
           <input v-if="bookmarkEditingKey === file.key" v-model="bookmarkEditDraft" class="wb-bookmark-rename wb-bm-rename" type="text" :aria-label="`重命名书签 ${file.name}`" @keydown.enter.prevent="commitBookmarkRename(file)" @keydown.esc.prevent.stop="cancelBookmarkRename" @blur="commitBookmarkRename(file)" @click.stop>
-          <button v-else type="button" class="wb-bm-bar-item" :class="[dropIndicator(`row:${file.key}`), { 'is-dragging': isLocalDragging(file) }]" draggable="true" :title="file.type === 'web' ? `${file.name} — ${file.url || ''}` : file.name" @click="openBookmark(file)" @contextmenu.prevent.stop="openBookmarkMenu(file, $event)" @dragstart="onLocalBookmarkDragStart(file, '', $event)" @dragend="onBarDragEnd" @dragover="onBookmarkRowDragOver(file, $event)" @drop="dropOnBookmark(file, '', $event)">
+          <button v-else type="button" class="wb-bm-bar-item" :class="[dropIndicator(`row:${file.key}`), { 'is-dragging': isLocalDragging(file), 'wb-bm-bar-hidden': hiddenBarBookmarkKeys.has(file.key) }]" :data-bar-bookmark="file.key" draggable="true" :title="file.type === 'web' ? `${file.name} — ${file.url || ''}` : file.name" @click="openBookmark(file)" @contextmenu.prevent.stop="openBookmarkMenu(file, $event)" @dragstart="onLocalBookmarkDragStart(file, '', $event)" @dragend="onBarDragEnd" @dragover="onBookmarkRowDragOver(file, $event)" @drop="dropOnBookmark(file, '', $event)">
             <span class="wb-bm-favicon" :style="localBookmarkFavicon(file)" aria-hidden="true">{{ localBookmarkLetter(file) }}</span>
             <span class="wb-bm-bar-label">{{ file.name }}</span>
           </button>
@@ -2056,6 +2088,7 @@ watch(activeFile, async file => {
         <span>关闭标签</span>
       </button>
     </div>
+    <Teleport to="body">
     <div v-if="bookmarkMenu.visible && (bookmarkMenu.file || bookmarkMenu.chrome)" class="wb-tab-menu bp-cmenu wb-bookmark-menu" :style="{ left: `${bookmarkMenu.x}px`, top: `${bookmarkMenu.y}px` }" role="menu" aria-label="收藏操作" @click.stop @contextmenu.prevent>
       <button type="button" @click="openBookmarkFromMenu">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
@@ -2098,6 +2131,7 @@ watch(activeFile, async file => {
         <span>删除文件夹</span>
       </button>
     </div>
+    </Teleport>
     <div v-if="addressMenu.visible" class="wb-address-menu bp-cmenu" :style="{ left: `${addressMenu.x}px`, top: `${addressMenu.y}px` }" role="menu" @click.stop @contextmenu.prevent>
       <button type="button" @click="copyAddress">复制<span class="wb-address-menu-key">⌘C</span></button>
       <button v-if="activeFile" type="button" @click="copyFullAddress">{{ activeFile.type === 'web' ? '复制网址' : '复制完整路径' }}</button>
@@ -2108,7 +2142,7 @@ watch(activeFile, async file => {
       </template>
     </div>
 
-    <BrowserSettingsDialog ref="settingsDialog" @saved="onSettingsSaved" @open="settingsOpen = true" @close="settingsOpen = false" />
+    <BrowserSettingsDialog ref="settingsDialog" @saved="onSettingsSaved" @imported="onChromeImported" @open="settingsOpen = true" @close="settingsOpen = false" />
   </div>
 </template>
 

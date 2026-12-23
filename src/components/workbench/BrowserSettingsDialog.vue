@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue'
 
-const emit = defineEmits(['saved', 'close', 'open'])
+const emit = defineEmits(['saved', 'imported', 'close', 'open'])
 const dialog = ref(null)
 const tab = ref('search')
 const settings = ref({ searchEngine: 'google', homepage: '', downloadDir: '', engines: [] })
@@ -105,6 +105,7 @@ async function importChrome() {
     settings.value = await window.electronAPI.browser.settings.get()
     notice.value = `已从 ${browserMeta.value.short} 导入 ${result.importedBookmarks} 个收藏${importSettings.value ? '，并同步了搜索引擎与下载设置' : ''}`
     emit('saved', settings.value)
+    if (importBookmarks.value) emit('imported', { source: browser.value, bookmarks: result.bookmarks || [] })
   } catch (failure) { notice.value = cleanError(failure) }
   finally { importing.value = false }
 }
@@ -112,10 +113,12 @@ async function syncChrome() {
   importing.value = true
   notice.value = ''
   try {
-    chromeState.value = await window.electronAPI.browser.imports.sync(browser.value)
+    const result = await window.electronAPI.browser.imports.sync(browser.value)
+    chromeState.value = result
     settings.value = await window.electronAPI.browser.settings.get()
     notice.value = `已与 ${browserMeta.value.short} 同步`
     emit('saved', settings.value)
+    emit('imported', { source: browser.value, bookmarks: result.bookmarks || [] })
   } catch (failure) { notice.value = cleanError(failure) }
   finally { importing.value = false }
 }
@@ -130,6 +133,7 @@ async function pickBookmarks() {
     selectedProfile.value = result.profileDir
     notice.value = `已手动导入 ${result.importedBookmarks ?? result.bookmarks?.length ?? 0} 个收藏`
     emit('saved', settings.value)
+    emit('imported', { source: browser.value, bookmarks: result.bookmarks || [] })
   } catch (failure) {
     notice.value = cleanError(failure)
   } finally {

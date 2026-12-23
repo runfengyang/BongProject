@@ -1182,7 +1182,8 @@ html[data-theme='paper'] .bp-rail-link:hover .rail-i-seal, html[data-theme='pape
 .wb-bookmarks-bar-scroll.is-drop-target { box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--bm-accent-blue) 45%, transparent); border-radius: 8px; }
 .wb-bm-bar-item.is-dragging, .wb-bm-menu-row.is-dragging { opacity: .45; }
 .wb-bm-folder-rename { width: 140px; height: 24px; font-size: 12px; }
-.wb-bm-folder-pop { position: fixed; left: 0; top: 0; z-index: 1400; min-width: 210px; max-width: 320px; max-height: min(420px, 60vh); overflow-y: auto; }
+.wb-bm-folder-pop { position: fixed; left: 0; top: 0; z-index: 1200; min-width: 210px; max-width: 320px; max-height: min(420px, 60vh); overflow-y: auto; }
+.wb-bm-bar-hidden { visibility: hidden; pointer-events: none; }
 .wb-bm-folder-pop.is-drop-target { box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--bm-accent-blue) 50%, transparent), 0 16px 40px -12px rgba(23, 24, 26, .22); }
 .wb-bm-overflow-wrap { position: relative; flex: none; margin-left: auto; }
 .wb-bm-overflow { width: 24px; justify-content: center; padding: 0; }

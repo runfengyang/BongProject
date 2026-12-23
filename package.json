@@ -36,6 +36,7 @@
     "check:asset-recovery": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-asset-recovery.js",
     "check:db-watch": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-db-watch.js",
     "check:mcp": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-mcp.js",
+    "check:bookmarks": "node scripts/check-bookmarks.mjs",
     "build:engine": "${DOTNET:-dotnet} publish pdf-engine/PdfEngine.csproj -c Release -r osx-arm64 --self-contained true -o pdf-engine/publish",
     "bundle:ocr": "bash scripts/bundle-ocr-tools.sh",
     "check:backup": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-backup.js",

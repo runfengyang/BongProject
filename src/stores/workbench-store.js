@@ -557,6 +557,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     const folders = [...(current.bookmarkFolders || [])]
     const additions = []
     let imported = 0
+    let seenChanged = false
     const ROOT_LABEL = /^(?:chrome|edge)?\s*[·•-]?\s*(书签栏|其他书签|移动设备书签|收藏夹栏|其他收藏夹|移动设备收藏夹)$/i
     for (const item of items) {
       const rawUrl = String(item?.url || '').trim()
@@ -564,8 +565,11 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       const normalized = normalizeFile({ type: 'web', url: rawUrl, name: item?.name || '' })
       if (!normalized) continue
       const urlKey = normalized.url.toLowerCase()
-      if (seen.has(urlKey) || knownUrls.has(urlKey)) continue
+      if (seen.has(urlKey)) continue
+      // 已在本地书签里的网址也要记入 importedChromeUrls：否则用户删掉它后，下次挂载工作台又会把它导入回来。
       seen.add(urlKey)
+      seenChanged = true
+      if (knownUrls.has(urlKey)) continue
       const parts = String(item?.folder || '').split(' / ').map(part => part.trim()).filter(Boolean)
       while (parts.length && ROOT_LABEL.test(parts[0])) parts.shift()
       let folderId = ''
@@ -587,10 +591,13 @@ export const useWorkbenchStore = defineStore('workbench', () => {
       knownUrls.add(urlKey)
       imported += 1
     }
-    if (!imported) return 0
+    if (seenChanged) current.importedChromeUrls = [...seen].slice(0, 6000)
+    if (!imported) {
+      if (seenChanged) scheduleSave(projectId)
+      return 0
+    }
     current.bookmarkFolders = folders
     current.bookmarks = [...current.bookmarks, ...additions].slice(0, 600)
-    current.importedChromeUrls = [...seen].slice(0, 6000)
     scheduleSave(projectId)
     return imported
   }
