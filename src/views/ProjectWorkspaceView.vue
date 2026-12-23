@@ -13,6 +13,8 @@ import { errorMessage } from '../stores/project-store'
 import { onLiveChange } from '../utils/live-sync.mjs'
 import { useTabsStore } from '../stores/tab-store'
 import { useWorkbenchStore } from '../stores/workbench-store'
+import { capability } from '../utils/platform-capabilities'
+import { useRouter } from 'vue-router'
 
 const isMacPlatform = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')
 const props = defineProps({ projectId: { type: Number, required: true }, section: { type: String, default: 'assets' } })
@@ -56,15 +58,24 @@ let unsubscribeScreenshot = null
 let projectLiveTimer = null
 let workspaceResizeObserver = null
 const SPLIT_DIVIDER_WIDTH = 9
-const SECTIONS = [
-  { id: 'detail', label: '项目详情' },
-  { id: 'workbench', label: '工作台' },
-  { id: 'assets', label: '资产' },
-  { id: 'literature', label: '文献' },
-  { id: 'tasks', label: '任务' },
-  { id: 'notes', label: '笔记' },
-  { id: 'chat', label: 'AI 对话' }
+const ALL_SECTIONS = [
+  { id: 'detail', label: '项目详情', cap: 'detail' },
+  { id: 'workbench', label: '工作台', cap: 'workbench' },
+  { id: 'assets', label: '资产', cap: 'assets' },
+  { id: 'literature', label: '文献', cap: 'literature' },
+  { id: 'tasks', label: '任务', cap: 'tasks' },
+  { id: 'notes', label: '笔记', cap: 'notes' },
+  { id: 'chat', label: 'AI 对话', cap: 'chat' }
 ]
+const SECTIONS = ALL_SECTIONS.filter(item => capability(item.cap))
+const showScreenshot = capability('screenshot')
+const router = useRouter()
+function ensureSectionEnabled(section) {
+  if (SECTIONS.some(item => item.id === section)) return
+  router.replace({ name: 'Project', params: { id: props.projectId, section: SECTIONS[0]?.id || 'detail' } })
+}
+watch(() => props.section, section => ensureSectionEnabled(section), { immediate: true })
+watch(() => props.projectId, () => ensureSectionEnabled(props.section))
 
 function sectionLabel(id) {
   return SECTIONS.find(item => item.id === id)?.label || '其他'
@@ -573,7 +584,7 @@ onBeforeUnmount(() => {
           <RouterLink v-for="item in SECTIONS" :key="item.id" :ref="el => setRailLink(el, item.id)" :to="{ name: 'Project', params: { id: projectId, section: item.id } }" class="bp-rail-link" :class="{ active: section === item.id }" :data-label="item.label" :aria-label="item.label" :aria-current="section === item.id ? 'page' : undefined" draggable="false" @dragstart.prevent @pointerdown="startRailDrag(item.id, $event)" @contextmenu.prevent="openRailMenu(item, $event)">
             <RailIcon :name="item.id" />
           </RouterLink>
-          <button type="button" class="bp-rail-shot" :title="`截图 · 捕获区域（${isMacPlatform ? '⌘⇧X' : 'Ctrl+Shift+X'}，右键更多）`" aria-label="截图 · 捕获区域" @click="startScreenshot()" @contextmenu.prevent.stop="openShotMenu">
+          <button v-if="showScreenshot" type="button" class="bp-rail-shot" :title="`截图 · 捕获区域（${isMacPlatform ? '⌘⇧X' : 'Ctrl+Shift+X'}，右键更多）`" aria-label="截图 · 捕获区域" @click="startScreenshot()" @contextmenu.prevent.stop="openShotMenu">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M6.6 3.5v12.9a1 1 0 0 0 1 1h12.9"/>
               <path d="M3.5 6.6h12.9a1 1 0 0 1 1 1v12.9"/>

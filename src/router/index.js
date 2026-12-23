@@ -10,8 +10,9 @@ import PaperWatchReviewView from '../paper-watch/views/ReviewView.vue'
 import PaperWatchAuthorsView from '../paper-watch/views/AuthorsView.vue'
 import PaperWatchRunsView from '../paper-watch/views/RunsView.vue'
 import PaperWatchSettingsView from '../paper-watch/views/SettingsView.vue'
+import { capability } from '../utils/platform-capabilities'
 
-export default createRouter({
+const router = createRouter({
   history: createWebHashHistory(),
   routes: [
     { path: '/', name: 'Projects', component: ProjectOverviewView },
@@ -39,3 +40,10 @@ export default createRouter({
     { path: '/:pathMatch(.*)*', redirect: '/' }
   ]
 })
+
+router.beforeEach(to => {
+  if (to.path.startsWith('/paper-watch') && !capability('paperWatch')) return { path: '/' }
+  return true
+})
+
+export default router

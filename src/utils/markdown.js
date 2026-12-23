@@ -127,7 +127,7 @@ const SANITIZE_OPTIONS = {
   ],
   ALLOW_DATA_ATTR: false,
   // Local notes serve images from file:// URLs under the app data dir.
-  ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+  ALLOWED_URI_REGEXP: /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|file|bpfile):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
 };
 
 // Notes longer than this are rendered as virtualized chunks (viewport window)
@@ -154,7 +154,8 @@ function preprocessMarkdown(content, baseDir = '') {
         return match;
       }
       const cleanSrc = src.replace(/^\.?\//, '');
-      const fileUrl = encodeURI(`file://${baseDir ? baseDir + '/' : ''}${cleanSrc}`);
+      const scheme = (typeof window !== 'undefined' && window.__BP_IMAGE_SCHEME__) || 'file://'
+      const fileUrl = encodeURI(`${scheme}${baseDir ? baseDir + '/' : ''}${cleanSrc}`);
       return `![${alt}](${fileUrl})`;
     }
   );

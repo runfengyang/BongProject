@@ -298,6 +298,15 @@
                 <i class="np-ic"><svg v-if="selectedNote.is_archived" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg><svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16v13H4zM3 4h18v3H3zM9 11h6"/></svg></i>
               </button>
 
+              <button
+                v-if="canNativeShare"
+                class="toolbar-btn share-native-btn"
+                @click="shareNoteToNative"
+                title="分享到系统备忘录"
+                aria-label="分享到系统备忘录"
+              >
+                <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4"/><path d="m8 7 4-4 4 4"/><path d="M5 12v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg></i>
+              </button>
               <button class="toolbar-btn delete-btn" @click="deleteCurrentNote" title="删除">
                 <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></svg></i>
               </button>
@@ -543,6 +552,7 @@ import { applyMarkdownCommandToValue } from '../composables/useMarkdownCommands.
 import MarkdownTextareaEditor from '../components/MarkdownTextareaEditor.vue'
 import MarkdownPreviewPane from '../components/MarkdownPreviewPane.vue'
 import { onLiveChange } from '../utils/live-sync.mjs'
+import { capability } from '../utils/platform-capabilities'
 
 const props = defineProps({
   projectId: { type: Number, required: true },
@@ -565,6 +575,19 @@ const ZOOM_KEY = 'bongproject:notes-zoom'
 const notes = ref([])
 const categories = ref([])
 const status = ref({ available: true, linked: true, local: false, error: '', path: '' })
+const canNativeShare = computed(() => capability('nativeShare') && Boolean(window.electronAPI?.harmony?.shareText))
+async function shareNoteToNative() {
+  const note = selectedNote.value
+  if (!note) return
+  try {
+    await runSave()
+    const title = String(selectedNote.value?.title || '未命名便签').trim() || '未命名便签'
+    const content = String(selectedNote.value?.content || '').trim()
+    await window.electronAPI.harmony.shareText(title, content ? `${title}\n\n${content}` : title)
+  } catch (failure) {
+    notice.value = errorMessage(failure)
+  }
+}
 const loading = ref(true)
 const notice = ref('')
 const conflict = ref(null)

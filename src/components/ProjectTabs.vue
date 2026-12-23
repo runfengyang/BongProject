@@ -6,6 +6,7 @@ import ProjectTabIcon from './ProjectTabIcon.vue'
 import { projectColor } from '../utils/project-color'
 import { useKimiLiveStore } from '../stores/kimi-live-store'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
+import { capability } from '../utils/platform-capabilities'
 
 const route = useRoute()
 const router = useRouter()
@@ -37,6 +38,7 @@ function hideTabTooltip() {
 
 const isHome = () => route.name === 'Projects'
 const isPaperWatch = computed(() => route.path.startsWith('/paper-watch'))
+const showPaperWatch = capability('paperWatch')
 function alertCount(tab) {
   return Number(kimi.projectAlerts?.[tab.id]?.count) || 0
 }
@@ -161,7 +163,7 @@ onUnmounted(() => {
     <RouterLink to="/" class="bp-tab bp-tab-home" :class="{ active: isHome() }" aria-label="项目概况" title="项目概况">
       <svg class="bp-tab-home-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="1.8"><rect class="home-tile tl" x="3.4" y="3.4" width="7.2" height="7.2" rx="2"/><rect class="home-tile tr" x="13.4" y="3.4" width="7.2" height="7.2" rx="2"/><rect class="home-tile bl" x="3.4" y="13.4" width="7.2" height="7.2" rx="2"/></g><rect class="home-tile br" x="13.4" y="13.4" width="7.2" height="7.2" rx="2" fill="#b7791f"/></svg>
     </RouterLink>
-    <RouterLink :ref="el => setTabRef(el, 'paper-watch')" to="/paper-watch" class="bp-tab bp-tab-fixed bp-tab-paperwatch" :class="{ active: isPaperWatch }" aria-label="Paper Watch" title="Paper Watch">
+    <RouterLink v-if="showPaperWatch" :ref="el => setTabRef(el, 'paper-watch')" to="/paper-watch" class="bp-tab bp-tab-fixed bp-tab-paperwatch" :class="{ active: isPaperWatch }" aria-label="Paper Watch" title="Paper Watch">
       <svg class="bp-tab-home-ico bp-tab-pw-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <g stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
           <path d="M7 3.6h6.8l4.4 4.4v11.2a1.2 1.2 0 0 1-1.2 1.2H7a1.2 1.2 0 0 1-1.2-1.2V4.8A1.2 1.2 0 0 1 7 3.6Z"/>

@@ -13,6 +13,7 @@ import { useWorkbenchStore } from './stores/workbench-store'
 import { projectColor } from './utils/project-color'
 import { nativeWebviewRect } from './utils/native-webview.mjs'
 import { requestNewChat } from './utils/new-chat-request.mjs'
+import { capability } from './utils/platform-capabilities'
 
 const route = useRoute()
 const router = useRouter()
@@ -23,6 +24,7 @@ const tabsStore = useTabsStore()
 const kimi = useKimiLiveStore()
 const workbench = useWorkbenchStore()
 const navbarOpen = ref(false)
+const showUpdate = capability('update')
 const navbarShown = computed(() => navbarOpen.value || isOverview.value || isPaperWatch.value)
 let navbarHideTimer = null
 let navbarKeyboard = false
@@ -604,7 +606,7 @@ onUnmounted(() => {
     </RouterView>
   </main>
   <main v-else class="bp-main"><div class="bp-panel bp-empty"><h1>请在 BongProject 桌面应用打开</h1><p>本地目录和文件需要通过桌面应用选择。</p></div></main>
-  <div v-if="desktop" class="bp-update-anchor"><UpdateButton /></div>
+  <div v-if="desktop && showUpdate" class="bp-update-anchor"><UpdateButton /></div>
   <PdfToolsDialog v-if="externalPdfEditor" ref="externalPdfEditorRef" :project-id="externalPdfEditor.projectId" :file-ref="externalPdfEditor.ref" :name="externalPdfEditor.name" @closed="externalPdfEditor = null" />
   <UndoToast />
   <ScreenshotSaveDialog />

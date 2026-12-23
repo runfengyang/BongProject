@@ -266,9 +266,11 @@ function writeInline(nodes, writer, context) {
 function resolveImageSrc(src, context) {
   if (!src) return ''
   const baseDir = context.imageBaseDir || ''
-  if (!src.startsWith('file://')) return src
-
-  const path = src.slice('file://'.length)
+  const scheme = (typeof window !== 'undefined' && window.__BP_IMAGE_SCHEME__) || 'file://'
+  let path = ''
+  if (src.startsWith('file://')) path = src.slice('file://'.length)
+  else if (scheme !== 'file://' && src.startsWith(scheme)) path = src.slice(scheme.length)
+  else return src
   if (baseDir) {
     const prefix = baseDir.endsWith('/') ? baseDir : `${baseDir}/`
     const decodedPath = decodeURI(path)
