@@ -12,6 +12,9 @@ const MAX_MESSAGES = 3000
 const MAX_TOTAL_CHARS = 1600000
 const MAX_MESSAGE_CHARS = 40000
 const CHAT_PARSER_VERSION = 11
+// OpenCode 增量同步断点格式版本：v2 修复了断点落在回合中间时丢消息的问题。
+// 旧版本（无版本号）断点一律作废并回退全量同步，顺带修复历史已丢失的会话。
+const OPENCODE_SYNC_VERSION = 2
 const CHAT_TITLE = "COALESCE(NULLIF(custom_title, ''), title)"
 const MAX_TITLE_LENGTH = 200
 const MAX_SELECTED_SESSIONS = 500
@@ -944,11 +947,14 @@ class ChatService {
 
   needsOpenCodeSync(sourceId, updatedAt) {
     const id = `opencode:${String(sourceId || '')}`
-    const row = this.db.prepare('SELECT updated_at, parser_version FROM chat_sessions WHERE id = ?').get(id)
+    const row = this.db.prepare('SELECT updated_at, parser_version, sync_meta FROM chat_sessions WHERE id = ?').get(id)
     if (!row) return true
     if (Number(row.parser_version || 0) !== CHAT_PARSER_VERSION) return true
     if (Number(row.updated_at || 0) !== Number(updatedAt || 0)) return true
-    return this.hasLegacyCompaction(id)
+    if (this.hasLegacyCompaction(id)) return true
+    let meta = null
+    try { meta = row.sync_meta ? JSON.parse(row.sync_meta) : null } catch { meta = null }
+    return Boolean(meta?.rawId && Number(meta.v || 0) !== OPENCODE_SYNC_VERSION)
   }
 
   upsertOpenCodeSession(session, messages = [], usageRows = [], options = {}) {
@@ -1002,6 +1008,7 @@ class ChatService {
     try {
       const meta = JSON.parse(row.sync_meta)
       if (!meta?.rawId) return null
+      if (Number(meta.v || 0) !== OPENCODE_SYNC_VERSION) return null
       const count = Number(this.db.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?').get(id)?.n) || 0
       if (Number(meta.messageCount) !== count) return null
       return meta

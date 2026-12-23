@@ -26,7 +26,7 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   // 1) 全量同步写入断点
   const fullMessages = [msg('user', '第一问', 1000), msg('assistant', '第一答', 2000), msg('assistant', '继续', 2500)]
   const fullUsage = [{ day: '2026-01-01', model: 'mock/m', input: 10, output: 5, cacheRead: 2, cacheWrite: 0 }]
-  chat.upsertOpenCodeSession(sessionRow(3000), fullMessages, fullUsage, { syncMeta: { rawId: 'm3', rawTime: 3000, turnId: 't1', ordinal: 1 } })
+  chat.upsertOpenCodeSession(sessionRow(3000), fullMessages, fullUsage, { syncMeta: { v: 2, rawId: 'm3', rawTime: 3000, turnId: 't1', ordinal: 1 } })
   const rowId = 'opencode:ses_inc_1'
   assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?').get(rowId).n, 3)
   let state = chat.openCodeSyncState('ses_inc_1')
@@ -37,7 +37,7 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   // 2) 增量追加：只插入新消息 + 累加 token_usage + 更新元数据
   chat.upsertOpenCodeSession(sessionRow(5000, { title: '增量会话（改名）' }), [msg('user', '第二问', 4000), msg('assistant', '第二答', 5000)], fullUsage, {
     append: true,
-    syncMeta: { rawId: 'm5', rawTime: 5000, turnId: 't2', ordinal: 2 }
+    syncMeta: { v: 2, rawId: 'm5', rawTime: 5000, turnId: 't2', ordinal: 2 }
   })
   const rows = db.db.prepare('SELECT seq, role, content FROM chat_messages WHERE session_id = ? ORDER BY seq').all(rowId)
   assert.deepEqual(rows.map(row => row.seq), [0, 1, 2, 3, 4], '追加消息 seq 连续')
@@ -54,10 +54,19 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   assert.equal(state.messageCount, 5)
 
   // 3) 增量只更新元数据（没有新消息）也能保存
-  chat.upsertOpenCodeSession(sessionRow(6000, { title: '再次改名' }), [], [], { append: true, syncMeta: { rawId: 'm5', rawTime: 5000, turnId: 't2', ordinal: 2 } })
+  chat.upsertOpenCodeSession(sessionRow(6000, { title: '再次改名' }), [], [], { append: true, syncMeta: { v: 2, rawId: 'm5', rawTime: 5000, turnId: 't2', ordinal: 2 } })
   assert.equal(db.db.prepare('SELECT title FROM chat_sessions WHERE id = ?').get(rowId).title, '再次改名')
   assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?').get(rowId).n, 5)
+  const legacyMetaRow = db.db.prepare('SELECT sync_meta FROM chat_sessions WHERE id = ?').get(rowId)
   assert.equal(chat.openCodeSyncState('ses_inc_1').messageCount, 5)
+  assert.equal(chat.needsOpenCodeSync('ses_inc_1', 6000), false)
+  // 3b) 旧版断点（无 v 或 v < 2）不能继续增量：即使 updated_at 一致也要回退全量重写，
+  // 从而修复历史上因旧增量丢消息的会话。
+  db.db.prepare('UPDATE chat_sessions SET sync_meta = ? WHERE id = ?').run(JSON.stringify({ rawId: 'm5', rawTime: 5000, turnId: 't2', ordinal: 2, messageCount: 5 }), rowId)
+  assert.equal(chat.needsOpenCodeSync('ses_inc_1', 6000), true, '旧版断点即使时间一致也要重新全量同步')
+  assert.equal(chat.openCodeSyncState('ses_inc_1'), null, '旧版断点不能用于增量同步')
+  db.db.prepare('UPDATE chat_sessions SET sync_meta = ? WHERE id = ?').run(legacyMetaRow.sync_meta, rowId)
+  assert.equal(chat.openCodeSyncState('ses_inc_1').v, 2)
 
   // 4) 本地索引不完整时断点失效（回退全量）
   db.db.prepare("INSERT INTO chat_messages (session_id, seq, role, content, created_at, tool_name, metadata_json) VALUES (?, 99, 'user', 'x', 1, '', '{}')").run(rowId)
@@ -72,6 +81,7 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
     { id: 'r3', type: 'idle', time: { created: 400 } }
   ]
   const metaFull = service.syncMetaFrom(rawDone, [{ turn_id: 'r1', ordinal: 1 }])
+  assert.equal(metaFull.v, 2)
   assert.equal(metaFull.rawId, 'r3')
   assert.equal(metaFull.rawTime, 400)
   assert.equal(metaFull.turnId, 'r1')
@@ -121,6 +131,33 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   assert.equal(userMeta.turnId, 'm4')
   assert.equal(delta.syncMeta.rawId, 'm6')
   assert.equal(delta.syncMeta.ordinal, 2)
+  assert.equal(delta.syncMeta.v, 2)
+
+  // 8) 断点落在 user 消息上（回复还没开始或中途同步过）：后续 assistant 回复归入同一回合，不能丢
+  const afterUser = await service.getSessionDelta('ses_inc_1', { v: 2, rawId: 'm4', rawTime: 50, turnId: 'm4', ordinal: 2 })
+  assert.equal(afterUser.full, false)
+  assert.deepEqual(afterUser.messages.map(m => m.role), ['assistant'], '断点在 user 消息后时，后续 assistant 回复必须写入增量')
+  assert.equal(afterUser.messages[0].content, '第二答')
+  assert.equal(afterUser.messages[0].metadata.turnId, 'm4', '增量回复沿用原回合 turnId')
+  assert.equal(afterUser.messages[0].metadata.ordinal, 2, '增量回复沿用原回合 ordinal')
+  assert.equal(afterUser.syncMeta.rawId, 'm6')
+  assert.equal(afterUser.syncMeta.turnId, 'm4')
+
+  // 9) 断点落在回合中间：同回合后续 assistant 消息必须归入 initialTurn，而不是被丢弃
+  const partial = await service.convertMessagesToTurns([
+    { id: 'm2b', type: 'assistant', time: { created: 35, completed: 38 }, content: [{ type: 'reasoning', text: '继续思考' }, { type: 'text', text: '同回合后续' }] },
+    { id: 'm4', type: 'user', text: '第二问', time: { created: 50 } },
+    { id: 'm5', type: 'assistant', time: { created: 60, completed: 70 }, content: [{ type: 'text', text: '第二答' }] }
+  ], { sessionId: 'ses_inc_1', initialTurn: { turn_id: 'm1', ordinal: 1 } })
+  assert.equal(partial.length, 2, 'initialTurn 应作为第一个回合保留')
+  assert.equal(partial[0].turn_id, 'm1')
+  assert.equal(partial[0].ordinal, 1)
+  assert.ok(partial[0].items.some(item => item.type === 'assistant_message' && item.text === '同回合后续'), '断点后的同回合消息不能丢')
+  assert.equal(partial[1].turn_id, 'm4')
+  assert.equal(partial[1].ordinal, 2)
+  const partialChat = service.chatMessagesFromTurns(partial)
+  assert.ok(partialChat.some(message => message.role === 'assistant' && message.content === '同回合后续'))
+  assert.equal(partialChat.find(message => message.role === 'assistant' && message.content === '同回合后续').metadata.turnId, 'm1')
   console.log('chat incremental sync check passed')
 })().catch(error => {
   console.error(error)

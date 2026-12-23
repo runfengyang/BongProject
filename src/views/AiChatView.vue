@@ -2973,10 +2973,15 @@ onMounted(async () => {
   offKimiFrame = kimi.onFrame(onKimiFrame)
   offChatIndex = api.onChatIndex?.(result => {
     clearTimeout(chatIndexTimer)
-    chatIndexTimer = setTimeout(() => {
+    chatIndexTimer = setTimeout(async () => {
       if (!viewActive.value) return
-      loadSessions({ silent: true }).catch(() => {})
+      await loadSessions({ silent: true }).catch(() => {})
       kimi.refreshRunningProjects?.()
+      const syncedIds = Array.isArray(result?.syncedIds) ? result.syncedIds : []
+      const currentId = selectedId.value
+      if (currentId && syncedIds.includes(currentId) && !draftMode.value && !chatWorkInFlight()) {
+        await openSession(currentId, true, { silent: true }).catch(() => {})
+      }
       if (result?.updated) scheduleIndexRefresh()
     }, 400)
   })

@@ -589,6 +589,7 @@ function scheduleOpenCodeSync(sessionId = '', delay = 450) {
 async function runSyncOpenCodeSessions() {
   const sessions = await opencodeKernel.listSessions()
   const valid = new Set()
+  const syncedIds = []
   let legacyCheckedOk = true
   for (const session of sessions) {
     const id = String(session?.id || '')
@@ -598,13 +599,16 @@ async function runSyncOpenCodeSessions() {
     if (chatService.hasLegacyCompaction(`opencode:${id}`)) legacyCheckedOk = false
     if (!chatService.needsOpenCodeSync(id, updatedAt)) continue
     try {
-      await syncOpenCodeSession(id)
+      const result = await syncOpenCodeSession(id)
       chatService.forgetLegacyCompaction(`opencode:${id}`)
+      if (result && Number(result.messages) > 0) syncedIds.push(`opencode:${id}`)
     } catch { /* skip session on transient failure */ }
   }
   if (!opencodeKernel.lastSessionsTruncated) chatService.pruneOpenCodeSessions(valid)
   chatService.refreshProjectLinks()
   if (!opencodeKernel.lastSessionsTruncated && legacyCheckedOk) chatService.markLegacyCompactionClean()
+  // 全量同步（例如旧版断点自动修复）不会改变 updated_at，通知渲染进程强制重载当前打开的会话。
+  if (syncedIds.length) chatService.emitIndex({ updated: true, syncedIds })
   return sessions.length
 }
 

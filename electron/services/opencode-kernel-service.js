@@ -2497,10 +2497,13 @@ class OpenCodeKernelService {
     const turns = []
     // options.initialTurn：增量同步时传入上一轮已落库的回合上下文（turn_id / ordinal），
     // 让后缀里紧跟上一轮的 assistant/工具消息归到同一回合，且后续回合 ordinal 连续。
+    // 这个回合必须立刻放进 turns：断点落在回合中间时，后续 assistant/工具消息都挂在它上面，
+    // 不放进 turns 会在 chatMessagesFromTurns 时整段丢失（历史对话回答凭空消失）。
     let ordinal = Number(options.initialTurn?.ordinal) || 0
     let current = options.initialTurn?.turn_id
       ? { turn_id: String(options.initialTurn.turn_id), ordinal, status: 'ended', started_at: null, items: [] }
       : null
+    if (current) turns.push(current)
     let lastContext = { key: '', tokens: 0 }
     const ensureTurn = message => {
       if (current) return current
@@ -2799,6 +2802,7 @@ class OpenCodeKernelService {
     const stampOf = message => Number(message?.time?.completed || message?.time?.created) || 0
     const turnId = String(settled.type === 'user' ? settled.id : (lastTurn.turn_id || fallback?.turnId || ''))
     return {
+      v: 2,
       rawId: String(settled.id),
       rawTime: stampOf(settled),
       rawType: String(settled.type || ''),
