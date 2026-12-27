@@ -100,6 +100,19 @@ if [ "${PAUSE_SHADOWROCKET_VPN:-0}" = "1" ] && command -v scutil >/dev/null 2>&1
       sleep 0.5
     done
     dscacheutil -flushcache 2>/dev/null || true
+    READY=0
+    for _ in $(seq 1 40); do
+      IFACE="$(route -n get github.com 2>/dev/null | awk '/interface:/{print $2}')"
+      if [ -n "$IFACE" ] && [ "${IFACE#utun}" = "$IFACE" ] && git ls-remote origin HEAD >/dev/null 2>&1; then
+        READY=1
+        break
+      fi
+      sleep 1
+    done
+    if [ "$READY" != "1" ]; then
+      echo '[release] 直连 GitHub 未就绪，已取消上传'
+      exit 1
+    fi
     publish_remote
     restore_vpn
     for _ in $(seq 1 30); do
