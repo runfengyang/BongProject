@@ -60,7 +60,7 @@ onMounted(load)
       <button type="button" class="pw-text-btn" @click="load"><Icon name="refresh" />刷新</button>
     </div>
 
-    <div v-if="error" class="pw-notice error" style="margin: 9px 14px 0">{{ error }}</div>
+    <div v-if="error" class="pw-notice error" style="margin: 16px 16px 0">{{ error }}</div>
 
     <div class="pw-tbl-scroll">
       <table class="pw-tbl">
@@ -95,7 +95,6 @@ onMounted(load)
         v-if="!loading && !runs.length"
         compact
         title="还没有运行记录"
-        text="同步上游或执行扫描后会出现在这里。"
         icon="runs"
       />
       <div v-if="loading && !runs.length" class="pw-loading-line">正在加载…</div>

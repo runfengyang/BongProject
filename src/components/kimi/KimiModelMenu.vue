@@ -333,49 +333,49 @@ onUnmounted(() => {
 <style scoped>
 .bp-kimi-menu { position: absolute; z-index: 40; border: 1px solid var(--bm-border-default); background: var(--bm-bg-card); box-shadow: 0 20px 55px -18px rgb(16 32 51 / .30), 0 2px 8px rgb(16 32 51 / .06); overflow: hidden; }
 .bp-kimi-model-menu { right: 8px; bottom: 43px; display: flex; flex-direction: column; width: min(220px, calc(100vw - 32px)); max-height: min(560px, 65vh); border-radius: 18px; overflow: visible; animation: kimi-menu-in var(--kimi-duration-base) var(--kimi-ease-out); }
-.bp-kimi-model-scroll { flex: 1 1 auto; min-height: 80px; max-height: min(340px, 46vh); overflow: auto; padding: 7px 4px 2px 6px; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--bm-text-muted) 30%, transparent) transparent; }
+.bp-kimi-model-scroll { flex: 1 1 auto; min-height: 80px; max-height: min(340px, 46vh); overflow: auto; padding: 8px 4px 4px 8px; scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--bm-text-muted) 30%, transparent) transparent; }
 .bp-kimi-model-scroll::-webkit-scrollbar { width: 7px; }
 .bp-kimi-model-scroll { -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 9px, #000 calc(100% - 12px), transparent 100%); mask-image: linear-gradient(to bottom, transparent 0, #000 9px, #000 calc(100% - 12px), transparent 100%); }
 .bp-kimi-model-scroll::-webkit-scrollbar-track { background: transparent; margin: 8px 0; }
 .bp-kimi-model-scroll::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 999px; background: color-mix(in srgb, var(--bm-text-muted) 32%, transparent); background-clip: padding-box; }
 .bp-kimi-model-scroll::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--bm-text-muted) 55%, transparent); background-clip: padding-box; }
 .bp-kimi-model-actions { position: relative; flex: none; padding: 0 8px 4px; background: var(--bm-bg-card); border-radius: 0 0 18px 18px; }
-.bp-kimi-model-heading { margin: 3px 8px 2px; color: var(--bm-text-muted); font-size: 10.5px; line-height: 1.35; }
-.bp-kimi-model-recent { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 8px; border: 0; border-radius: 9px; background: transparent; text-align: left; }
+.bp-kimi-model-heading { margin: 4px 8px 4px; color: var(--bm-text-muted); font-size: 10.5px; line-height: 1.35; }
+.bp-kimi-model-recent { display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 8px; border: 0; border-radius: 9px; background: transparent; text-align: left; }
 .bp-kimi-model-recent:hover { background: var(--bm-bg-hover); }
-.bp-kimi-model-copy { display: flex; flex-direction: column; gap: 1px; flex: 1; min-width: 0; }
+.bp-kimi-model-copy { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
 .bp-kimi-model-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bm-text-primary); font-size: 13.5px; line-height: 1.4; }
 .bp-kimi-model-provider { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bm-text-muted); font-size: 11px; line-height: 1.35; }
-.bp-kimi-model-item { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; padding: 5px 8px; border: 0; border-radius: 9px; background: transparent; color: var(--bm-text-primary); font-size: 13.5px; text-align: left; }
+.bp-kimi-model-item { display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; padding: 4px 8px; border: 0; border-radius: 9px; background: transparent; color: var(--bm-text-primary); font-size: 13.5px; text-align: left; }
 .bp-kimi-model-item .bp-kimi-model-title { flex: 1; min-width: 0; }
 .bp-kimi-model-item:hover { background: var(--bm-bg-hover); }
 .bp-kimi-model-check { width: 15px; height: 15px; flex: none; color: var(--bm-accent-blue); }
-.bp-kimi-model-divider { height: 1px; margin: 6px 6px; background: var(--bm-border-subtle); }
+.bp-kimi-model-divider { height: 1px; margin: 8px 8px; background: var(--bm-border-subtle); }
 .bp-kimi-model-empty { margin: 16px 8px; color: var(--bm-text-muted); font-size: 11px; text-align: center; }
-.bp-kimi-model-action { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 6px 8px; border: 0; border-radius: 9px; background: transparent; color: var(--bm-text-primary); font-size: 12.5px; text-align: left; }
+.bp-kimi-model-action { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 8px 8px; border: 0; border-radius: 9px; background: transparent; color: var(--bm-text-primary); font-size: 12.5px; text-align: left; }
 .bp-kimi-model-action:hover:not(:disabled) { background: var(--bm-bg-hover); }
 .bp-kimi-model-action:disabled { opacity: .55; }
-.bp-kimi-model-action-value { display: inline-flex; align-items: center; gap: 3px; color: var(--bm-text-secondary); font-size: 11px; }
+.bp-kimi-model-action-value { display: inline-flex; align-items: center; gap: 4px; color: var(--bm-text-secondary); font-size: 11px; }
 .bp-kimi-model-chevron { width: 13px; height: 13px; color: var(--bm-text-muted); }
-.bp-kimi-model-sub { padding: 1px 4px 5px 9px; }
-.bp-kimi-model-sub.is-flyout { position: absolute; bottom: 4px; left: calc(100% + 10px); z-index: 5; width: 138px; max-height: 280px; overflow: auto; padding: 5px; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md, 0 14px 40px rgb(0 0 0 / .18)); }
+.bp-kimi-model-sub { padding: 4px 4px 4px 8px; }
+.bp-kimi-model-sub.is-flyout { position: absolute; bottom: 4px; left: calc(100% + 10px); z-index: 5; width: 138px; max-height: 280px; overflow: auto; padding: 4px; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md, 0 14px 40px rgb(0 0 0 / .18)); }
 .bp-kimi-model-sub.is-flyout.is-left { left: auto; right: calc(100% + 10px); }
-.bp-kimi-model-sub.is-flyout .bp-kimi-model-heading { margin: 3px 6px 3px; }
+.bp-kimi-model-sub.is-flyout .bp-kimi-model-heading { margin: 4px 8px 4px; }
 .bp-kimi-menu.bp-kimi-model-menu { right: 8px; bottom: 43px; display: flex; flex-direction: column; width: min(220px, calc(100vw - 32px)); max-height: min(560px, 65vh); border-radius: 18px; overflow: visible; background: var(--bm-bg-card); box-shadow: 0 20px 55px -18px rgb(16 32 51 / .30), 0 2px 8px rgb(16 32 51 / .06); animation: kimi-menu-in var(--kimi-duration-base) var(--kimi-ease-out); }
-.bp-kimi-model-tip { position: absolute; left: calc(100% + 10px); z-index: 6; width: 176px; padding: 9px 10px; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md, 0 14px 40px rgb(0 0 0 / .16)); pointer-events: none; }
+.bp-kimi-model-tip { position: absolute; left: calc(100% + 10px); z-index: 6; width: 176px; padding: 8px 12px; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md, 0 14px 40px rgb(0 0 0 / .16)); pointer-events: none; }
 .bp-kimi-model-tip.is-left { left: auto; right: calc(100% + 10px); }
 .bp-kimi-model-tip strong { display: block; overflow: hidden; color: var(--bm-text-primary); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
-.bp-kimi-model-tip-provider { display: block; margin-top: 1px; color: var(--bm-text-muted); font-size: 11px; }
-.bp-kimi-model-tip p { display: flex; align-items: baseline; gap: 5px; margin: 4px 0 0; color: var(--bm-text-secondary); font-size: 11.5px; }
+.bp-kimi-model-tip-provider { display: block; margin-top: 4px; color: var(--bm-text-muted); font-size: 11px; }
+.bp-kimi-model-tip p { display: flex; align-items: baseline; gap: 4px; margin: 4px 0 0; color: var(--bm-text-secondary); font-size: 11.5px; }
 .bp-kimi-model-tip p span { color: var(--bm-text-muted); font-size: 10px; }
-.bp-kimi-model-subitem { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 4px 7px; border: 0; border-radius: 7px; background: transparent; color: var(--bm-text-secondary); font-size: 12px; text-align: left; }
+.bp-kimi-model-subitem { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 4px 8px; border: 0; border-radius: 7px; background: transparent; color: var(--bm-text-secondary); font-size: 12px; text-align: left; }
 .bp-kimi-model-subitem:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-kimi-model-subitem.active { color: var(--bm-text-primary); }
-.bp-kimi-model-sub.is-efforts { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 9px 7px 9px; }
-.bp-kimi-model-effort { height: 24px; padding: 0 9px; border: 1px solid var(--bm-border-subtle); border-radius: 999px; background: transparent; color: var(--bm-text-secondary); font-size: 10px; }
+.bp-kimi-model-sub.is-efforts { display: flex; flex-wrap: wrap; gap: 4px; padding: 0 8px 8px 8px; }
+.bp-kimi-model-effort { height: 24px; padding: 0 8px; border: 1px solid var(--bm-border-subtle); border-radius: 999px; background: transparent; color: var(--bm-text-secondary); font-size: 10px; }
 .bp-kimi-model-effort:hover { background: var(--bm-bg-hover); }
 .bp-kimi-model-effort.active { border-color: var(--bm-primary); background: var(--bm-primary); color: #fff; }
-.bp-kimi-model-search { display: flex; align-items: center; gap: 7px; height: 38px; padding: 0 12px; border-top: 1px solid var(--bm-border-subtle); color: var(--bm-text-muted); }
+.bp-kimi-model-search { display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 12px; border-top: 1px solid var(--bm-border-subtle); color: var(--bm-text-muted); }
 .bp-kimi-model-search svg { width: 14px; height: 14px; flex: none; }
 .bp-kimi-model-search input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: 0; background: transparent; color: var(--bm-text-primary); font-size: 12px; }
 .bp-kimi-model-search input::placeholder { color: var(--bm-text-muted); }
@@ -410,23 +410,23 @@ onUnmounted(() => {
   box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05);
   font-family: var(--bm-font-body);
 }
-.bp-kimi-model-menu .bp-kimi-model-scroll { padding: 6px 4px 2px 6px; scrollbar-color: rgba(23, 24, 26, .16) transparent; }
-.bp-kimi-model-menu .bp-kimi-model-actions { background: #fff; border-radius: 0 0 14px 14px; padding: 0 5px 5px; }
-.bp-kimi-model-menu .bp-kimi-model-heading { margin: 3px 8px 2px; color: var(--ink-5); font-size: 10.5px; font-weight: 500; }
+.bp-kimi-model-menu .bp-kimi-model-scroll { padding: 8px 4px 4px 8px; scrollbar-color: rgba(23, 24, 26, .16) transparent; }
+.bp-kimi-model-menu .bp-kimi-model-actions { background: #fff; border-radius: 0 0 14px 14px; padding: 0 4px 4px; }
+.bp-kimi-model-menu .bp-kimi-model-heading { margin: 4px 8px 4px; color: var(--ink-5); font-size: 10.5px; font-weight: 500; }
 .bp-kimi-model-menu .bp-kimi-model-recent,
-.bp-kimi-model-menu .bp-kimi-model-item { padding: 5px 8px; border-radius: 8px; }
+.bp-kimi-model-menu .bp-kimi-model-item { padding: 4px 8px; border-radius: 8px; }
 .bp-kimi-model-menu .bp-kimi-model-recent:hover,
 .bp-kimi-model-menu .bp-kimi-model-item:hover { background: var(--surface); }
 .bp-kimi-model-menu .bp-kimi-model-title { color: var(--ink); font-size: 13px; font-weight: 500; }
 .bp-kimi-model-menu .bp-kimi-model-provider { color: var(--ink-5); font-size: 10.5px; }
 .bp-kimi-model-menu .bp-kimi-model-check { width: 13px; height: 13px; color: var(--ink); }
-.bp-kimi-model-menu .bp-kimi-model-divider { height: 1px; margin: 5px 6px; background: var(--line-soft); }
-.bp-kimi-model-menu .bp-kimi-model-action { min-height: 31px; padding: 5px 8px; border-radius: 8px; color: var(--ink-2); font-size: 12px; }
+.bp-kimi-model-menu .bp-kimi-model-divider { height: 1px; margin: 4px 8px; background: var(--line-soft); }
+.bp-kimi-model-menu .bp-kimi-model-action { min-height: 31px; padding: 4px 8px; border-radius: 8px; color: var(--ink-2); font-size: 12px; }
 .bp-kimi-model-menu .bp-kimi-model-action:hover:not(:disabled) { background: var(--surface); color: var(--ink); }
 .bp-kimi-model-menu .bp-kimi-model-action-value { color: var(--ink-4); font-size: 11px; }
 .bp-kimi-model-menu .bp-kimi-model-chevron { width: 10px; height: 10px; color: var(--ink-5); }
 .bp-kimi-model-menu .bp-kimi-model-sub.is-flyout { border: 1px solid var(--edge); border-radius: 12px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); }
-.bp-kimi-model-menu .bp-kimi-model-subitem { min-height: 28px; padding: 4px 7px; border-radius: 7px; color: var(--ink-3); font-size: 12px; }
+.bp-kimi-model-menu .bp-kimi-model-subitem { min-height: 28px; padding: 4px 8px; border-radius: 7px; color: var(--ink-3); font-size: 12px; }
 .bp-kimi-model-menu .bp-kimi-model-subitem:hover { background: var(--surface); color: var(--ink); }
 .bp-kimi-model-menu .bp-kimi-model-subitem.active { color: var(--ink); font-weight: 500; }
 .bp-kimi-model-menu .bp-kimi-model-tip { border: 1px solid var(--edge); border-radius: 12px; background: #fff; box-shadow: 0 14px 36px -10px rgba(23, 24, 26, .18), 0 2px 6px rgba(23, 24, 26, .05); }
@@ -434,7 +434,7 @@ onUnmounted(() => {
 .bp-kimi-model-menu .bp-kimi-model-tip-provider { color: var(--ink-5); font-size: 10.5px; }
 .bp-kimi-model-menu .bp-kimi-model-tip p { color: var(--ink-3); font-size: 11px; }
 .bp-kimi-model-menu .bp-kimi-model-tip p span { color: var(--ink-4); }
-.bp-kimi-model-menu .bp-kimi-model-search { height: 36px; padding: 0 10px; border-top: 1px solid var(--line-soft); color: var(--ink-4); }
+.bp-kimi-model-menu .bp-kimi-model-search { height: 36px; padding: 0 12px; border-top: 1px solid var(--line-soft); color: var(--ink-4); }
 .bp-kimi-model-menu .bp-kimi-model-search svg { width: 12px; height: 12px; }
 .bp-kimi-model-menu .bp-kimi-model-search input { color: var(--ink); font-size: 12px; }
 .bp-kimi-model-menu .bp-kimi-model-search input::placeholder { color: var(--ink-5); }

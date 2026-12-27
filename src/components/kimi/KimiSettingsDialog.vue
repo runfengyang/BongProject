@@ -821,80 +821,80 @@ onBeforeUnmount(() => {
 <style scoped>
 .bp-kimi-settings-overlay { position: fixed; inset: 0; z-index: 220; display: grid; place-items: center; padding: 20px; background: rgb(20 19 16 / .32); backdrop-filter: blur(3px); }
 .bp-kimi-settings { display: flex; width: min(600px, 94vw); max-height: min(700px, 88vh); flex-direction: column; overflow: hidden; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); box-shadow: 0 24px 70px rgb(28 25 20 / .24); }
-.bp-kimi-settings-head { display: flex; align-items: center; justify-content: space-between; padding: 11px 14px 8px; }
+.bp-kimi-settings-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px 8px; }
 .bp-kimi-settings-head h2 { margin: 0; font: 600 14px/1.2 var(--bm-font-display); letter-spacing: -.01em; }
 .bp-kimi-settings-close { display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--bm-border-subtle); border-radius: 50%; background: transparent; color: var(--bm-text-secondary); font-size: 16px; line-height: 1; }
 .bp-kimi-settings-close:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
-.bp-kimi-settings-tabs { display: flex; gap: 3px; padding: 0 14px 8px; border-bottom: 1px solid var(--bm-border-subtle); }
-.bp-kimi-settings-tabs button { height: 25px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-secondary); font-size: 11.5px; }
+.bp-kimi-settings-tabs { display: flex; gap: 4px; padding: 0 16px 8px; border-bottom: 1px solid var(--bm-border-subtle); }
+.bp-kimi-settings-tabs button { height: 25px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-secondary); font-size: 11.5px; }
 .bp-kimi-settings-tabs button:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-kimi-settings-tabs button.active { background: var(--bm-bg-hover); color: var(--bm-text-primary); font-weight: 650; }
-.bp-kimi-settings-body { display: flex; min-height: 0; flex-direction: column; gap: 8px; overflow: auto; padding: 10px 14px 14px; }
-.bp-kimi-account-card { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-sidebar); }
-.bp-kimi-account-main { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
+.bp-kimi-settings-body { display: flex; min-height: 0; flex-direction: column; gap: 8px; overflow: auto; padding: 12px 16px 16px; }
+.bp-kimi-account-card { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-sidebar); }
+.bp-kimi-account-main { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
 .bp-kimi-account-main strong { font-size: 12px; }
 .bp-kimi-account-main span { color: var(--bm-text-muted); font-size: 10px; }
-.bp-kimi-account-actions { display: flex; flex: none; gap: 5px; }
-.bp-kimi-settings-group { display: flex; flex-direction: column; gap: 7px; }
-.bp-kimi-settings-row { display: flex; align-items: center; justify-content: space-between; padding: 5px 0; border-bottom: 1px solid var(--bm-border-subtle); font-size: 11.5px; }
+.bp-kimi-account-actions { display: flex; flex: none; gap: 4px; }
+.bp-kimi-settings-group { display: flex; flex-direction: column; gap: 8px; }
+.bp-kimi-settings-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid var(--bm-border-subtle); font-size: 11.5px; }
 .bp-kimi-settings-row span { color: var(--bm-text-secondary); }
-.bp-kimi-settings-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.bp-kimi-settings-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .bp-kimi-settings-note { margin: 0; color: var(--bm-text-muted); font-size: 10px; line-height: 1.5; }
 .bp-kimi-settings-error { margin: 0; color: #b91c1c; font-size: 10.5px; line-height: 1.5; }
-.bp-kimi-usage { display: flex; flex-direction: column; gap: 4px; padding: 2px 0; }
-.bp-kimi-usage-row { display: grid; grid-template-columns: 64px 1fr 36px; align-items: center; gap: 6px; font-size: 10.5px; color: var(--bm-text-secondary); }
+.bp-kimi-usage { display: flex; flex-direction: column; gap: 4px; padding: 4px 0; }
+.bp-kimi-usage-row { display: grid; grid-template-columns: 64px 1fr 36px; align-items: center; gap: 8px; font-size: 10.5px; color: var(--bm-text-secondary); }
 .bp-kimi-usage-bar { height: 5px; overflow: hidden; border-radius: 999px; background: var(--bm-bg-hover); }
 .bp-kimi-usage-bar i { display: block; height: 100%; border-radius: inherit; background: var(--bm-accent-blue); }
 .bp-kimi-usage-row strong { text-align: right; color: var(--bm-text-primary); font-size: 10.5px; }
-.bp-kimi-login-box { display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-sidebar); font-size: 11px; }
+.bp-kimi-login-box { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-sidebar); font-size: 11px; }
 .bp-kimi-login-box p { margin: 0; }
 .bp-kimi-login-box.is-success { border-color: color-mix(in srgb, #22c55e 40%, var(--bm-border-subtle)); }
 .bp-kimi-login-box.is-error { border-color: color-mix(in srgb, #ef4444 40%, var(--bm-border-subtle)); }
-.bp-kimi-login-link { display: flex; align-items: center; gap: 6px; }
-.bp-kimi-login-link code { min-width: 0; flex: 1; overflow: hidden; padding: 5px 7px; border-radius: 5px; background: var(--bm-bg-card); color: var(--bm-text-secondary); font: 10px/1.4 var(--bm-font-mono, monospace); text-overflow: ellipsis; white-space: nowrap; }
-.bp-kimi-login-code { display: flex; align-items: center; gap: 6px; }
-.bp-kimi-login-code strong { padding: 1px 6px; border-radius: 4px; background: var(--bm-bg-card); font: 600 12px/1.4 var(--bm-font-mono, monospace); letter-spacing: .08em; }
+.bp-kimi-login-link { display: flex; align-items: center; gap: 8px; }
+.bp-kimi-login-link code { min-width: 0; flex: 1; overflow: hidden; padding: 4px 8px; border-radius: 5px; background: var(--bm-bg-card); color: var(--bm-text-secondary); font: 10px/1.4 var(--bm-font-mono, monospace); text-overflow: ellipsis; white-space: nowrap; }
+.bp-kimi-login-code { display: flex; align-items: center; gap: 8px; }
+.bp-kimi-login-code strong { padding: 4px 8px; border-radius: 4px; background: var(--bm-bg-card); font: 600 12px/1.4 var(--bm-font-mono, monospace); letter-spacing: .08em; }
 .bp-kimi-mic-field { display: flex; flex-direction: column; gap: 4px; color: var(--bm-text-secondary); font-size: 11px; }
 .bp-kimi-voice-section-head { display: flex; align-items: center; justify-content: space-between; color: var(--bm-text-secondary); font-size: 11px; }
 .bp-kimi-voice-section-head .bm-btn { min-height: 22px; height: 22px; padding: 0 8px; font-size: 10px; }
-.bp-kimi-model-list { display: flex; flex-direction: column; gap: 5px; }
-.bp-kimi-model-row { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-card); cursor: pointer; outline: none; transition: border-color 140ms ease, background 140ms ease; }
+.bp-kimi-model-list { display: flex; flex-direction: column; gap: 4px; }
+.bp-kimi-model-row { display: flex; align-items: center; gap: 8px; padding: 8px 8px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-card); cursor: pointer; outline: none; transition: border-color 140ms ease, background 140ms ease; }
 .bp-kimi-model-row:hover { background: var(--bm-bg-hover); }
 .bp-kimi-model-row:focus-visible { border-color: var(--bm-accent-blue); }
 .bp-kimi-model-row.is-active { border-color: color-mix(in srgb, var(--bm-accent-blue) 44%, var(--bm-border-subtle)); background: color-mix(in srgb, var(--bm-accent-blue) 5%, var(--bm-bg-card)); }
 .bp-kimi-model-radio { display: grid; flex: none; place-items: center; width: 14px; height: 14px; border: 1px solid var(--bm-border-default); border-radius: 50%; background: var(--bm-bg-card); }
 .bp-kimi-model-row.is-active .bp-kimi-model-radio { border-color: var(--bm-accent-blue); }
 .bp-kimi-model-row.is-active .bp-kimi-model-radio::after { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--bm-accent-blue); }
-.bp-kimi-model-main { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 2px; }
-.bp-kimi-model-title { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.bp-kimi-model-main { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 4px; }
+.bp-kimi-model-title { display: flex; align-items: center; gap: 4px; min-width: 0; }
 .bp-kimi-model-title strong { overflow: hidden; font-size: 11.5px; text-overflow: ellipsis; white-space: nowrap; }
-.bp-kimi-model-tag { flex: none; padding: 1px 5px; border-radius: 999px; background: var(--bm-bg-hover); color: var(--bm-text-secondary); font-size: 9px; line-height: 1.45; }
+.bp-kimi-model-tag { flex: none; padding: 4px 4px; border-radius: 999px; background: var(--bm-bg-hover); color: var(--bm-text-secondary); font-size: 9px; line-height: 1.45; }
 .bp-kimi-model-tag.is-ready { background: color-mix(in srgb, #22c55e 14%, transparent); color: #15803d; }
 .bp-kimi-model-summary { overflow: hidden; color: var(--bm-text-muted); font-size: 9.5px; text-overflow: ellipsis; white-space: nowrap; }
 .bp-kimi-model-download { flex: none; min-height: 22px; height: 22px; padding: 0 8px; font-size: 10px; }
-.bp-kimi-model-progress { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+.bp-kimi-model-progress { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .bp-kimi-model-progress-track { position: relative; flex: 1; min-width: 40px; height: 4px; overflow: hidden; border-radius: 999px; background: var(--bm-bg-hover); }
 .bp-kimi-model-progress-track i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--bm-accent-blue); transition: width 180ms ease; }
 .bp-kimi-model-progress-meta { flex: none; color: var(--bm-text-secondary); font-size: 9.5px; font-variant-numeric: tabular-nums; }
-.bp-kimi-model-progress .bm-btn { flex: none; min-height: 20px; height: 20px; padding: 0 7px; font-size: 9.5px; }
-.bp-kimi-provider { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 9px; border: 1px solid var(--bm-border-subtle); border-radius: 7px; }
-.bp-kimi-provider-main { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
+.bp-kimi-model-progress .bm-btn { flex: none; min-height: 20px; height: 20px; padding: 0 8px; font-size: 9.5px; }
+.bp-kimi-provider { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 8px; border: 1px solid var(--bm-border-subtle); border-radius: 7px; }
+.bp-kimi-provider-main { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
 .bp-kimi-provider-main strong { font-size: 11.5px; }
 .bp-kimi-provider-main span, .bp-kimi-provider-main small { overflow: hidden; color: var(--bm-text-muted); font-size: 9.5px; text-overflow: ellipsis; white-space: nowrap; }
-.bp-kimi-provider-badge { flex: none; padding: 2px 6px; border-radius: 999px; background: color-mix(in srgb, #22c55e 14%, transparent); color: #15803d; font-size: 9.5px; }
-.bp-kimi-provider-actions { display: flex; flex: none; align-items: center; gap: 5px; }
-.bp-kimi-provider-form { display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-sidebar); }
+.bp-kimi-provider-badge { flex: none; padding: 4px 8px; border-radius: 999px; background: color-mix(in srgb, #22c55e 14%, transparent); color: #15803d; font-size: 9.5px; }
+.bp-kimi-provider-actions { display: flex; flex: none; align-items: center; gap: 4px; }
+.bp-kimi-provider-form { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-sidebar); }
 .bp-kimi-provider-form h3 { margin: 0; font-size: 12px; }
-.bp-kimi-provider-form label { display: flex; flex-direction: column; gap: 3px; color: var(--bm-text-secondary); font-size: 10.5px; }
-.bp-kimi-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.bp-kimi-provider-form label { display: flex; flex-direction: column; gap: 4px; color: var(--bm-text-secondary); font-size: 10.5px; }
+.bp-kimi-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .bp-kimi-pmodel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.bp-kimi-pmodel-head .bm-btn { height: 26px; padding: 0 10px; font-size: 11px; }
+.bp-kimi-pmodel-head .bm-btn { height: 26px; padding: 0 12px; font-size: 11px; }
 .bp-kimi-pmodel-title { display: inline-flex; align-items: baseline; gap: 4px; color: var(--bm-text-secondary); font-size: 10.5px; }
 .bp-kimi-pmodel-title i, .bp-kimi-pmodel-labels i { color: #dc2626; font-style: normal; }
 .bp-kimi-pmodel-title small { margin-left: 4px; color: var(--bm-text-muted); font-size: 10px; }
 .bp-kimi-pmodel-labels, .bp-kimi-pmodel-row { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.72fr) minmax(0, 0.9fr) minmax(0, 0.9fr) 26px; gap: 8px; align-items: center; }
 .bp-kimi-pmodel-labels { margin-bottom: -4px; color: var(--bm-text-secondary); font-size: 11px; }
-.bp-kimi-pmodel-row .bm-form-control { width: 100%; height: 32px; padding: 5px 9px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-card); font-size: 12px; }
+.bp-kimi-pmodel-row .bm-form-control { width: 100%; height: 32px; padding: 4px 8px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-card); font-size: 12px; }
 .bp-kimi-provider-trash { display: grid; width: 26px; height: 26px; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-muted); }
 .bp-kimi-provider-trash:hover { background: var(--bm-bg-hover); color: #b91c1c; }
 .bp-kimi-provider-trash svg { width: 14px; height: 14px; }

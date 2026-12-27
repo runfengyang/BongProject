@@ -697,7 +697,6 @@ onUnmounted(() => {
           <EmptyState
             v-if="!loading && !rows.length"
             :title="stats?.papers || dashboard?.total_papers ? '没有匹配的论文' : '还没有论文数据'"
-            :text="stats?.papers || dashboard?.total_papers ? '换一个关键词，或调整左侧筛选。' : '点击右上角「同步顶刊库」开始同步。'"
             icon="search"
           />
           <div v-if="loading && !rows.length" class="pw-loading-line">正在加载…</div>

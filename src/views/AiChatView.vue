@@ -9,6 +9,7 @@ let activeKernelSwitchToken = 0
 <script setup>
 import { computed, defineAsyncComponent, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { openInLatex } from '../utils/latex-file.mjs'
 import { errorMessage } from '../stores/project-store'
 import { useWorkbenchStore } from '../stores/workbench-store'
 import { useKimiLiveStore } from '../stores/kimi-live-store'
@@ -112,7 +113,7 @@ function persistChatMode(projectId, mode) {
 }
 const chatMode = ref(readChatMode(props.projectId))
 const activeSource = computed(() => chatMode.value === 'opencode' ? 'opencode' : 'kimi')
-const kernelLabel = computed(() => chatMode.value === 'opencode' ? 'OpenCode' : 'Kimi')
+const kernelLabel = computed(() => chatMode.value === 'opencode' ? 'AI' : 'Kimi')
 async function syncViewKernel() {
   const mode = chatMode.value
   persistChatMode(props.projectId, mode)
@@ -378,6 +379,7 @@ const forkDialog = ref(null)
 const forkInput = ref(null)
 const forkDraft = ref('')
 const forkTarget = ref(null)
+const forkBefore = ref('')
 const forkPending = ref(false)
 const forkError = ref('')
 const deleteDialog = ref(null)
@@ -1353,14 +1355,66 @@ async function copyText(text, key) {
     notice.value = errorMessage(failure)
   }
 }
-function conversationMarkdown() {
-  const lines = [`# ${selected.value?.title || '对话'}`]
-  for (const item of transcript.value) {
+function transcriptMarkdown(title, items) {
+  const lines = [`# ${title || '对话'}`]
+  for (const item of items) {
     if (item.type === 'user' && item.message?.content) lines.push(`\n## 我\n\n${item.message.content}`)
     else if (item.type === 'assistant' && item.message?.content) lines.push(`\n## ${kernelLabel.value}\n\n${item.message.content}`)
     else if (item.type === 'activity' && item.summary) lines.push(`\n> ${item.summary}`)
   }
   return lines.join('\n')
+}
+
+function turnItemsMarkdown(items) {
+  const lines = []
+  for (const item of items) {
+    if (item.type === 'user' && item.message?.content) lines.push(`## 我\n\n${item.message.content}`)
+    else if (item.type === 'assistant' && item.message?.content) lines.push(`## ${kernelLabel.value}\n\n${item.message.content}`)
+    else if (item.type === 'activity' && item.summary) lines.push(`> ${item.summary}`)
+  }
+  return lines.join('\n\n')
+}
+// 每个回合（用户提问 + 助手回复）在最后一条助手消息下方挂一组紧凑操作：复制该段 / 从此分支。
+const turnActions = computed(() => {
+  const map = new Map()
+  const groups = []
+  let current = null
+  for (const item of transcript.value) {
+    if (item.type === 'user') {
+      current = { turnId: String(item.message?.metadata?.turnId || ''), items: [], lastAssistantKey: '', lastAssistantIndex: -1 }
+      groups.push(current)
+    }
+    if (!current) continue
+    current.items.push(item)
+    if (item.type === 'assistant' && item.key !== streamingKey.value) {
+      current.lastAssistantKey = item.key
+    }
+  }
+  const lastTurn = [...groups].reverse().find(group => group.lastAssistantKey)
+  groups.forEach((group, index) => {
+    // 最新一轮的复制/分支由底部操作栏负责，这里不再重复显示
+    if (!group.lastAssistantKey || group === lastTurn) return
+    const next = groups.slice(index + 1).find(entry => entry.turnId)
+    const nextTurnId = next?.turnId || ''
+    map.set(group.lastAssistantKey, {
+      turnId: group.turnId,
+      before: nextTurnId,
+      canBranch: Boolean(nextTurnId),
+      items: group.items,
+      copyKey: `turn:${group.turnId || group.lastAssistantKey}`
+    })
+  })
+  return map
+})
+async function copyTurnConversation(entry) {
+  if (!entry) return
+  const markdown = turnItemsMarkdown(entry.items)
+  if (!markdown.trim()) return
+  await copyText(markdown, entry.copyKey)
+  if (copiedKey.value === entry.copyKey) showToast('该段对话已复制')
+}
+function conversationMarkdown() {
+  return transcriptMarkdown(selected.value?.title, transcript.value)
 }
 async function copyConversation() {
   closeThreadMenu()
@@ -1421,6 +1475,7 @@ async function openDeliveredFile(href) {
   if (!selected.value) return
   try {
     const file = await api.resolveChatFile(props.projectId, selected.value.id, href)
+    if (await openInLatex(router, props.projectId, file)) return
     const result = await workbench.open(props.projectId, file)
     if (result === 'limit') { notice.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
     if (result === 'ok' || result === 'existing') router.push({ name: 'Project', params: { id: props.projectId, section: 'workbench' } })
@@ -1438,6 +1493,7 @@ async function openFileChange(path) {
     try { await api.openPath(path) } catch (failure) { notice.value = errorMessage(failure) }
     return
   }
+  if (await openInLatex(router, props.projectId, file)) return
   try {
     const result = await workbench.open(props.projectId, file)
     if (result === 'limit') { notice.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
@@ -1623,8 +1679,12 @@ function onWorkbenchQuote(event) {
   if (!viewActive.value) return
   if (detail.paneKey && detail.paneKey === props.paneKey) return
   const composer = composerRef.value
-  if (!composer?.appendText) return
-  composer.appendText(detail.text)
+  if (!composer) return
+  if (typeof composer.appendQuote === 'function' && detail.rawText != null) {
+    composer.appendQuote({ rawText: detail.rawText, formatted: detail.text, source: detail.source })
+  } else if (typeof composer.appendText === 'function') {
+    composer.appendText(detail.text)
+  } else return
   event.preventDefault()
 }
 async function searchSelection() {
@@ -2782,9 +2842,10 @@ function forkCurrent() {
   else notice.value = `先选择一条要分叉的 ${kernelLabel.value} 对话`
 }
 
-function openFork(session) {
+function openFork(session, options = {}) {
   closeSessionMenu(false)
   forkTarget.value = session
+  forkBefore.value = String(options.before || '')
   forkDraft.value = `Fork: ${String(session?.title || '对话').slice(0, 190)}`
   forkError.value = ''
   forkPending.value = false
@@ -2792,10 +2853,17 @@ function openFork(session) {
   nextTick(() => forkInput.value?.focus())
 }
 
+function forkFromTurn(entry) {
+  if (!selected.value || !entry) return
+  if (!canFork(selected.value)) { notice.value = `先打开一条可分支的 ${kernelLabel.value} 对话`; return }
+  openFork(selected.value, { before: entry.before })
+}
+
 function closeFork() {
   if (forkPending.value) return
   forkDialog.value?.close()
   forkTarget.value = null
+  forkBefore.value = ''
   forkError.value = ''
 }
 
@@ -2809,9 +2877,10 @@ async function saveFork() {
   forkPending.value = true
   forkError.value = ''
   try {
-    const created = await kimi.fork(apiId, title)
+    const created = await kimi.fork(apiId, title, forkBefore.value)
     forkDialog.value?.close()
     forkTarget.value = null
+    forkBefore.value = ''
     let row = null
     if (created?.chat_row_id) {
       await loadSessions()
@@ -2930,6 +2999,7 @@ function clearViewTimers() {
   clearTimeout(noticeTimer); noticeTimer = null
   clearTimeout(imageNoticeTimer); imageNoticeTimer = null
   clearTimeout(toastTimer); toastTimer = null
+  toast.value = ''
   copiedKey.value = ''
   for (const timer of createdRefreshTimers) clearTimeout(timer)
   createdRefreshTimers = []
@@ -3128,38 +3198,31 @@ watch(transcriptRef, (element, previous) => {
   <div class="bp-chat" :class="{ 'is-rail-collapsed': railCollapsed }" :style="{ '--bp-chat-zoom': chatZoom }" @wheel="onChatZoomWheel" @dragstart="handleChatDragStart">
     <div class="bp-chat-left">
       <aside class="bp-chat-rail" :inert="railCollapsed" :aria-hidden="railCollapsed ? 'true' : undefined">
-        <div class="bp-chat-rail-head">
-          <template v-if="!searchOpen">
-            <div class="bp-chat-rail-title">
-              <h2 @contextmenu.prevent="openHeadMenu">{{ kernelLabel }}</h2>
-              <KimiStatusBadge v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" @login="openKimiSettings()" />
-            </div>
-            <div class="bp-chat-rail-actions">
-              <button type="button" class="bp-chat-rail-icon" :data-tooltip="`${kernelLabel} 设置`" :aria-label="`${kernelLabel} 设置`" @click="openKimiSettings()">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
-              </button>
-              <button v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" type="button" class="bp-chat-refresh" :class="{ spinning: scanning }" :disabled="scanning" data-tooltip="重新扫描对话" aria-label="重新扫描对话" @click="scanChats(true)">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg>
-              </button>
-              <button v-if="!CHAT_OPENCODE_ONLY" type="button" class="bp-chat-mode-toggle" :data-tooltip="chatMode === 'kimi' ? '切换到 OpenCode' : '切换到 Kimi 对话'" :aria-label="chatMode === 'kimi' ? '切换到 OpenCode' : '切换到 Kimi 对话'" @click="setChatMode(chatMode === 'kimi' ? 'opencode' : 'kimi')">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="7.2" y="3.6" width="9.6" height="16.8" rx="4.8"/><circle cx="12" cy="8" r="2.1" fill="currentColor" stroke="none"/></svg>
-              </button>
-            </div>
-          </template>
-          <div v-else class="bp-chat-head-search">
+        <div v-if="searchOpen" class="bp-chat-new-row is-search">
+          <div class="bp-chat-head-search">
             <svg class="bp-chat-seek-lens" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
             <input ref="searchInput" v-model="query" type="search" placeholder="搜索对话…" aria-label="搜索对话" autocomplete="off" @input="scheduleSearch" @keydown.esc.prevent="closeSearch">
             <kbd class="bp-chat-seek-kbd">Esc</kbd>
             <button type="button" class="bp-chat-search-close" title="关闭搜索" aria-label="关闭搜索" @click="closeSearch">×</button>
           </div>
         </div>
-        <div v-if="!searchOpen" class="bp-chat-new-row">
+        <div v-else class="bp-chat-new-row">
           <button type="button" class="bp-chat-new-session" :disabled="!kimi.status?.authenticated" :title="`新建 ${kernelLabel} 对话`" :aria-label="`新建 ${kernelLabel} 对话`" @click="beginDraft">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
             <span>新对话</span>
           </button>
+          <KimiStatusBadge v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" @login="openKimiSettings()" />
           <button type="button" class="bp-chat-search-toggle" data-tooltip="搜索对话 (⌘K)" aria-label="搜索对话" @click="openSearch">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
+          </button>
+          <button v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" type="button" class="bp-chat-refresh" :class="{ spinning: scanning }" :disabled="scanning" data-tooltip="重新扫描对话" aria-label="重新扫描对话" @click="scanChats(true)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg>
+          </button>
+          <button v-if="!CHAT_OPENCODE_ONLY" type="button" class="bp-chat-mode-toggle" :data-tooltip="chatMode === 'kimi' ? '切换到 AI' : '切换到 Kimi 对话'" :aria-label="chatMode === 'kimi' ? '切换到 AI' : '切换到 Kimi 对话'" @click="setChatMode(chatMode === 'kimi' ? 'opencode' : 'kimi')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="7.2" y="3.6" width="9.6" height="16.8" rx="4.8"/><circle cx="12" cy="8" r="2.1" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <button type="button" class="bp-chat-settings-toggle" title="设置" aria-label="设置" @click="openKimiSettings()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
           </button>
         </div>
         <div class="bp-chat-status-tabs" role="tablist" :aria-label="`${kernelLabel} 对话状态`">
@@ -3313,8 +3376,17 @@ watch(transcriptRef, (element, previous) => {
                 </footer>
               </article>
 
-              <article v-else-if="item.type === 'assistant'" class="bp-chat-msg bp-chat-assistant-item" :class="{ 'is-streaming': item.key === streamingKey }" :data-key="item.key">
+              <article v-else-if="item.type === 'assistant'" class="bp-chat-msg bp-chat-assistant-item" :class="{ 'is-streaming': item.key === streamingKey, 'has-turn-actions': Boolean(turnActions.get(item.key)) }" :data-key="item.key">
                 <div class="bp-chat-markdown" v-html="item.key === streamingKey ? streamingMarkdownHtml : renderChatMarkdown(item.message.content)"></div>
+                <footer v-if="turnActions.get(item.key)" class="bp-chat-turn-actions">
+                  <button type="button" class="bp-chat-turn-action" :class="{ 'is-copied': copiedKey === turnActions.get(item.key).copyKey }" :title="copiedKey === turnActions.get(item.key).copyKey ? '已复制' : '复制这段对话'" :aria-label="copiedKey === turnActions.get(item.key).copyKey ? '已复制' : '复制这段对话'" @click="copyTurnConversation(turnActions.get(item.key))">
+                    <svg v-if="copiedKey !== turnActions.get(item.key).copyKey" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"/></svg>
+                    <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
+                  </button>
+                  <button v-if="selected && canFork(selected) && turnActions.get(item.key).canBranch" type="button" class="bp-chat-turn-action" :disabled="busyNow" title="从此处分叉对话" aria-label="从此处分叉对话" @click="forkFromTurn(turnActions.get(item.key))">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 7v10M8 17c5 0 8-2 8-6"/></svg>
+                  </button>
+                </footer>
               </article>
 
               <details v-else-if="item.type === 'commentary-group'" class="bp-chat-msg bp-chat-commentary" @toggle="onGroupToggle(item, $event)">
@@ -3612,7 +3684,7 @@ watch(transcriptRef, (element, previous) => {
           <label>新对话标题
             <input ref="forkInput" v-model="forkDraft" class="bm-form-control" maxlength="200" required aria-describedby="chat-fork-error">
           </label>
-          <p class="bp-chat-fork-hint">会复制当前对话的上下文、状态与文件引用，新对话出现在同一个工作区。</p>
+          <p class="bp-chat-fork-hint">{{ forkBefore ? '会复制到此处为止的上下文、状态与文件引用，新对话出现在同一个工作区。' : '会复制当前对话的上下文、状态与文件引用，新对话出现在同一个工作区。' }}</p>
           <p v-if="forkError" id="chat-fork-error" class="bp-error" role="alert">{{ forkError }}</p>
         </div>
         <footer class="bm-modal-footer">
@@ -3626,8 +3698,8 @@ watch(transcriptRef, (element, previous) => {
       <form @submit.prevent="saveDelete">
         <header class="bm-modal-header"><h2 id="chat-delete-title">删除对话</h2></header>
         <div class="bm-modal-body">
-          <p v-if="deleteTargets.length > 1" class="bp-chat-fork-hint">将删除选中的 {{ deleteTargets.length }} 个对话。{{ deleteTargets.some(item => item.source === 'kimi') ? 'Kimi 会话会同时从本地会话存储中删除，' : '' }}{{ deleteTargets.some(item => item.source === 'opencode') ? 'OpenCode 会话会同时从本地会话存储中删除，' : '' }}操作不可撤销。</p>
-          <p v-else class="bp-chat-fork-hint">将删除《{{ deleteTarget?.title || '这段对话' }}》。{{ deleteTarget?.source === 'kimi' ? 'Kimi 会话会同时从本地会话存储中删除，' : deleteTarget?.source === 'opencode' ? 'OpenCode 会话会同时从本地会话存储中删除，' : '' }}操作不可撤销。</p>
+          <p v-if="deleteTargets.length > 1" class="bp-chat-fork-hint">将删除选中的 {{ deleteTargets.length }} 个对话。{{ deleteTargets.some(item => item.source === 'kimi') ? 'Kimi 会话会同时从本地会话存储中删除，' : '' }}{{ deleteTargets.some(item => item.source === 'opencode') ? 'AI 会话会同时从本地会话存储中删除，' : '' }}操作不可撤销。</p>
+          <p v-else class="bp-chat-fork-hint">将删除《{{ deleteTarget?.title || '这段对话' }}》。{{ deleteTarget?.source === 'kimi' ? 'Kimi 会话会同时从本地会话存储中删除，' : deleteTarget?.source === 'opencode' ? 'AI 会话会同时从本地会话存储中删除，' : '' }}操作不可撤销。</p>
           <p v-if="deleteError" class="bp-error" role="alert">{{ deleteError }}</p>
         </div>
         <footer class="bm-modal-footer">
@@ -5161,9 +5233,10 @@ watch(transcriptRef, (element, previous) => {
   align-items: center;
   gap: 8px;
   flex: none;
-  padding: 0 12px 10px;
-  margin-top: 2px;
+  padding: 12px 12px 10px;
+  margin-top: 0;
 }
+.bp-chat-new-row.is-search { padding-top: 12px; }
 .bp-chat-new-session {
   display: flex;
   align-items: center;
@@ -5196,7 +5269,8 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
   transition: transform .3s var(--ease-spring);
 }
 .bp-chat-new-session:hover:not(:disabled) svg { transform: scale(1.1); }
-.bp-chat-new-row .bp-chat-search-toggle {
+.bp-chat-new-row .bp-chat-search-toggle,
+.bp-chat-new-row .bp-chat-settings-toggle {
   display: grid;
   place-items: center;
   width: 34px;
@@ -5210,10 +5284,14 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
   box-shadow: 0 1px 2px rgba(23, 24, 26, .03);
   transition: background .14s ease, border-color .14s ease, color .14s ease, transform .22s var(--ease-spring);
 }
-.bp-chat-new-row .bp-chat-search-toggle:hover { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); transform: translateY(-1px); }
-.bp-chat-new-row .bp-chat-search-toggle:active { transform: scale(.94); }
-.bp-chat-new-row .bp-chat-search-toggle svg { width: 15px; height: 15px; transition: transform .3s var(--ease-spring); }
-.bp-chat-new-row .bp-chat-search-toggle:hover svg { transform: scale(1.08); }
+.bp-chat-new-row .bp-chat-search-toggle:hover,
+.bp-chat-new-row .bp-chat-settings-toggle:hover { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); transform: translateY(-1px); }
+.bp-chat-new-row .bp-chat-search-toggle:active,
+.bp-chat-new-row .bp-chat-settings-toggle:active { transform: scale(.94); }
+.bp-chat-new-row .bp-chat-search-toggle svg,
+.bp-chat-new-row .bp-chat-settings-toggle svg { width: 15px; height: 15px; transition: transform .3s var(--ease-spring); }
+.bp-chat-new-row .bp-chat-search-toggle:hover svg,
+.bp-chat-new-row .bp-chat-settings-toggle:hover svg { transform: scale(1.08); }
 .bp-chat-status-tabs { margin: 0 12px 10px; }
 .bp-chat-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 12px 10px; }
 .bp-chat-rail-foot {
@@ -5266,7 +5344,7 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
 }
 @media (prefers-reduced-motion: reduce) {
   .bp-chat-rail, .bp-chat-list-card, .bp-chat-main { transition: none; }
-  .bp-chat-new-session, .bp-chat-new-row .bp-chat-search-toggle, .bp-chat-new-session svg, .bp-chat-new-row .bp-chat-search-toggle svg { transition: none; }
+  .bp-chat-new-session, .bp-chat-new-row .bp-chat-search-toggle, .bp-chat-new-row .bp-chat-settings-toggle, .bp-chat-new-session svg, .bp-chat-new-row .bp-chat-search-toggle svg, .bp-chat-new-row .bp-chat-settings-toggle svg { transition: none; }
 }
 
 /* ── AI 对话：隐藏侧边与底部滚动条滑轨（仍可滚动） ── */
@@ -5338,6 +5416,40 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
 .bp-chat-list-card > .bp-token :deep(.bp-token-label) { font-size: 12px; }
 .bp-chat-list-card > .bp-token :deep(.bp-token-ticker-line) { font-size: 12.5px; height: 18px; line-height: 18px; }
 .bp-chat-list-card > .bp-token :deep(.bp-token-ticker) { height: 18px; }
+/* 每段助手回复下方的紧凑操作：悬浮显示在回复末尾右侧，绝对定位不占额外行高 */
+.bp-chat-assistant-item { position: relative; }
+.bp-chat-turn-actions {
+  position: absolute;
+  top: calc(100% + 1px);
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  opacity: 0;
+  transition: opacity .14s ease;
+}
+.bp-chat-assistant-item:hover .bp-chat-turn-actions,
+.bp-chat-assistant-item:focus-within .bp-chat-turn-actions { opacity: 1; }
+.bp-chat-turn-action {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-4);
+  transition: background .12s ease, color .12s ease;
+}
+.bp-chat-turn-action:hover:not(:disabled) { background: var(--surface); color: var(--ink); }
+.bp-chat-turn-action:disabled { opacity: .4; cursor: default; }
+.bp-chat-turn-action.is-copied { color: var(--ok); }
+.bp-chat-turn-action svg { width: 12.5px; height: 12.5px; }
+@media (prefers-reduced-motion: reduce) {
+  .bp-chat-turn-actions, .bp-chat-turn-action { transition: none; }
+}
 @media (prefers-reduced-motion: reduce) {
   .bp-chat-left { transition: none; }
   .bp-chat-rail, .bp-chat-list-card, .bp-chat-main { animation: none; }

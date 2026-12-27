@@ -17,7 +17,7 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'Projects', component: ProjectOverviewView },
     { path: '/explore', redirect: '/' },
-    { path: '/projects/:id(\\d+)/:section(workbench|assets|detail|literature|notes|chat|tasks)?', name: 'Project', component: ProjectWorkspaceView, props: route => ({ projectId: Number(route.params.id), section: route.params.section || 'assets' }) },
+    { path: '/projects/:id(\\d+)/:section(workbench|assets|detail|literature|notes|chat|tasks|latex)?', name: 'Project', component: ProjectWorkspaceView, props: route => ({ projectId: Number(route.params.id), section: route.params.section || 'assets' }) },
     {
       path: '/paper-watch',
       component: PaperWatchView,

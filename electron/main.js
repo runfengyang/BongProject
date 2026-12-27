@@ -1,3 +1,4 @@
+const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL, fileURLToPath } = require('node:url')
 const fs = require('node:fs')
@@ -13,6 +14,7 @@ const { BongMasterService } = require('./services/bongmaster-service')
 const { syncProjects: syncBongmasterProjects, migrateProjectNotes } = require('./services/project-sync-service')
 const { LocalNotesService } = require('./services/local-notes-service')
 const { NoteImageService } = require('./services/note-image-service')
+const { buildNotePrintHtml, sanitizePdfFilename } = require('./services/note-pdf-service')
 const { ChatService } = require('./services/chat-service')
 const { KimiLiveService } = require('./services/kimi-live-service')
 const { OpenCodeUpdater } = require('./services/opencode-updater')
@@ -31,7 +33,10 @@ const { QuotaService } = require('./services/quota-service')
 const { QuotaSettingsStore } = require('./services/quota-settings')
 const { PdfEngineService } = require('./services/pdf-engine-service')
 const { editPdf: editPdfWithDarkline, resolveBinary: resolveDarklineBinary, darklineRoot: resolveDarklineRoot } = require('./services/darkline-service')
+const { magicScraperMcpServer } = require('./services/magic-scraper-service')
 const { DarklineWebService } = require('./services/darkline-web-service')
+const { PapilotService, cleanError: papilotError } = require('./services/papilot-service')
+const { TexcraftService } = require('./services/texcraft-service')
 const { BrowserService } = require('./services/browser-service')
 const { BrowserSettingsService } = require('./services/browser-settings-service')
 const { ChromeImportService, browserConfig, mergeImportStates } = require('./services/chrome-import-service')
@@ -41,6 +46,7 @@ const { PasswordService } = require('./services/password-service')
 const { editableContextMenuTemplate } = require('./services/edit-context-menu')
 const { listenForBrowserOpens, normalizeExternalUrl } = require('./services/browser-bridge-service')
 const { listenForPdfEditRequests } = require('./services/pdf-edit-bridge-service')
+const { listenForTexcraftRequests } = require('./services/texcraft-bridge-service')
 const { ocrPdf, ocrText } = require('./services/pdf-ocr-service')
 const voice = require('./services/voice-service')
 const updateService = require('./services/update-service')
@@ -87,7 +93,7 @@ if (!dataDir && !isMcpServerMode) {
     }
   } catch { /* 注册失败时仍可复制地址 */ }
 }
-const DEEP_LINK_SECTIONS = new Set(['workbench', 'assets', 'detail', 'literature', 'notes', 'chat', 'tasks'])
+const DEEP_LINK_SECTIONS = new Set(['workbench', 'assets', 'detail', 'literature', 'notes', 'chat', 'tasks', 'latex'])
 function parseDeepLink(raw) {
   const value = String(raw || '').trim()
   if (!value.toLowerCase().startsWith(`${DEEP_LINK_SCHEME}:`)) return null
@@ -164,6 +170,7 @@ let navFloat = null
 const workbenchWatch = new WorkbenchWatchService()
 let chatKernelMode = 'opencode'
 let localTasks
+let submissionService
 let activityService
 let quotaService
 let quotaSettings
@@ -171,8 +178,11 @@ let browserService
 let passwordService = null
 let passwordIpcRegistered = false
 let darklineWebService
+let papilotService
+let texcraftService
 let browserBridge
 let pdfEditBridge
+let texcraftBridge
 let browserSettings
 let browserImports = {}
 let paperWatch
@@ -514,8 +524,56 @@ function chatOpenCodeOnly() {
   return appPackage.kimiKernel !== true
 }
 
+// 投稿进展（SubmissionService / 投稿抓取 IPC）默认不进构建；
+// 需要时把 package.json 的 submissionTracking 改为 true 并重新打包。
+function submissionTrackingEnabled() {
+  return appPackage.submissionTracking === true
+}
+
+// release 构建不依赖 BongMaster；个人版在未安装/打不开 BongMaster 数据库时，任务、提醒、日程、便签也自动落到本地库。
+function useLocalBmStore() {
+  if (opencodeOnlyMode()) return true
+  try { return !bongmaster?.status?.()?.available } catch { return true }
+}
+
+function useLocalNotes(project) {
+  return useLocalBmStore() || !project?.bongmaster_id
+}
+
+function localFormalTaskRow(task = {}) {
+  const done = Boolean(task.is_completed)
+  return {
+    id: task.id,
+    source: 'bm-task',
+    title: task.title || '',
+    status: done ? '已完成' : '待办',
+    priority: task.priority || '中',
+    assignee: '',
+    date: task.date || '',
+    notes: task.notes || '',
+    tags: task.tags || '',
+    is_completed: done,
+    is_archived: false,
+    completed_at: done ? task.updated_at || '' : '',
+    updated_at: task.updated_at || ''
+  }
+}
+
+function formalInputToLocal(input = {}) {
+  const out = {
+    title: input.title !== undefined ? input.title : input.name,
+    date: input.date !== undefined ? input.date : input.due_date,
+    notes: input.notes !== undefined ? input.notes : input.description,
+    tags: input.tags,
+    priority: input.priority
+  }
+  if (input.is_completed !== undefined) out.is_completed = Boolean(input.is_completed)
+  else if (input.status !== undefined) out.is_completed = input.status === '已完成'
+  return out
+}
+
 function readChatKernelMode() {
-  if (opencodeOnlyMode() || chatOpenCodeOnly()) return 'opencode'
+  if (chatOpenCodeOnly()) return 'opencode'
   try {
     const state = JSON.parse(fs.readFileSync(chatKernelStatePath(), 'utf8'))
     return state?.mode === 'opencode' ? 'opencode' : 'kimi'
@@ -706,12 +764,11 @@ async function saveWebToLiterature(projectId, key, options = {}) {
   let attached = false
   try {
     if (options.attachPdf !== false && !item.attachment_path) {
-      const fallback = /\.pdf(?:$|\?)/i.test(meta.url || '') ? meta.url : ''
+      const fallback = /\.pdf(?:[?#]|$)/i.test(meta.url || '') ? meta.url : ''
       const pdf = await browserService.fetchPdf(projectId, key, meta.pdfUrl || fallback)
       if (pdf) {
         item = await literatureService.attachPath(projectId, item.id, pdf.path, pdf.name)
         attached = true
-        fs.promises.rm(pdf.path, { force: true }).catch(() => {})
       }
     }
   } catch { /* 文献已保存，附件失败不影响结果 */ }
@@ -1346,6 +1403,131 @@ function setupHandlers() {
   })
   receive('darkline-web:setBounds', bounds => Boolean(darklineWebService?.setBounds(bounds)))
   receive('darkline-web:close', () => (darklineWebService ? darklineWebService.requestClose() : { closed: true }))
+  const requirePapilot = () => {
+    if (!papilotService) throw new Error('LaTeX 服务尚未就绪')
+    return papilotService
+  }
+  const papilotCall = async work => {
+    try {
+      return { ok: true, value: await work() }
+    } catch (error) {
+      return { ok: false, error: papilotError(error), status: Number(error?.status) || 0, signIn: String(error?.signIn || '') }
+    }
+  }
+  receive('latex:overleafState', () => papilotCall(() => requirePapilot().overleafState()))
+  receive('latex:overleafProjects', origin => papilotCall(() => requirePapilot().overleafProjects(origin)))
+  receive('latex:overleafBrowsers', origin => papilotCall(() => requirePapilot().overleafBrowsers(origin)))
+  receive('latex:overleafSignIn', input => papilotCall(() => requirePapilot().overleafSignIn(input || {})))
+  receive('latex:overleafCompare', (papilotId, url) => papilotCall(() => requirePapilot().overleafCompare(papilotId, url)))
+  receive('latex:overleafLink', (papilotId, input) => papilotCall(async () => {
+    // 一个 Overleaf 项目只能关联一个 BongProject 项目：被别的项目关联过就拒绝。
+    const guard = texcraftService?.checkOverleafLinkAllowed?.(papilotId, input?.url)
+    if (guard) { const error = new Error(guard.error); error.status = 409; throw error }
+    const result = await requirePapilot().overleafLink(papilotId, input || {})
+    texcraftService?.recordOverleafLink?.(papilotId, input?.url)
+    texcraftService?.markOverleafRootsStale?.()
+    return result
+  }))
+  receive('latex:overleafUnlink', papilotId => papilotCall(async () => {
+    const result = await requirePapilot().overleafUnlink(papilotId)
+    texcraftService?.forgetOverleafLink?.(papilotId)
+    texcraftService?.markOverleafRootsStale?.()
+    return result
+  }))
+  receive('latex:overleafRetry', papilotId => papilotCall(() => requirePapilot().overleafRetry(papilotId)))
+  receive('latex:overleafConflict', (papilotId, conflict, action) => papilotCall(() => requirePapilot().overleafConflict(papilotId, conflict, action)))
+  // Overleaf 账号（登录窗口、Cookie 读取）统一由 TexcraftService 管理，设置页与 Overleaf 视图共用。
+  receive('latex:overleafCookies', () => (texcraftService ? texcraftService.overleafCookies() : { cookies: '', source: '' }))
+  receive('latex:overleafLoginStart', () => {
+    if (!texcraftService) throw new Error('LaTeX 服务尚未就绪')
+    return texcraftService.startOverleafLogin()
+  })
+  receive('latex:overleafLoginStop', () => (texcraftService ? texcraftService.stopOverleafLogin() : { ok: true }))
+  receive('latex:overleafSignOut', () => (texcraftService ? texcraftService.overleafSignOut() : { signedIn: false }))
+  receive('latex:overleafSettings', () => (texcraftService ? texcraftService.overleafSettings() : { signedIn: false, email: '', origin: '', busy: '', error: '', loginOpen: false }))
+  receive('latex:overleafImport', async (projectId, url) => {
+    if (!texcraftService) throw new Error('LaTeX 服务尚未就绪')
+    return { ok: true, value: await texcraftService.overleafImport({ projectId, url }) }
+  })
+  receive('texcraft:status', () => ({
+    installed: Boolean(texcraftService && !texcraftService.runtimeError()),
+    error: texcraftService?.runtimeError() || ''
+  }))
+  receive('texcraft:open', input => {
+    const payload = { ...(input || {}) }
+    // 程序化调用未指定目录时的兜底；LaTeX 视图无目标时走开始界面，不会调用这里。
+    if (!payload.file && !payload.sourceRoot) {
+      try {
+        const roots = projectDirectoryRoots(payload.projectId)
+        const hasTex = dir => { try { return fs.readdirSync(dir).some(name => /\.tex$/i.test(name)) } catch { return false } }
+        payload.sourceRoot = roots.find(hasTex) || roots[0] || ''
+      } catch { /* ignore */ }
+    }
+    return requireTexcraft().open(payload)
+  })
+  receive('texcraft:setBounds', (bounds, input) => Boolean(texcraftService?.setBounds(bounds || {}, input || {})))
+  receive('texcraft:show', input => Boolean(texcraftService?.show(input || null)))
+  receive('texcraft:hide', input => Boolean(texcraftService?.hide(input || null)))
+  receive('texcraft:syncFromDisk', () => Boolean(texcraftService?.syncFromDisk()))
+  const requireTexcraft = () => {
+    if (!texcraftService) throw new Error('TeXCraft 服务尚未就绪')
+    return texcraftService
+  }
+  const texcraftBridge = (channel, handler) => {
+    ipcMain.handle(channel, (event, ...args) => {
+      const service = texcraftService
+      if (!service || !service.entryForSender(event.sender)) throw new Error('请求来源无效')
+      return handler(service, event.sender, ...args)
+    })
+  }
+  texcraftBridge('texcraft:bridge:project', (service, sender) => service.currentSeedFor(sender))
+  texcraftBridge('texcraft:bridge:compile', (service, sender, job) => service.compileFor(sender, job || {}))
+  texcraftBridge('texcraft:bridge:saveSnapshot', (service, sender, snapshot) => Promise.resolve(service.writeFilesFor(sender, snapshot || {})).then(result => ({ ok: true, ...result })))
+  texcraftBridge('texcraft:bridge:comments', (service, sender, comments) => { service.setCommentsFor(sender, comments); return { ok: true } })
+  texcraftBridge('texcraft:bridge:reviews', (service, sender, record) => service.setReviewsFor(sender, record || {}))
+  texcraftBridge('texcraft:reviewAction', (service, sender, input) => { void service.reviewActionFor(sender, input || {}).catch(() => {}); return { ok: true, started: true } })
+  texcraftBridge('texcraft:bridge:aiEdit', (service, sender, job) => service.aiEditFor(sender, job || {}))
+  texcraftBridge('texcraft:bridge:aiAbort', (service, sender) => service.aiAbortFor(sender))
+  texcraftBridge('texcraft:bridge:openOverleaf', service => service.openOverleaf())
+  const texcraftSync = (channel, handler) => {
+    ipcMain.on(channel, (event, ...args) => {
+      const service = texcraftService
+      if (!service || !service.entryForSender(event.sender)) { event.returnValue = null; return }
+      try { event.returnValue = handler(service, event.sender, ...args) } catch { event.returnValue = null }
+    })
+  }
+  texcraftSync('texcraft:bridge:fontFilesSync', service => service.fontFiles())
+  texcraftSync('texcraft:bridge:themeSync', service => service.hostTheme())
+  texcraftSync('texcraft:bridge:texInfoSync', service => service.texInfo())
+  texcraftSync('texcraft:bridge:missingPkgsSync', service => service.missingPackages())
+  texcraftSync('texcraft:bridge:pkgStatusSync', service => service.packageStatus())
+  texcraftSync('texcraft:bridge:aiSettingsSync', service => service.aiSettings())
+  texcraftSync('texcraft:bridge:aiModelsSync', service => service.aiModels || [])
+  texcraftSync('texcraft:bridge:overleafSettingsSync', service => service.overleafSettings())
+  texcraftSync('texcraft:bridge:foldersSync', (service, sender) => service.foldersFor(service.entryForSender(sender)))
+  texcraftSync('texcraft:bridge:folderPinSync', (service, sender, ...rest) => service.toggleFolderPinFor(sender, rest[0] || {}))
+  texcraftSync('texcraft:bridge:folderUnpinSync', (service, sender, ...rest) => service.unpinFolderFor(sender, rest[0] || ''))
+  texcraftSync('texcraft:bridge:folderHideSync', (service, sender, ...rest) => service.hideFolderFor(sender, rest[0] || ''))
+  texcraftSync('texcraft:bridge:formulaStartSync', (service, sender, ...rest) => service.formulaStart(rest[0] || {}))
+  texcraftSync('texcraft:bridge:formulaPollSync', (service, sender, ...rest) => service.formulaPoll(rest[0] || ''))
+  ipcMain.on('texcraft:bridge:overleafActionSync', (event, input) => {
+    const service = texcraftService
+    if (!service || !service.entryForSender(event.sender)) { event.returnValue = null; return }
+    try { event.returnValue = service.overleafAction(input || {}) } catch { event.returnValue = null }
+  })
+  ipcMain.on('texcraft:bridge:aiSettingsSetSync', (event, input) => {
+    const service = texcraftService
+    if (!service || !service.entryForSender(event.sender)) { event.returnValue = null; return }
+    try { event.returnValue = service.setAiSettings(input || {}) } catch { event.returnValue = null }
+  })
+  texcraftBridge('texcraft:bridge:installPkg', (service, sender, name) => service.installPackage(name))
+  texcraftBridge('texcraft:bridge:folderOpen', (service, sender, root) => service.openFolderFor(sender, root))
+  receive('texcraft:aiSettingsGet', () => texcraftService ? texcraftService.aiSettings() : { keepSessions: false })
+  receive('texcraft:aiSettingsSet', input => texcraftService ? texcraftService.setAiSettings(input || {}) : { keepSessions: false })
+  receive('texcraft:setTheme', input => { texcraftService?.setHostTheme(input || {}); return true })
+  receive('texcraft:setLayout', layout => Boolean(texcraftService?.setLayoutMode(layout)))
+  receive('latex:overleafReviewAction', (projectId, input) => texcraftService ? texcraftService.overleafReviewFromRenderer(projectId, input || {}) : { ok: false, error: 'LaTeX 服务尚未就绪' })
+  receive('latex:overleafTrackedChanges', (projectId, fresh) => texcraftService ? texcraftService.overleafTrackedChangesForRenderer(projectId, fresh) : { ok: false, error: 'LaTeX 服务尚未就绪' })
   receive('workbench:get', projectId => database.getWorkbench(projectId))
   receive('workbench:save', (projectId, input) => database.saveWorkbench(projectId, input))
   receive('workbench:watch', (target, kind) => workbenchWatch.subscribe(mainWindow.webContents, target, kind))
@@ -1388,20 +1570,15 @@ function setupHandlers() {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return
     navFloat?.closeMenu()
   })
-  receive('update:check', force => {
-    if (!opencodeOnlyMode()) {
-      return { available: false, disabled: true, reason: 'personal-build', currentVersion: app.getVersion(), latestVersion: '', releaseUrl: '', notes: '', asset: null, parts: [], packaged: app.isPackaged, platform: process.platform }
-    }
-    return updateService.checkForUpdates({ force: Boolean(force) })
-  })
+  receive('update:check', force => updateService.checkForUpdates({ force: Boolean(force) }))
   receive('update:version', () => app.getVersion())
   ipcMain.handle('update:download', event => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
       throw new Error('请求来源无效')
     }
-    if (!opencodeOnlyMode()) throw new Error('个人完整版不参与自动更新')
     return updateService.downloadAndInstall(event.sender)
   })
+  receive('update:installLocal', () => installLocalZipFlow())
   receive('paper-watch:invoke', (command, args) => paperWatch.invoke(String(command || ''), args || {}))
   receive('paper-watch:ai-sync', async payload => {
     try {
@@ -1517,7 +1694,7 @@ function setupHandlers() {
   })
   receive('browser:literature:preview', async (projectId, key) => {
     const meta = await enrichLiteratureMeta(await browserService.captureLiterature(projectId, key))
-    return { meta, hasPdf: Boolean(meta.pdfUrl || /\.pdf(?:$|\?)/i.test(meta.url || '')) }
+    return { meta, hasPdf: Boolean(meta.pdfUrl || meta.isPdf || /\.pdf(?:[?#]|$)/i.test(meta.url || '')) }
   })
   receive('browser:literature:save', (projectId, key, options) => saveWebToLiterature(projectId, key, options || {}))
   receive('browser:project', projectId => {
@@ -1588,10 +1765,10 @@ function setupHandlers() {
     }
     return { type: 'unsupported', name, ext }
   })
-  receive('bongmaster:status', () => bongmaster.status())
+  receive('bongmaster:status', () => opencodeOnlyMode() ? { available: false, disabled: true, error: '', path: '' } : bongmaster.status())
   receive('bongmaster:notes', projectId => {
     const project = database.getProject(projectId)
-    if (!project.bongmaster_id) {
+    if (useLocalNotes(project)) {
       return { linked: false, local: true, available: true, notes: localNotes.listNotes(projectId), error: '', path: '' }
     }
     const status = bongmaster.status()
@@ -1602,49 +1779,100 @@ function setupHandlers() {
   })
   receive('bongmaster:note:create', (projectId, input) => {
     const project = database.getProject(projectId)
-    if (project.bongmaster_id) return bongmaster.createNote(project.bongmaster_id, input)
-    return localNotes.createNote(projectId, input)
+    if (useLocalNotes(project)) return localNotes.createNote(projectId, input)
+    return bongmaster.createNote(project.bongmaster_id, input)
   })
   receive('bongmaster:note:update', (projectId, noteId, input, expectedHash) => {
     const project = database.getProject(projectId)
-    if (project.bongmaster_id) return bongmaster.updateNote(noteId, input, expectedHash)
-    return localNotes.updateNote(projectId, noteId, input, expectedHash)
+    if (useLocalNotes(project)) return localNotes.updateNote(projectId, noteId, input, expectedHash)
+    return bongmaster.updateNote(noteId, input, expectedHash)
   })
   receive('bongmaster:note:delete', (projectId, noteId) => {
     const project = database.getProject(projectId)
-    if (project.bongmaster_id) return bongmaster.deleteNote(noteId)
-    return localNotes.deleteNote(projectId, noteId)
+    if (useLocalNotes(project)) return localNotes.deleteNote(projectId, noteId)
+    return bongmaster.deleteNote(projectId, noteId)
   })
   receive('bongmaster:note:restore', (projectId, noteId) => {
     const project = database.getProject(projectId)
-    if (project.bongmaster_id) return bongmaster.restoreNote(noteId)
-    return localNotes.restoreNote(projectId, noteId)
+    if (useLocalNotes(project)) return localNotes.restoreNote(projectId, noteId)
+    return bongmaster.restoreNote(projectId, noteId)
   })
   receive('bongmaster:categories', projectId => {
     const project = database.getProject(projectId)
-    if (project.bongmaster_id) return bongmaster.listCategories()
-    return localNotes.listCategories(projectId)
+    if (useLocalNotes(project)) return localNotes.listCategories(projectId)
+    return bongmaster.listCategories()
   })
   receive('bongmaster:category:create', (projectId, name) => {
     const project = database.getProject(projectId)
-    if (project.bongmaster_id) return bongmaster.createCategory(name)
-    return localNotes.createCategory(projectId, name)
+    if (useLocalNotes(project)) return localNotes.createCategory(projectId, name)
+    return bongmaster.createCategory(name)
   })
   receive('bongmaster:category:delete', (projectId, name) => {
     const project = database.getProject(projectId)
-    if (project.bongmaster_id) return bongmaster.deleteCategory(name)
-    return localNotes.deleteCategory(projectId, name)
+    if (useLocalNotes(project)) return localNotes.deleteCategory(projectId, name)
+    return bongmaster.deleteCategory(name)
   })
   receive('notes:imageBaseDir', projectId => {
     const project = database.getProject(projectId)
-    return noteImages.baseDirFor(Boolean(project?.bongmaster_id))
+    return noteImages.baseDirFor(!useLocalNotes(project))
   })
   receive('notes:saveImage', (projectId, noteId, imageData, ext) => {
     const project = database.getProject(projectId)
-    return noteImages.saveImage(Boolean(project?.bongmaster_id), noteId, imageData, ext)
+    return noteImages.saveImage(!useLocalNotes(project), noteId, imageData, ext)
+  })
+  receive('notes:exportPdf', async (projectId, input) => {
+    database.getProject(projectId)
+    const title = String(input?.title || '').trim() || '无标题便签'
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: '导出便签为 PDF',
+      defaultPath: `${sanitizePdfFilename(title)}.pdf`,
+      filters: [{ name: 'PDF', extensions: ['pdf'] }]
+    })
+    if (canceled || !filePath) return { success: false, cancelled: true }
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bongproject-note-pdf-'))
+    const tempFile = path.join(tempDir, 'note.html')
+    const printWindow = new BrowserWindow({
+      show: false,
+      width: 900,
+      height: 1200,
+      webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true, backgroundThrottling: false }
+    })
+    try {
+      fs.writeFileSync(tempFile, buildNotePrintHtml({ title, html: String(input?.html || '') }), 'utf8')
+      await printWindow.loadFile(tempFile)
+      await printWindow.webContents.executeJavaScript(`Promise.race([Promise.all(Array.from(document.images).map(img => img.complete ? 0 : new Promise(resolve => { img.onload = resolve; img.onerror = resolve; }))), new Promise(resolve => setTimeout(resolve, 4000))])`).catch(() => {})
+      const pdf = await printWindow.webContents.printToPDF({
+        printBackground: true,
+        pageSize: 'A4',
+        margins: { top: 0.65, bottom: 0.75, left: 0.7, right: 0.7 },
+        displayHeaderFooter: true,
+        headerTemplate: '<span></span>',
+        footerTemplate: '<div style="width:100%;padding:0 0.7in;font-family:-apple-system,BlinkMacSystemFont,sans-serif;font-size:8px;color:#9aa0a6;display:flex;justify-content:center;"><span class="pageNumber"></span>&nbsp;/&nbsp;<span class="totalPages"></span></div>'
+      })
+      fs.writeFileSync(filePath, pdf)
+      return { success: true, filePath }
+    } catch (error) {
+      return { success: false, error: String(error?.message || error || '导出 PDF 失败') }
+    } finally {
+      if (!printWindow.isDestroyed()) printWindow.close()
+      fs.rmSync(tempDir, { recursive: true, force: true })
+    }
   })
   receive('bongmaster:tasks', projectId => {
     const project = database.getProject(projectId)
+    if (useLocalBmStore()) {
+      return {
+        linked: false,
+        local: true,
+        localMode: true,
+        available: true,
+        projectName: project.name,
+        lists: localTasks.reminderLists(),
+        tasks: localTasks.listReminders(projectId),
+        error: '',
+        path: ''
+      }
+    }
     const status = bongmaster.status()
     if (status.available) {
       try { bongmaster.ensureProjectTags(database.listProjects().filter(item => Number(item.focus) === 1)) } catch { /* 标签同步失败不阻塞列表 */ }
@@ -1657,46 +1885,58 @@ function setupHandlers() {
       ...status
     }
   })
-  receive('bongmaster:task:create', (projectId, input) => {
+  receive('bongmaster:task:create', (projectId, input = {}) => {
     const project = database.getProject(projectId)
+    if (useLocalBmStore()) {
+      const isReminder = input.kind === 'reminder'
+      return localTasks.create(projectId, { ...input, list_id: isReminder ? (Number(input.list_id) || 1) : null })
+    }
     return bongmaster.createTask(project, input)
   })
   receive('bongmaster:task:delete', (projectId, taskId) => {
+    if (useLocalBmStore()) return localTasks.remove(projectId, Number(taskId))
     const project = database.getProject(projectId)
     const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
     if (!related) throw new Error('只能删除与本项目相关的任务或提醒')
     return bongmaster.deleteTask(taskId)
   })
   receive('bongmaster:task:complete', (projectId, taskId, completed) => {
+    if (useLocalBmStore()) return localTasks.setCompleted(projectId, Number(taskId), completed)
     const project = database.getProject(projectId)
     const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
     if (!related) throw new Error('只能更新与本项目相关的任务或提醒')
     return bongmaster.setTaskCompleted(taskId, completed)
   })
   receive('bongmaster:task:get', (projectId, taskId) => {
+    if (useLocalBmStore()) return localTasks.get(projectId, Number(taskId))
     const project = database.getProject(projectId)
     const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
     if (!related) throw new Error('只能查看与本项目相关的任务或提醒')
     return bongmaster.taskBundle(taskId)
   })
   receive('bongmaster:task:update', (projectId, taskId, patch) => {
+    if (useLocalBmStore()) return localTasks.update(projectId, Number(taskId), patch)
     const project = database.getProject(projectId)
     const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
     if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
     return bongmaster.updateTask(taskId, patch)
   })
   receive('bongmaster:task:subtask:create', (projectId, taskId, title) => {
+    if (useLocalBmStore()) return localTasks.createSubtask(projectId, Number(taskId), title)
     const project = database.getProject(projectId)
     const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
     if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
     return bongmaster.createSubtask(taskId, title)
   })
-  receive('bongmaster:task:subtask:update', (projectId, subtaskId, patch) => bongmaster.updateSubtask(subtaskId, patch))
-  receive('bongmaster:task:subtask:delete', (projectId, subtaskId) => bongmaster.deleteSubtask(subtaskId))
-  receive('bongmaster:task:attachment:add', async (projectId, taskId) => {
-    const project = database.getProject(projectId)
-    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
-    if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
+  receive('bongmaster:task:subtask:update', (projectId, subtaskId, patch) => {
+    if (useLocalBmStore()) return localTasks.updateSubtask(projectId, Number(subtaskId), patch)
+    return bongmaster.updateSubtask(subtaskId, patch)
+  })
+  receive('bongmaster:task:subtask:delete', (projectId, subtaskId) => {
+    if (useLocalBmStore()) return localTasks.deleteSubtask(projectId, Number(subtaskId))
+    return bongmaster.deleteSubtask(subtaskId)
+  })
+  const addTaskAttachmentViaDialog = async (projectId, taskId, useLocal) => {
     const picked = await dialog.showOpenDialog(mainWindow, { properties: ['openFile'] })
     if (picked.canceled || !picked.filePaths.length) return null
     const file = picked.filePaths[0]
@@ -1705,16 +1945,35 @@ function setupHandlers() {
     const buffer = await fs.promises.readFile(file)
     const ext = path.extname(file).toLowerCase()
     const mime = ({ '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.csv': 'text/csv', '.txt': 'text/plain', '.md': 'text/markdown', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })[ext] || 'application/octet-stream'
+    if (useLocal) return localTasks.addAttachment(projectId, Number(taskId), { name: path.basename(file), buffer, mime })
     return bongmaster.addAttachment(taskId, { name: path.basename(file), buffer, mime })
+  }
+  receive('bongmaster:task:attachment:add', async (projectId, taskId) => {
+    if (useLocalBmStore()) return addTaskAttachmentViaDialog(projectId, taskId, true)
+    const project = database.getProject(projectId)
+    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
+    if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
+    return addTaskAttachmentViaDialog(projectId, taskId, false)
   })
   receive('bongmaster:task:attachment:open', (projectId, attachmentId) => {
+    if (useLocalBmStore()) {
+      const file = localTasks.attachmentPath(projectId, Number(attachmentId))
+      if (!file) throw new Error('附件不存在')
+      return shell.openPath(file)
+    }
     const attachment = bongmaster.attachmentById(attachmentId)
     if (!attachment) throw new Error('附件不存在')
     return shell.openPath(attachment.path)
   })
-  receive('bongmaster:task:attachment:delete', (projectId, attachmentId) => bongmaster.deleteAttachment(attachmentId))
+  receive('bongmaster:task:attachment:delete', (projectId, attachmentId) => {
+    if (useLocalBmStore()) return localTasks.deleteAttachment(projectId, Number(attachmentId))
+    return bongmaster.deleteAttachment(attachmentId)
+  })
   receive('bongmaster:formal-tasks', projectId => {
     const project = database.getProject(projectId)
+    if (useLocalBmStore()) {
+      return { linked: false, local: true, localMode: true, available: true, projectName: project.name, tasks: localTasks.list(projectId).map(localFormalTaskRow), error: '', path: '' }
+    }
     const status = bongmaster.status()
     return {
       linked: Boolean(project.bongmaster_id),
@@ -1724,23 +1983,43 @@ function setupHandlers() {
     }
   })
   receive('bongmaster:formal-task:get', (projectId, taskId) => {
+    if (useLocalBmStore()) return localFormalTaskRow(localTasks.get(projectId, Number(taskId)).task)
     const project = database.getProject(projectId)
     return bongmaster.formalTaskRow(bongmaster.formalTask(project, taskId))
   })
-  receive('bongmaster:formal-task:create', (projectId, input) => bongmaster.createFormalTask(database.getProject(projectId), input))
-  receive('bongmaster:formal-task:update', (projectId, taskId, patch) => bongmaster.updateFormalTask(database.getProject(projectId), taskId, patch))
-  receive('bongmaster:formal-task:delete', (projectId, taskId) => bongmaster.deleteFormalTask(database.getProject(projectId), taskId))
-  receive('bongmaster:calendars', () => bongmaster.calendarList())
+  receive('bongmaster:formal-task:create', (projectId, input) => {
+    if (useLocalBmStore()) return localFormalTaskRow(localTasks.create(projectId, formalInputToLocal(input)))
+    return bongmaster.createFormalTask(database.getProject(projectId), input)
+  })
+  receive('bongmaster:formal-task:update', (projectId, taskId, patch) => {
+    if (useLocalBmStore()) return localFormalTaskRow(localTasks.update(projectId, Number(taskId), formalInputToLocal(patch)))
+    return bongmaster.updateFormalTask(database.getProject(projectId), taskId, patch)
+  })
+  receive('bongmaster:formal-task:delete', (projectId, taskId) => {
+    if (useLocalBmStore()) return localTasks.remove(projectId, Number(taskId))
+    return bongmaster.deleteFormalTask(database.getProject(projectId), taskId)
+  })
+  receive('bongmaster:calendars', () => useLocalBmStore() ? localTasks.calendarList() : bongmaster.calendarList())
   receive('bongmaster:events', projectId => {
     const project = database.getProject(projectId)
+    if (useLocalBmStore()) return localTasks.listEvents(projectId)
     return bongmaster.status().available ? bongmaster.listProjectEvents(project) : []
   })
   receive('bongmaster:event:create', (projectId, input) => {
     const project = database.getProject(projectId)
+    if (useLocalBmStore()) return localTasks.createEvent(projectId, input)
     return bongmaster.createEvent(input, project)
   })
-  receive('bongmaster:event:update', (projectId, eventId, patch) => { database.getProject(projectId); return bongmaster.updateEvent(eventId, patch) })
-  receive('bongmaster:event:delete', (projectId, eventId) => { database.getProject(projectId); return bongmaster.deleteEvent(eventId) })
+  receive('bongmaster:event:update', (projectId, eventId, patch) => {
+    database.getProject(projectId)
+    if (useLocalBmStore()) return localTasks.updateEvent(projectId, Number(eventId), patch)
+    return bongmaster.updateEvent(eventId, patch)
+  })
+  receive('bongmaster:event:delete', (projectId, eventId) => {
+    database.getProject(projectId)
+    if (useLocalBmStore()) return localTasks.deleteEvent(projectId, Number(eventId))
+    return bongmaster.deleteEvent(eventId)
+  })
   receive('localtask:list', projectId => { database.getProject(projectId); return localTasks.list(projectId) })
   receive('localtask:get', (projectId, taskId) => { database.getProject(projectId); return localTasks.get(projectId, taskId) })
   receive('localtask:create', (projectId, input) => { database.getProject(projectId); return localTasks.create(projectId, input) })
@@ -1752,15 +2031,7 @@ function setupHandlers() {
   receive('localtask:subtask:delete', (projectId, subtaskId) => localTasks.deleteSubtask(projectId, subtaskId))
   receive('localtask:attachment:add', async (projectId, taskId) => {
     localTasks.task(projectId, taskId)
-    const picked = await dialog.showOpenDialog(mainWindow, { properties: ['openFile'] })
-    if (picked.canceled || !picked.filePaths.length) return null
-    const file = picked.filePaths[0]
-    const stat = await fs.promises.stat(file)
-    if (stat.size > 50 * 1024 * 1024) throw new Error('附件不能超过 50MB')
-    const buffer = await fs.promises.readFile(file)
-    const ext = path.extname(file).toLowerCase()
-    const mime = ({ '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.csv': 'text/csv', '.txt': 'text/plain', '.md': 'text/markdown', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })[ext] || 'application/octet-stream'
-    return localTasks.addAttachment(projectId, taskId, { name: path.basename(file), buffer, mime })
+    return addTaskAttachmentViaDialog(projectId, taskId, true)
   })
   receive('localtask:attachment:open', (projectId, attachmentId) => {
     const file = localTasks.attachmentPath(projectId, attachmentId)
@@ -1768,6 +2039,20 @@ function setupHandlers() {
     return shell.openPath(file)
   })
   receive('localtask:attachment:delete', (projectId, attachmentId) => localTasks.deleteAttachment(projectId, attachmentId))
+  if (submissionTrackingEnabled()) {
+    receive('submission:list', async () => {
+      const result = submissionService.list()
+      submissionService.maybeAutoSync()
+      return result
+    })
+    receive('submission:save', patch => submissionService.save(patch))
+    receive('submission:remove', id => submissionService.remove(id))
+    receive('submission:addLink', (url, projectId) => submissionService.addLink(url, projectId))
+    receive('submission:openUrl', url => submissionService.openUrl(url))
+    receive('submission:accountLogin', (platform, site) => submissionService.login(platform, site))
+    receive('submission:accountLogout', platform => submissionService.logout(platform))
+    receive('submission:refresh', platform => submissionService.refresh(platform || null))
+  }
   receive('chat:scan', force => {
     if (chatOpenCodeOnly()) return { scanned: 0, updated: 0, sessions: 0 }
     return chatService.scan({ force: Boolean(force) })
@@ -1900,7 +2185,7 @@ function setupHandlers() {
     return { path: filePath }
   })
   receive('kimi:setMode', mode => {
-    if (opencodeOnlyMode() || chatOpenCodeOnly()) {
+    if (chatOpenCodeOnly()) {
       chatKernelMode = 'opencode'
       return chatKernelMode
     }
@@ -2016,6 +2301,7 @@ function setupHandlers() {
   receive('learning:setEnabled', enabled => learningService?.setEnabled(Boolean(enabled)) || null)
   receive('learning:deleteSkill', name => learningService.deleteSkill(String(name || '')))
   receive('learning:clearMemory', kind => learningService?.clearMemory(String(kind || 'all')))
+  receive('learning:consolidate', full => learningService?.consolidate({ full: Boolean(full) }) || { ok: false, error: '学习服务未初始化' })
   receive('opencode:customProviders', () => opencodeKernel.listCustomProviders())
   receive('opencode:saveCustomProvider', async input => {
     const result = opencodeKernel.saveCustomProvider(input || {})
@@ -2270,7 +2556,54 @@ function createWindow() {
     resourcesPath: process.resourcesPath,
     appRoot: path.join(__dirname, '..')
   })
-  window.on('closed', () => { clearInterval(titlebarHoverTimer); activeBrowserProjectId = null; darklineWebService?.dispose(); darklineWebService = null; browserService?.dispose(); browserService = null; mainWindow = null })
+  papilotService = new PapilotService({
+    resourcesPath: process.resourcesPath,
+    appRoot: path.join(__dirname, '..')
+  })
+  texcraftService = new TexcraftService({
+    getWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+    getMainWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+    getPapilot: () => papilotService,
+    listProjectFolders: projectId => {
+      try {
+        const workspace = database.getWorkspace(projectId)
+        return (workspace.sources || [])
+          .filter(source => source.kind === 'directory' && fs.existsSync(source.path))
+          .map(source => ({ root: source.path, name: source.name || path.basename(source.path) }))
+      } catch { return [] }
+    },
+    projectNameOf: projectId => {
+      try { return String(database.getProject(projectId)?.name || '') } catch { return '' }
+    },
+    findProjectByPath: absPath => {
+      try {
+        const target = (() => { try { return fs.realpathSync(String(absPath || '')) } catch { return path.resolve(String(absPath || '')) } })()
+        let best = null
+        for (const project of database.listProjects() || []) {
+          const sources = database.getWorkspace(project.id).sources || []
+          for (const source of sources) {
+            if (source.kind !== 'directory' || !source.path) continue
+            const root = (() => { try { return fs.realpathSync(source.path) } catch { return path.resolve(String(source.path)) } })()
+            if (target === root || target.startsWith(root + path.sep)) {
+              if (!best || root.length > best.root.length) best = { projectId: Number(project.id), root }
+            }
+          }
+        }
+        return best
+      } catch { return null }
+    },
+    linkProjectSource: async (projectId, root, name) => {
+      const sourceId = await assetService.link(projectId, root, 'directory', { background: true })
+      if (name && Number.isSafeInteger(Number(sourceId))) {
+        try { database.db.prepare('UPDATE sources SET name = ? WHERE id = ?').run(String(name), Number(sourceId)) } catch { /* 名称只是显示用 */ }
+      }
+      return sourceId
+    },
+    getKernel: () => opencodeKernel,
+    resourcesPath: process.resourcesPath,
+    appRoot: path.join(__dirname, '..')
+  })
+  window.on('closed', () => { clearInterval(titlebarHoverTimer); activeBrowserProjectId = null; darklineWebService?.dispose(); darklineWebService = null; papilotService?.dispose(); papilotService = null; texcraftService?.dispose(); texcraftService = null; browserService?.dispose(); browserService = null; mainWindow = null })
   window.webContents.once('did-finish-load', flushPendingDeepLinks)
   window.loadFile(path.join(__dirname, '../dist/renderer/index.html')).then(() => {
     if (!window.isDestroyed() && !window.isVisible()) window.show()
@@ -2412,6 +2745,7 @@ ${JSON.stringify(config, null, 2)}
 保存后按客户端说明重新加载 MCP 配置，即可使用 BongProject 工具（项目、来源、资产、工作台、文献、顶刊检索、便签、AI 对话和 PDF/OCR）。
 
 darkline 服务连接在内置 Darkline 窗口里打开的 PDF（需先在应用里点「编辑 PDF」打开 Darkline）。
+magic-scraper 服务提供网页结构化抓取、断点续传下载和采集会话复用（内置 OpenCode 自动挂载，下载目录通过工具参数指定）。
 
 如果使用源码目录，也可以在项目根目录通过 scripts/bongproject-mcp 启动（stdio）。`,
     buttons: ['复制配置', '关闭'],
@@ -2435,6 +2769,87 @@ function triggerUpdateCheck() {
   focusMainWindow()
   if (mainWindow.webContents.isLoadingMainFrame()) mainWindow.webContents.once('did-finish-load', open)
   else open()
+}
+
+let updateInitialTimer = null
+let updateWatchTimer = null
+let lastNotifiedUpdateVersion = ''
+
+function updateNotifyStatePath() {
+  return path.join(app.getPath('userData'), 'update-notify.json')
+}
+
+function readLastNotifiedUpdateVersion() {
+  try { return String(JSON.parse(fs.readFileSync(updateNotifyStatePath(), 'utf8'))?.version || '') } catch { return '' }
+}
+
+function writeLastNotifiedUpdateVersion(version) {
+  try { fs.writeFileSync(updateNotifyStatePath(), JSON.stringify({ version })) } catch {}
+}
+
+async function runBackgroundUpdateCheck() {
+  if (!app.isPackaged || process.platform !== 'darwin') return
+  const result = await updateService.checkForUpdates({ force: false })
+  if (!result?.available) return
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('update:available', result)
+  const seen = lastNotifiedUpdateVersion || readLastNotifiedUpdateVersion()
+  if (seen === result.latestVersion) return
+  lastNotifiedUpdateVersion = result.latestVersion
+  writeLastNotifiedUpdateVersion(result.latestVersion)
+  if (Notification.isSupported()) {
+    const notification = new Notification({
+      title: 'BongProject 有新版本可用',
+      body: `v${result.latestVersion} 已发布（当前 v${result.currentVersion}），点击下载并自动更新`
+    })
+    notification.on('click', () => triggerUpdateCheck())
+    notification.show()
+  }
+}
+
+function startUpdateWatcher() {
+  if (!app.isPackaged || process.platform !== 'darwin') return
+  updateInitialTimer = setTimeout(() => { runBackgroundUpdateCheck().catch(() => {}) }, 8000)
+  updateWatchTimer = setInterval(() => { runBackgroundUpdateCheck().catch(() => {}) }, 30 * 60 * 1000)
+  updateInitialTimer.unref?.()
+  updateWatchTimer.unref?.()
+}
+
+let localZipInstallBusy = false
+async function installLocalZipFlow() {
+  if (process.platform !== 'darwin' || !app.isPackaged) throw new Error('请在打包安装的 macOS 应用内使用本地安装包更新')
+  if (localZipInstallBusy) return { ok: false, canceled: true }
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null
+  const opts = {
+    title: '选择 BongProject 安装包（zip）',
+    defaultPath: app.getPath('downloads'),
+    properties: ['openFile'],
+    filters: [{ name: 'macOS 安装包', extensions: ['zip'] }]
+  }
+  const { canceled, filePaths } = parent ? await dialog.showOpenDialog(parent, opts) : await dialog.showOpenDialog(opts)
+  if (canceled || !filePaths?.[0]) return { ok: false, canceled: true }
+  const zipPath = filePaths[0]
+  const confirmOpts = {
+    type: 'question',
+    buttons: ['安装并重启', '取消'],
+    defaultId: 0,
+    cancelId: 1,
+    title: '从本地安装包更新',
+    message: '将用所选安装包覆盖当前 BongProject 并自动重启？',
+    detail: `安装包：${zipPath}\n\n更新在原应用路径完成并自动去除隔离属性（quarantine），不会再触发“恶意软件”拦截，系统权限也不会因换路径/换证书而重置。请确认版本类型一致（个人完整版安装包用于个人完整版）。`
+  }
+  const confirm = parent ? await dialog.showMessageBox(parent, confirmOpts) : await dialog.showMessageBox(confirmOpts)
+  if (confirm.response !== 0) return { ok: false, canceled: true }
+  localZipInstallBusy = true
+  try {
+    return await updateService.installFromZip(zipPath, { sender: parent?.webContents || null })
+  } catch (failure) {
+    const errOpts = { type: 'error', title: '更新失败', message: '安装包更新失败', detail: String(failure?.message || failure) }
+    if (parent) await dialog.showMessageBox(parent, errOpts)
+    else await dialog.showMessageBox(errOpts)
+    throw failure
+  } finally {
+    localZipInstallBusy = false
+  }
 }
 
 function showAbout() {
@@ -2470,6 +2885,7 @@ function buildAppMenu() {
       label: '帮助',
       submenu: [
         { label: '检查更新…', click: triggerUpdateCheck },
+        { label: '从本地安装包更新…', click: () => { installLocalZipFlow().catch(() => {}) } },
         { type: 'separator' },
         { label: 'MCP 配置说明', click: showMcpConfig },
         { type: 'separator' },
@@ -2499,6 +2915,16 @@ if (!app.requestSingleInstanceLock()) {
     })
     database.watch(() => mainWindow?.webContents.send('project:db-changed'))
     localTasks = new LocalTaskService(database.db, app.getPath('userData'))
+    if (submissionTrackingEnabled()) {
+      const { SubmissionService } = require('./services/submission-service')
+      submissionService = new SubmissionService(database, {
+        userData: app.getPath('userData'),
+        getWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null),
+        onChanged: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('submission:changed')
+        }
+      })
+    }
     assetService = new AssetService(database, {
       onSourceScan: payload => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('asset:sourceScan', payload)
@@ -2548,9 +2974,14 @@ if (!app.requestSingleInstanceLock()) {
           ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: '1' } : {})
         }
       },
+      extraMcpServers: (() => {
+        const entry = magicScraperMcpServer(app.getPath('userData'))
+        return entry ? { 'magic-scraper': entry } : {}
+      })(),
       onEvent: (sessionId, frame) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('kimi:event', { sessionId, frame, source: 'opencode' })
         if (!sessionId && frame?.type === 'session' && frame.turn_ended && frame.session?.id) scheduleOpenCodeSync(frame.session.id)
+        texcraftService?.handleKernelEvent?.(sessionId, frame)
         learningService?.handleEvent(sessionId, frame)
       }
     })
@@ -2636,8 +3067,14 @@ if (!app.requestSingleInstanceLock()) {
         return { delivered: true, name: file.name }
       })
     } catch { pdfEditBridge = null }
-    bongmaster.watch(() => { mainWindow?.webContents.send('bongmaster:db-changed') })
+    try {
+      texcraftBridge = await listenForTexcraftRequests(app.getPath('userData'), async request => {
+        if (!texcraftService) return { ok: false, error: 'BongProject 窗口未运行' }
+        return texcraftService.bridgeCall(request)
+      })
+    } catch { texcraftBridge = null }
     if (!opencodeOnlyMode()) {
+      bongmaster.watch(() => { mainWindow?.webContents.send('bongmaster:db-changed') })
       try { bongmaster.ensureProjectTags(database.listProjects().filter(item => Number(item.focus) === 1)) } catch { /* BongMaster 暂不可用时下次再补 */ }
     }
     Menu.setApplicationMenu(buildAppMenu())
@@ -2656,6 +3093,7 @@ if (!app.requestSingleInstanceLock()) {
     registerScreenshotShortcut()
     createWindow()
     createTray()
+    startUpdateWatcher()
     setTimeout(function backfillAssetPinyin() {
       try {
         if (database.backfillAssetPinyin(1000) > 0) setTimeout(backfillAssetPinyin, 60)
@@ -2734,11 +3172,17 @@ app.on('will-quit', event => {
   browserImports = {}
   browserBridge?.close()
   pdfEditBridge?.close()
+  texcraftBridge?.close()
   browserService?.dispose()
+  papilotService?.dispose()
+  papilotService = null
+  texcraftService?.dispose()
+  texcraftService = null
   chatService?.stopWatching()
   kimiLive?.dispose()
   opencodeKernel?.dispose()
   paperWatch?.dispose()
+  submissionService?.dispose()
   pdfEngine?.stop()
   database?.db.close()
 })

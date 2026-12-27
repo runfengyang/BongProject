@@ -1,15 +1,16 @@
 <script setup>
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import PdfViewer from './PdfViewer.vue'
 import CodeViewer from './CodeViewer.vue'
-import DocxViewer from './DocxViewer.vue'
-import XlsxViewer from './XlsxViewer.vue'
-import PptxViewer from './PptxViewer.vue'
+const DocxViewer = defineAsyncComponent(() => import('./DocxViewer.vue'))
+const XlsxViewer = defineAsyncComponent(() => import('./XlsxViewer.vue'))
+const PptxViewer = defineAsyncComponent(() => import('./PptxViewer.vue'))
 import SheetViewer from './SheetViewer.vue'
 import { QUOTE_CHAT_EVENT, buildQuoteMessage, lineRangeFromText } from '../../utils/quote-to-chat.mjs'
 import { useWorkbenchStore } from '../../stores/workbench-store'
 import { dateTime, fileSize } from '../../stores/project-store'
 import { onLiveChange } from '../../utils/live-sync.mjs'
+
 
 const props = defineProps({ projectId: { type: Number, required: true }, file: { type: Object, required: true }, paneKey: { type: String, default: 'main' }, reloadToken: { type: Number, default: 0 }, activationToken: { type: Number, default: 0 } })
 const store = useWorkbenchStore()
@@ -234,7 +235,13 @@ function dispatchQuote(detail) {
   const text = buildQuoteMessage(detail)
   if (!text) return
   const accepted = window.dispatchEvent(new CustomEvent(QUOTE_CHAT_EVENT, {
-    detail: { projectId: props.projectId, paneKey: props.paneKey, text },
+    detail: {
+      projectId: props.projectId,
+      paneKey: props.paneKey,
+      text,
+      rawText: String(detail?.text || ''),
+      source: detail?.source ? { ...detail.source } : null
+    },
     cancelable: true
   }))
   if (!accepted) showQuoteNotice('请先在另一侧打开 AI 对话')

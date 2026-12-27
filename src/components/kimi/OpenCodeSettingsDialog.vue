@@ -10,6 +10,16 @@ const store = useKimiLiveStore()
 const settings = window.electronAPI?.opencode || null
 const learning = window.electronAPI?.learning || null
 const learningInfo = ref(null)
+const keepLatexSessions = ref(false)
+const latexThinking = ref('low')
+const latexModel = ref('')
+const latexThinkingOptions = [
+  { id: 'low', label: '低（默认）' },
+  { id: 'none', label: '关闭思考' },
+  { id: 'high', label: '高' },
+  { id: 'max', label: '最高' },
+  { id: '', label: '跟随模型默认' }
+]
 const learningBusy = ref(false)
 
 const tabs = [
@@ -179,7 +189,7 @@ async function startOAuth(method) {
   error.value = ''
   try {
     const attempt = await settings.connectOAuth(selectedId.value, method.id, {})
-    if (!attempt?.attemptID) throw new Error('OpenCode 没有返回授权信息')
+    if (!attempt?.attemptID) throw new Error('服务没有返回授权信息')
     oauthAttempt.value = { ...attempt, integrationID: selectedId.value, methodID: method.id }
     oauthNotice.value = attempt.instructions || '请在浏览器中完成授权'
     oauthError.value = attempt.openError ? `无法自动打开浏览器（${attempt.openError}），请点击「重新打开授权页面」` : ''
@@ -247,6 +257,45 @@ const defaultPermissionLabel = computed(() => permissionModes.find(item => item.
 
 function close() { emit('close') }
 
+async function loadLatexAiSettings() {
+  try {
+    const value = await window.electronAPI?.texcraft?.aiSettings?.()
+    keepLatexSessions.value = Boolean(value?.keepSessions)
+    latexThinking.value = typeof value?.thinking === 'string' ? value.thinking : 'low'
+    latexModel.value = typeof value?.model === 'string' ? value.model : ''
+    store.loadModels?.().catch(() => {})
+  } catch { keepLatexSessions.value = false; latexThinking.value = 'low'; latexModel.value = '' }
+}
+
+async function saveLatexAiSettings(patch = {}) {
+  try {
+    const saved = await window.electronAPI?.texcraft?.setAiSettings?.({
+      keepSessions: keepLatexSessions.value,
+      thinking: latexThinking.value,
+      model: latexModel.value,
+      ...patch
+    })
+    if (saved && typeof saved.keepSessions === 'boolean') keepLatexSessions.value = saved.keepSessions
+    if (saved && typeof saved.thinking === 'string') latexThinking.value = saved.thinking
+    if (saved && typeof saved.model === 'string') latexModel.value = saved.model
+  } catch { /* ignore */ }
+}
+
+async function setKeepLatexSessions(value) {
+  keepLatexSessions.value = Boolean(value)
+  await saveLatexAiSettings()
+}
+
+async function setLatexThinking(value) {
+  latexThinking.value = String(value || '')
+  await saveLatexAiSettings()
+}
+
+async function setLatexModel(value) {
+  latexModel.value = String(value || '')
+  await saveLatexAiSettings()
+}
+
 async function load() {
   if (!settings) return
   loading.value = true
@@ -284,6 +333,7 @@ watch(() => props.open, open => {
   selectedId.value = ''
   query.value = ''
   resetProviderForm()
+  loadLatexAiSettings()
   tab.value = 'providers'
   load()
 }, { immediate: true })
@@ -348,6 +398,24 @@ async function clearLearningMemory(kind) {
   }
 }
 
+async function consolidateLearning() {
+  if (!learning?.consolidate || learningBusy.value) return
+  learningBusy.value = true
+  error.value = ''
+  message.value = ''
+  try {
+    const result = await learning.consolidate(false)
+    if (result?.skipped) message.value = '技能库已符合整理规则，无需整理'
+    else if (result?.ok) message.value = result.summary || '技能库已整理'
+    else if (result?.error) error.value = String(result.error)
+    await loadLearning()
+  } catch (failure) {
+    error.value = errorMessage(failure)
+  } finally {
+    learningBusy.value = false
+  }
+}
+
 
 async function checkUpdate() {
   if (!settings || busy.value) return
@@ -373,7 +441,7 @@ async function applyUpdate() {
   try {
     const next = await settings.update()
     info.value = { ...info.value, ...next }
-    message.value = `已更新到 ${info.value.current}，OpenCode 内核已重启`
+    message.value = `已更新到 ${info.value.current}，内核已重启`
     await store.refreshStatus?.(true).catch(() => {})
     await load().catch(() => {})
   } catch (failure) {
@@ -644,7 +712,7 @@ async function restartKernel() {
     await window.electronAPI?.kimi?.restartServer?.()
     await store.refreshStatus?.(true).catch(() => {})
     await load()
-    message.value = 'OpenCode 内核已重启'
+    message.value = '内核已重启'
   } catch (failure) {
     error.value = errorMessage(failure)
   } finally {
@@ -655,9 +723,9 @@ async function restartKernel() {
 
 <template>
   <div v-if="open" class="bp-kimi-settings-overlay" @click.self="close">
-    <section class="bp-kimi-settings" role="dialog" aria-label="OpenCode 设置">
+    <section class="bp-kimi-settings" role="dialog" aria-label="对话设置">
       <header class="bp-kimi-settings-head">
-        <h2>OpenCode 设置</h2>
+        <h2>对话设置</h2>
         <div class="bp-kimi-settings-head-actions">
           <button type="button" class="bp-kimi-settings-codex" title="从 Codex 导入对话" aria-label="从 Codex 导入对话" @click="emit('codex-import')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v11"/><path d="m7.5 10 4.5 4 4.5-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
@@ -673,7 +741,7 @@ async function restartKernel() {
         <template v-if="tab === 'kernel'">
           <div class="bp-kimi-settings-group">
             <div class="bp-kimi-settings-row">
-              <span>OpenCode 内核版本</span>
+              <span>内核版本</span>
               <strong>{{ currentVersion }}<template v-if="bundledVersion && bundledVersion !== currentVersion">（内置 {{ bundledVersion }}）</template></strong>
             </div>
             <div class="bp-kimi-settings-row">
@@ -687,7 +755,29 @@ async function restartKernel() {
               <button v-if="info?.current && info.current !== info?.bundled" type="button" class="bm-btn" :disabled="Boolean(busy)" @click="rollback">{{ busy === 'rollback' ? '切换中…' : '回滚内置版本' }}</button>
               <button type="button" class="bm-btn" :disabled="Boolean(busy)" @click="restartKernel">{{ busy === 'restart' ? '重启中…' : '重启内核' }}</button>
             </div>
-            <p class="bp-kimi-settings-note">OpenCode 运行时随应用打包，更新会下载到应用数据目录并重启内核，不会修改系统里安装的 OpenCode。</p>
+            <p class="bp-kimi-settings-note">运行时随应用打包，更新会下载到应用数据目录并重启内核，不会修改系统里安装的其他版本。</p>
+          </div>
+          <div class="bp-kimi-settings-group">
+            <label class="bp-oc-toggle-row">
+              <input type="checkbox" :checked="keepLatexSessions" @change="setKeepLatexSessions($event.target.checked)">
+              <span>保留 LaTeX AI 修改的对话记录</span>
+            </label>
+            <p class="bp-kimi-settings-note">关闭时，在 LaTeX 里用「AI 修改」产生的对话不会出现在 AI 对话列表中，修改完成后会自动删除；打开后会作为普通对话保留。</p>
+            <div class="bp-oc-latex-thinking">
+              <span>LaTeX AI 修改的模型</span>
+              <select class="bm-form-control" :value="latexModel" @change="setLatexModel($event.target.value)">
+                <option value="">跟随 AI 对话默认</option>
+                <option v-for="model in store.models" :key="model.model" :value="model.model">{{ model.display_name || model.model }}{{ model.provider_name ? ` · ${model.provider_name}` : '' }}</option>
+              </select>
+            </div>
+            <p class="bp-kimi-settings-note">与 AI 对话的默认模型分开设置；留空时跟随 AI 对话默认。<template v-if="!store.models.length">模型列表尚未加载，打开 AI 对话或稍后重试。</template></p>
+            <div class="bp-oc-latex-thinking">
+              <span>LaTeX AI 修改的思考强度</span>
+              <select class="bm-form-control" :value="latexThinking" @change="setLatexThinking($event.target.value)">
+                <option v-for="item in latexThinkingOptions" :key="item.id" :value="item.id">{{ item.label }}</option>
+              </select>
+            </div>
+            <p class="bp-kimi-settings-note">默认「低」响应更快，适合改一个选区或一句话；模型不支持所选档位时按模型默认。修改在下次「AI 修改」时生效。</p>
           </div>
         </template>
 
@@ -756,14 +846,14 @@ async function restartKernel() {
               <div v-for="(row, index) in providerForm.models" :key="index" class="bp-oc-model-row">
                 <input v-model="row.id" class="bm-form-control" placeholder="模型 ID" aria-label="模型 ID" autocomplete="off">
                 <input v-model="row.context" class="bm-form-control" inputmode="numeric" placeholder="256000" aria-label="上下文长度" autocomplete="off">
-                <input v-model="row.efforts" class="bm-form-control" placeholder="默认" aria-label="思考档位" title="用逗号分隔，例如 low,high,max；留空使用 OpenCode 默认" autocomplete="off">
+                <input v-model="row.efforts" class="bm-form-control" placeholder="默认" aria-label="思考档位" title="用逗号分隔，例如 low,high,max；留空使用内核默认" autocomplete="off">
                 <input v-model="row.name" class="bm-form-control" placeholder="可选" aria-label="显示名" autocomplete="off">
                 <button type="button" class="bp-oc-trash" aria-label="删除模型" @click="removeModelRow(index)">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 7h16M9 7V4.8h6V7m-8 0 .8 12.2h8.4L18 7M10 11v5m4-5v5"/></svg>
                 </button>
               </div>
               <button type="button" class="bp-oc-add-model" @click="addModelRow">＋ 添加模型</button>
-              <p class="bp-kimi-settings-note">思考档位留空跟随 OpenCode 默认；需要更高档位可填 <code>low,high,max</code>（需上游支持对应 reasoning_effort）。</p>
+              <p class="bp-kimi-settings-note">思考档位留空跟随内核默认；需要更高档位可填 <code>low,high,max</code>（需上游支持对应 reasoning_effort）。</p>
 
               <p v-if="providerError" class="bp-kimi-settings-error" role="alert">{{ providerError }}</p>
               <p v-if="providerMessage" class="bp-kimi-settings-note">{{ providerMessage }}</p>
@@ -886,7 +976,7 @@ async function restartKernel() {
               <strong>{{ defaultModelLabel }}</strong>
             </div>
             <div class="bp-kimi-settings-row">
-              <span>新建 OpenCode 对话时使用</span>
+              <span>新建对话时使用</span>
               <button type="button" class="bm-btn" :disabled="!info?.kernel?.connected" @click="store.loadModels?.().catch(() => {})">刷新列表</button>
             </div>
             <div class="bp-oc-provider-list" role="radiogroup" aria-label="默认模型">
@@ -898,7 +988,7 @@ async function restartKernel() {
                 :aria-checked="!defaultOpenCodeModel"
                 @click="store.setDefaultModel('opencode', '')"
               >
-                <span>跟随 OpenCode 内核默认</span>
+                <span>跟随内核默认</span>
                 <small>{{ kernelDefaultModel?.display_name || kernelDefaultModel?.model || '自动选择' }}</small>
               </button>
               <button
@@ -933,7 +1023,7 @@ async function restartKernel() {
                 @click="store.setDefaultThinking('opencode', '')"
               >
                 <span>{{ modelDefaultEffort ? effortLabel(modelDefaultEffort) : '不指定' }}</span>
-                <small>{{ modelDefaultEffort ? '未单独指定时采用' : '由 OpenCode 内核决定' }}</small>
+                <small>{{ modelDefaultEffort ? '未单独指定时采用' : '由内核决定' }}</small>
               </button>
               <button
                 v-for="level in defaultOpenCodeEfforts"
@@ -950,7 +1040,7 @@ async function restartKernel() {
               </button>
             </div>
             <p v-else class="bp-kimi-settings-note">{{ store.models.length ? '当前默认模型没有可选思考强度。' : '模型列表尚未加载，刷新后可选思考强度。' }}</p>
-            <p class="bp-kimi-settings-note">选定后，新建的 OpenCode 对话会以该思考强度（variant）请求模型；未单独指定时采用模型默认档位{{ modelDefaultEffort ? `（${effortLabel(modelDefaultEffort)}）` : '' }}。</p>
+            <p class="bp-kimi-settings-note">选定后，新建的对话会以该思考强度（variant）请求模型；未单独指定时采用模型默认档位{{ modelDefaultEffort ? `（${effortLabel(modelDefaultEffort)}）` : '' }}。</p>
           </div>
         </template>
 
@@ -1035,9 +1125,12 @@ async function restartKernel() {
               <pre v-if="learningInfo.memory.memory" class="bp-oc-learning-pre">{{ learningInfo.memory.memory }}</pre>
             </div>
             <div v-if="learningInfo?.learned?.length" class="bp-oc-learning-block">
-              <div class="bp-oc-learning-head"><span>AI 学到的技能（{{ learningInfo.learned.length }}）</span></div>
+              <div class="bp-oc-learning-head">
+                <span>AI 学到的技能（{{ learningInfo.learned.length }}）</span>
+                <button type="button" class="bm-btn" :disabled="learningBusy || learningInfo.reviewing" :title="learningInfo.lintTotal ? `按 lint 规则整理：${learningInfo.lintTotal} 项可改进` : '整理技能（重排章节、压缩 description、拆分超长正文）'" @click="consolidateLearning">整理技能</button>
+              </div>
               <div v-for="item in learningInfo.learned" :key="item.dir" class="bp-oc-cred-row">
-                <span :title="item.description">{{ item.name }}<small v-if="item.description"> · {{ item.description }}</small></span>
+                <span :title="item.description">{{ item.name }}<small v-if="item.description"> · {{ item.description }}</small><small v-if="item.findings?.length" class="bp-oc-learning-warn" :title="item.findings.map(finding => finding.message).join('\n')"> · 可改进 {{ item.findings.length }}</small></span>
                 <button type="button" class="bm-btn" :disabled="learningBusy" @click="removeLearnedSkill(item.dir)">删除</button>
               </div>
             </div>
@@ -1049,7 +1142,7 @@ async function restartKernel() {
 
         <p v-if="message" class="bp-kimi-settings-note">{{ message }}</p>
         <p v-if="error" class="bp-kimi-settings-error" role="alert">{{ error }}</p>
-        <p v-if="loading" class="bp-kimi-settings-note">正在读取 OpenCode 状态…</p>
+        <p v-if="loading" class="bp-kimi-settings-note">正在读取内核状态…</p>
       </div>
     </section>
   </div>
@@ -1058,76 +1151,81 @@ async function restartKernel() {
 <style scoped>
 .bp-kimi-settings-overlay { position: fixed; inset: 0; z-index: 220; display: grid; place-items: center; padding: 20px; background: rgb(20 19 16 / .32); backdrop-filter: blur(3px); }
 .bp-kimi-settings { display: flex; width: min(600px, 94vw); max-height: min(700px, 88vh); flex-direction: column; overflow: hidden; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); box-shadow: 0 24px 70px rgb(28 25 20 / .24); }
-.bp-kimi-settings-head { display: flex; align-items: center; justify-content: space-between; padding: 11px 14px 8px; }
+.bp-kimi-settings-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px 8px; }
 .bp-kimi-settings-head h2 { margin: 0; font: 600 14px/1.2 var(--bm-font-display); letter-spacing: -.01em; }
-.bp-kimi-settings-head-actions { display: flex; align-items: center; gap: 6px; }
+.bp-kimi-settings-head-actions { display: flex; align-items: center; gap: 8px; }
 .bp-kimi-settings-codex { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border: 1px solid var(--bm-border-subtle); border-radius: 999px; background: transparent; color: var(--bm-text-secondary); font-size: 11px; line-height: 1; white-space: nowrap; }
 .bp-kimi-settings-codex svg { width: 12px; height: 12px; flex: none; }
 .bp-kimi-settings-codex:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-kimi-settings-close { display: grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--bm-border-subtle); border-radius: 50%; background: transparent; color: var(--bm-text-secondary); font-size: 16px; line-height: 1; }
 .bp-kimi-settings-close:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
-.bp-kimi-settings-tabs { display: flex; gap: 3px; padding: 0 14px 8px; border-bottom: 1px solid var(--bm-border-subtle); }
-.bp-kimi-settings-tabs button { height: 25px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-secondary); font-size: 11.5px; }
+.bp-kimi-settings-tabs { display: flex; gap: 4px; padding: 0 16px 8px; border-bottom: 1px solid var(--bm-border-subtle); }
+.bp-kimi-settings-tabs button { height: 25px; padding: 0 12px; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-secondary); font-size: 11.5px; }
 .bp-kimi-settings-tabs button:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-kimi-settings-tabs button.active { background: var(--bm-bg-hover); color: var(--bm-text-primary); font-weight: 650; }
-.bp-kimi-settings-body { display: flex; min-height: 0; flex-direction: column; gap: 10px; overflow: auto; padding: 10px 14px 14px; }
-.bp-kimi-settings-group { display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border: 1px solid var(--bm-border-subtle); border-radius: 10px; }
+.bp-kimi-settings-body { display: flex; min-height: 0; flex-direction: column; gap: 12px; overflow: auto; padding: 12px 16px 16px; }
+.bp-kimi-settings-group { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border: 1px solid var(--bm-border-subtle); border-radius: 10px; }
 .bp-kimi-settings-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; border-bottom: 1px solid var(--bm-border-subtle); font-size: 11.5px; }
 .bp-kimi-settings-row span { color: var(--bm-text-secondary); }
-.bp-kimi-settings-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.bp-kimi-settings-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .bp-kimi-settings-note { margin: 0; color: var(--bm-text-muted); font-size: 10.5px; line-height: 1.5; }
+.bp-oc-toggle-row { display: flex; align-items: center; gap: 8px; color: var(--bm-text-primary); font-size: 12.5px; cursor: pointer; }
+.bp-oc-toggle-row input { width: 14px; height: 14px; accent-color: var(--bm-accent, #2557d6); }
+.bp-oc-latex-thinking { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; color: var(--bm-text-primary); font-size: 12.5px; }
+.bp-oc-latex-thinking select { width: 150px; height: 30px; padding: 4px 8px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-card); font-size: 12px; }
 .bp-kimi-settings-error { margin: 0; color: #b91c1c; font-size: 11px; }
-.bp-oc-provider-list { display: flex; max-height: 170px; flex-direction: column; gap: 3px; overflow: auto; }
-.bp-oc-provider { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 5px 7px; border: 1px solid transparent; border-radius: 7px; background: transparent; text-align: left; font-size: 11.5px; }
+.bp-oc-provider-list { display: flex; max-height: 170px; flex-direction: column; gap: 4px; overflow: auto; }
+.bp-oc-provider { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 4px 8px; border: 1px solid transparent; border-radius: 7px; background: transparent; text-align: left; font-size: 11.5px; }
 .bp-oc-provider:hover { background: var(--bm-bg-hover); }
 .bp-oc-provider.active { border-color: var(--bm-accent-blue); background: color-mix(in srgb, var(--bm-accent-blue) 7%, transparent); }
 .bp-oc-provider small { color: var(--bm-text-muted); font: 9.5px var(--bm-font-data); }
 .bp-oc-permission-list { max-height: none; }
-.bp-oc-permission-list .bp-oc-provider { flex-direction: column; align-items: flex-start; gap: 2px; padding: 7px 9px; }
+.bp-oc-permission-list .bp-oc-provider { flex-direction: column; align-items: flex-start; gap: 4px; padding: 8px 8px; }
 .bp-oc-permission-list .bp-oc-provider small { font: 10.5px/1.5 var(--bm-font-body); }
-.bp-oc-connect { display: flex; flex-direction: column; gap: 6px; padding-top: 4px; }
-.bp-oc-oauth-box { display: flex; flex-direction: column; gap: 6px; padding: 7px 8px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-sidebar); }
+.bp-oc-connect { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; }
+.bp-oc-oauth-box { display: flex; flex-direction: column; gap: 8px; padding: 8px 8px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-sidebar); }
 .bp-oc-divider { display: flex; align-items: center; gap: 8px; color: var(--bm-text-muted); font-size: 10.5px; }
 .bp-oc-divider::before, .bp-oc-divider::after { content: ''; height: 1px; flex: 1; background: var(--bm-border-subtle); }
 .bp-oc-cred-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
 .bp-oc-cred-row small { color: var(--bm-text-muted); font-weight: 400; }
-.bp-oc-learning-toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--bm-text-secondary); font-size: 11.5px; cursor: pointer; }
+.bp-oc-learning-toggle { display: inline-flex; align-items: center; gap: 8px; color: var(--bm-text-secondary); font-size: 11.5px; cursor: pointer; }
 .bp-oc-learning-toggle input { width: 14px; height: 14px; margin: 0; accent-color: var(--bm-accent-blue); }
 .bp-oc-learning-summary { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
-.bp-oc-learning-block { display: flex; flex-direction: column; gap: 6px; }
+.bp-oc-learning-block { display: flex; flex-direction: column; gap: 8px; }
 .bp-oc-learning-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--bm-text-secondary); font-size: 11.5px; }
-.bp-oc-learning-head .bm-btn { height: 24px; padding: 0 9px; font-size: 11px; }
-.bp-oc-learning-pre { margin: 0; padding: 8px 10px; max-height: 120px; overflow: auto; white-space: pre-wrap; word-break: break-word; border-radius: 8px; background: color-mix(in srgb, var(--bm-bg-card) 90%, var(--bm-text-primary) 5%); color: var(--bm-text-secondary); font: 11px/1.5 var(--bm-font-data, ui-monospace, monospace); }
-.bp-oc-skill-source { display: flex; flex-direction: column; gap: 2px; padding: 5px 7px; border-radius: 6px; background: var(--bm-bg-sidebar); font-size: 10.5px; }
+.bp-oc-learning-head .bm-btn { height: 24px; padding: 0 8px; font-size: 11px; }
+.bp-oc-learning-pre { margin: 0; padding: 8px 12px; max-height: 120px; overflow: auto; white-space: pre-wrap; word-break: break-word; border-radius: 8px; background: color-mix(in srgb, var(--bm-bg-card) 90%, var(--bm-text-primary) 5%); color: var(--bm-text-secondary); font: 11px/1.5 var(--bm-font-data, ui-monospace, monospace); }
+.bp-oc-learning-warn { color: var(--bm-accent-orange, #b45309); }
+.bp-oc-skill-source { display: flex; flex-direction: column; gap: 4px; padding: 4px 8px; border-radius: 6px; background: var(--bm-bg-sidebar); font-size: 10.5px; }
 .bp-oc-skill-source span { color: var(--bm-text-secondary); }
 .bp-oc-skill-source code { overflow: hidden; color: var(--bm-text-muted); font: 10px var(--bm-font-mono, ui-monospace, monospace); text-overflow: ellipsis; white-space: nowrap; }
-.bp-kimi-provider { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 9px; border: 1px solid var(--bm-border-subtle); border-radius: 7px; }
-.bp-kimi-provider-main { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
+.bp-kimi-provider { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 8px; border: 1px solid var(--bm-border-subtle); border-radius: 7px; }
+.bp-kimi-provider-main { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
 .bp-kimi-provider-main strong { font-size: 11.5px; }
 .bp-kimi-provider-main span, .bp-kimi-provider-main small { overflow: hidden; color: var(--bm-text-muted); font-size: 9.5px; text-overflow: ellipsis; white-space: nowrap; }
-.bp-kimi-provider-actions { display: flex; flex: none; align-items: center; gap: 5px; }
-.bp-kimi-provider-form { display: flex; flex-direction: column; gap: 7px; padding: 9px 10px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-sidebar); }
+.bp-kimi-provider-actions { display: flex; flex: none; align-items: center; gap: 4px; }
+.bp-kimi-provider-form { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-sidebar); }
 .bp-kimi-provider-form h3 { margin: 0; font-size: 12px; }
-.bp-kimi-provider-form label { display: flex; flex-direction: column; gap: 3px; color: var(--bm-text-secondary); font-size: 10.5px; }
-.bp-kimi-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
-.bp-kimi-models-input { height: auto; min-height: 74px; padding: 6px 8px; resize: vertical; font-family: var(--bm-font-mono, ui-monospace, monospace); font-size: 10.5px; line-height: 1.5; }
+.bp-kimi-provider-form label { display: flex; flex-direction: column; gap: 4px; color: var(--bm-text-secondary); font-size: 10.5px; }
+.bp-kimi-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.bp-kimi-models-input { height: auto; min-height: 74px; padding: 8px 8px; resize: vertical; font-family: var(--bm-font-mono, ui-monospace, monospace); font-size: 10.5px; line-height: 1.5; }
 
 /* Custom provider editor */
-.bp-oc-editor { display: flex; flex-direction: column; gap: 14px; padding: 4px 4px 2px; }
-.bp-oc-editor-head { display: flex; align-items: center; gap: 9px; }
+.bp-oc-editor { display: flex; flex-direction: column; gap: 16px; padding: 4px 4px 4px; }
+.bp-oc-editor-head { display: flex; align-items: center; gap: 8px; }
 .bp-oc-back { display: grid; width: 24px; height: 24px; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-secondary); font-size: 15px; line-height: 1; }
 .bp-oc-back:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-oc-avatar { display: grid; width: 26px; height: 26px; place-items: center; border-radius: 7px; background: color-mix(in srgb, var(--bm-text-primary) 8%, transparent); color: var(--bm-text-secondary); font-size: 12px; font-weight: 600; }
 .bp-oc-editor-name { max-width: 320px; overflow: hidden; font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
-.bp-oc-protocol-pill { max-width: 210px; overflow: hidden; padding: 2px 7px; border: 1px solid var(--bm-border-default); border-radius: 999px; color: var(--bm-text-secondary); font: 9.5px/1.35 var(--bm-font-mono, ui-monospace, monospace); text-overflow: ellipsis; white-space: nowrap; }
+.bp-oc-protocol-pill { max-width: 210px; overflow: hidden; padding: 4px 8px; border: 1px solid var(--bm-border-default); border-radius: 999px; color: var(--bm-text-secondary); font: 9.5px/1.35 var(--bm-font-mono, ui-monospace, monospace); text-overflow: ellipsis; white-space: nowrap; }
 .bp-oc-editor-form { display: flex; flex-direction: column; gap: 12px; }
-.bp-oc-field { display: flex; flex-direction: column; gap: 5px; }
+.bp-oc-field { display: flex; flex-direction: column; gap: 4px; }
 .bp-oc-label { display: inline-flex; align-items: baseline; gap: 4px; color: var(--bm-text-secondary); font-size: 11.5px; }
 .bp-oc-label i, .bp-oc-model-labels i { color: #dc2626; font-style: normal; }
 .bp-oc-label small { margin-left: 4px; color: var(--bm-text-muted); font-size: 10.5px; }
-.bp-oc-editor .bm-form-control { width: 100%; height: 34px; padding: 6px 10px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-card); font-size: 12.5px; }
+.bp-oc-editor .bm-form-control { width: 100%; height: 34px; padding: 8px 12px; border: 1px solid var(--bm-border-default); border-radius: 8px; background: var(--bm-bg-card); font-size: 12.5px; }
 .bp-oc-editor .bm-form-control:focus { border-color: color-mix(in srgb, var(--bm-text-primary) 26%, transparent); box-shadow: 0 0 0 3px rgb(13 13 13 / .05); }
-.bp-oc-id-row { display: flex; align-items: center; gap: 5px; margin-top: -5px; color: var(--bm-text-secondary); font-size: 11px; }
+.bp-oc-id-row { display: flex; align-items: center; gap: 4px; margin-top: -4px; color: var(--bm-text-secondary); font-size: 11px; }
 .bp-oc-info { width: 12px; height: 12px; color: var(--bm-text-muted); }
 .bp-oc-id-row code { color: var(--bm-text-secondary); font: 10.5px var(--bm-font-mono, ui-monospace, monospace); }
 .bp-oc-secret { position: relative; display: block; }
@@ -1135,22 +1233,22 @@ async function restartKernel() {
 .bp-oc-eye { position: absolute; top: 50%; right: 5px; display: grid; width: 26px; height: 26px; transform: translateY(-50%); place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-muted); }
 .bp-oc-eye:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-oc-eye svg { width: 15px; height: 15px; }
-.bp-oc-check { display: flex; align-items: center; gap: 7px; color: var(--bm-text-secondary); font-size: 12px; }
+.bp-oc-check { display: flex; align-items: center; gap: 8px; color: var(--bm-text-secondary); font-size: 12px; }
 .bp-oc-check input { width: 14px; height: 14px; margin: 0; accent-color: var(--bm-accent-blue); }
 .bp-oc-check small { color: var(--bm-text-muted); font-size: 10.5px; }
 .bp-oc-models-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.bp-oc-models-head .bm-btn { height: 26px; padding: 0 10px; font-size: 11px; }
+.bp-oc-models-head .bm-btn { height: 26px; padding: 0 12px; font-size: 11px; }
 .bp-oc-model-labels, .bp-oc-model-row { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 0.72fr) minmax(0, 0.9fr) minmax(0, 0.9fr) 26px; gap: 8px; align-items: center; }
-.bp-oc-model-labels { margin-bottom: -6px; color: var(--bm-text-secondary); font-size: 11px; }
-.bp-oc-model-row .bm-form-control { height: 32px; padding: 5px 9px; font-size: 12px; }
+.bp-oc-model-labels { margin-bottom: -8px; color: var(--bm-text-secondary); font-size: 11px; }
+.bp-oc-model-row .bm-form-control { height: 32px; padding: 4px 8px; font-size: 12px; }
 .bp-oc-trash { display: grid; width: 26px; height: 26px; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--bm-text-muted); }
 .bp-oc-trash:hover { background: var(--bm-bg-hover); color: #b91c1c; }
 .bp-oc-trash svg { width: 14px; height: 14px; }
-.bp-oc-add-model { align-self: flex-start; height: 26px; padding: 0 9px; border: 1px solid var(--bm-border-default); border-radius: 7px; background: transparent; color: var(--bm-text-secondary); font-size: 11px; }
+.bp-oc-add-model { align-self: flex-start; height: 26px; padding: 0 8px; border: 1px solid var(--bm-border-default); border-radius: 7px; background: transparent; color: var(--bm-text-secondary); font-size: 11px; }
 .bp-oc-add-model:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
-.bp-oc-editor-foot { display: flex; align-items: center; gap: 8px; margin-top: 2px; padding-top: 12px; border-top: 1px solid var(--bm-border-subtle); }
+.bp-oc-editor-foot { display: flex; align-items: center; gap: 8px; margin-top: 4px; padding-top: 12px; border-top: 1px solid var(--bm-border-subtle); }
 .bp-oc-foot-spacer { flex: 1; }
-.bp-oc-delete { height: 30px; padding: 0 10px; border: 0; border-radius: 7px; background: transparent; color: #b91c1c; font-size: 12px; }
+.bp-oc-delete { height: 30px; padding: 0 12px; border: 0; border-radius: 7px; background: transparent; color: #b91c1c; font-size: 12px; }
 .bp-oc-delete:hover:not(:disabled) { background: color-mix(in srgb, #dc2626 9%, transparent); }
-.bp-oc-editor-foot .bm-btn { height: 30px; padding: 0 14px; border-radius: 7px; font-size: 12px; }
+.bp-oc-editor-foot .bm-btn { height: 30px; padding: 0 16px; border-radius: 7px; font-size: 12px; }
 </style>

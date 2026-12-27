@@ -9,6 +9,7 @@ const installError = ref('')
 const progress = ref({ phase: 'idle', percent: 0 })
 let offProgress = null
 let offOpen = null
+let offAvailable = null
 let checkTimer = null
 let initialTimer = null
 
@@ -21,6 +22,7 @@ const pillLabel = computed(() => {
   if (progress.value.phase === 'installing') return '正在安装'
   return '更新'
 })
+const channelLabel = computed(() => (result.value?.channel === 'personal' ? '个人版' : result.value?.channel === 'release' ? '公开版' : ''))
 const canInstall = computed(() => Boolean(
   result.value?.packaged
   && result.value?.platform === 'darwin'
@@ -50,7 +52,7 @@ const openManual = () => {
 }
 
 const install = async () => {
-  if (!canInstall.value || progress.value.phase !== 'idle') return
+  if (!canInstall.value || busy.value) return
   installError.value = ''
   progress.value = { phase: 'downloading', percent: 0 }
   try {
@@ -58,6 +60,15 @@ const install = async () => {
   } catch (error) {
     installError.value = error.message || '更新失败'
     progress.value = { phase: 'idle', percent: 0 }
+  }
+}
+
+const installLocal = async () => {
+  installError.value = ''
+  try {
+    await window.electronAPI.installLocalUpdate?.()
+  } catch {
+    // 主进程已弹出原生错误对话框
   }
 }
 
@@ -92,6 +103,9 @@ onMounted(async () => {
     if (payload?.phase === 'error') installError.value = payload.message || '更新失败'
   }) || null
   offOpen = window.electronAPI.onUpdateOpen?.(() => openManual()) || null
+  offAvailable = window.electronAPI.onUpdateAvailable?.(payload => {
+    if (!busy.value && payload) result.value = payload
+  }) || null
   document.addEventListener('click', onDocumentClick)
   document.addEventListener('keydown', onKeydown)
   initialTimer = window.setTimeout(() => checkNow(false), 1500)
@@ -105,6 +119,7 @@ onUnmounted(() => {
   if (checkTimer) window.clearInterval(checkTimer)
   if (offProgress) offProgress()
   if (offOpen) offOpen()
+  if (offAvailable) offAvailable()
 })
 </script>
 
@@ -133,7 +148,7 @@ onUnmounted(() => {
         <header class="update-head">
           <div>
             <strong>{{ available ? `发现新版本 v${result.latestVersion}` : '软件更新' }}</strong>
-            <small>当前版本 v{{ currentVersion || '—' }}</small>
+            <small>当前版本 v{{ currentVersion || result?.currentVersion || '—' }}<template v-if="channelLabel"> · {{ channelLabel }}</template></small>
           </div>
           <button type="button" class="update-close" aria-label="关闭" @click="open = false">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
@@ -150,13 +165,12 @@ onUnmounted(() => {
           <div class="update-bar"><span :style="{ width: `${progress.percent || 0}%` }"></span></div>
         </div>
 
-        <div v-else-if="progress.phase === 'extracting'" class="update-state">正在解压更新包…</div>
+        <div v-else-if="progress.phase === 'extracting'" class="update-state">正在解压并校验更新包…</div>
         <div v-else-if="progress.phase === 'installing'" class="update-state">正在安装，应用即将自动重启…</div>
 
         <template v-else>
           <div v-if="installError" class="update-state error">{{ installError }}</div>
           <div v-else-if="result?.error" class="update-state error">{{ result.error }}</div>
-          <div v-else-if="result?.reason === 'personal-build'" class="update-state">当前是个人完整版，不参与自动更新。</div>
           <div v-else-if="result?.reason === 'no-release'" class="update-state">还没有可用的 Release。</div>
           <div v-else-if="result?.available" class="update-available">
             <div class="update-version">
@@ -165,24 +179,35 @@ onUnmounted(() => {
             </div>
             <div v-if="result.notes" class="update-notes">{{ result.notes }}</div>
             <p v-if="!canInstall" class="update-hint">
-              {{ result.platform !== 'darwin' ? 'Windows 版请从 Release 下载安装包。' : '开发模式不自动安装，请使用打包版本。' }}
+              {{ result.platform !== 'darwin' ? '请前往 Release 页面下载对应平台的安装包。' : '开发模式不自动安装，请前往 Release 下载。' }}
             </p>
             <div class="update-actions">
               <button v-if="canInstall" type="button" class="update-primary" @click="install">
-                下载更新
+                下载并更新
               </button>
               <button type="button" class="update-secondary" @click="openRelease">
                 {{ canInstall ? '查看 Release' : '前往 Release 下载' }}
               </button>
             </div>
           </div>
-          <div v-else-if="result" class="update-state">已是最新版本 v{{ result.currentVersion }}</div>
+          <div v-else-if="result?.versionNewer" class="update-available">
+            <div class="update-version">
+              <span class="update-badge">新版本</span>
+              <strong>v{{ result.latestVersion }}</strong>
+            </div>
+            <p class="update-hint">已发布新版本，但当前通道（{{ channelLabel || '当前版本' }}）的安装包尚未上传完成，请稍后再检查或前往 Release 页面。</p>
+            <div class="update-actions">
+              <button type="button" class="update-secondary" @click="openRelease">前往 Release 查看</button>
+            </div>
+          </div>
+          <div v-else-if="result" class="update-state">已是最新版本 v{{ result.currentVersion || currentVersion }}</div>
           <div v-else class="update-state">暂时无法获取版本信息。</div>
         </template>
 
         <footer v-if="!checking && progress.phase === 'idle'" class="update-footer">
           <button type="button" class="update-link" @click="checkNow(true)">重新检查</button>
-          <button v-if="result?.releaseUrl" type="button" class="update-link" @click="openRelease">打开 Releases</button>
+          <button v-if="result?.releaseUrl" type="button" class="update-link" @click="openRelease">Releases</button>
+          <button type="button" class="update-link" @click="installLocal">本地 zip 更新…</button>
         </footer>
       </section>
     </Transition>
@@ -368,6 +393,7 @@ onUnmounted(() => {
   margin: 7px 0 0;
   color: var(--bm-text-muted);
   font-size: 10.5px;
+  line-height: 1.5;
 }
 
 .update-actions {

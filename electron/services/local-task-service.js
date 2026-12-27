@@ -4,6 +4,8 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 
 const TASK_FIELDS = ['title', 'notes', 'tags', 'date', 'due_time', 'remind_time', 'priority', 'is_completed', 'is_flagged', 'url', 'recurrence_type', 'recurrence_value', 'recurrence_end_date', 'repeat_from_completion']
+const LOCAL_REMINDER_LISTS = [{ id: 1, name: '默认列表', kind: 'reminder' }]
+const LOCAL_CALENDARS = [{ id: 1, name: '默认日历', color: '#3b82f6' }]
 
 class LocalTaskService {
   constructor(db, baseDir) {
@@ -50,9 +52,36 @@ class LocalTaskService {
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
     `)
+    const columns = this.db.prepare('PRAGMA table_info(project_tasks)').all().map(col => col.name)
+    if (!columns.includes('list_id')) this.db.exec('ALTER TABLE project_tasks ADD COLUMN list_id INTEGER')
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS project_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL,
+        calendar_id INTEGER NOT NULL DEFAULT 1,
+        title TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'event',
+        start_date TEXT NOT NULL,
+        end_date TEXT NOT NULL DEFAULT '',
+        start_time TEXT NOT NULL DEFAULT '',
+        end_time TEXT NOT NULL DEFAULT '',
+        all_day INTEGER NOT NULL DEFAULT 1,
+        location TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        recurrence_type TEXT NOT NULL DEFAULT 'none',
+        recurrence_value TEXT NOT NULL DEFAULT '',
+        recurrence_end_date TEXT NOT NULL DEFAULT '',
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_project_events_project ON project_events(project_id, start_date);
+    `)
   }
 
+  reminderLists() { return LOCAL_REMINDER_LISTS.map(item => ({ ...item })) }
+
   taskRow(row) {
+    const list = row.list_id ? LOCAL_REMINDER_LISTS.find(item => item.id === Number(row.list_id)) : null
     return {
       id: row.id,
       title: row.title,
@@ -69,21 +98,118 @@ class LocalTaskService {
       recurrence_value: row.recurrence_value || '',
       recurrence_end_date: row.recurrence_end_date || '',
       repeat_from_completion: Boolean(row.repeat_from_completion),
-      list_id: null,
-      list_name: '',
+      list_id: row.list_id || null,
+      list_name: list?.name || '',
       subtask_count: Number(row.subtask_count) || 0,
       attachment_count: Number(row.attachment_count) || 0,
       updated_at: row.updated_at || ''
     }
   }
 
-  list(projectId) {
+  queryRows(projectId, extraWhere = '') {
     return this.db.prepare(`SELECT t.*,
         (SELECT count(*) FROM project_task_subtasks s WHERE s.task_id = t.id) AS subtask_count,
         (SELECT count(*) FROM project_task_attachments a WHERE a.task_id = t.id) AS attachment_count
-      FROM project_tasks t WHERE t.project_id = ?
+      FROM project_tasks t WHERE t.project_id = ? ${extraWhere}
       ORDER BY t.is_completed ASC, CASE WHEN t.date = '' THEN 1 ELSE 0 END, t.date ASC, t.id DESC`)
       .all(Number(projectId)).map(row => this.taskRow(row))
+  }
+
+  list(projectId) {
+    return this.queryRows(projectId, 'AND t.list_id IS NULL')
+  }
+
+  listReminders(projectId) {
+    return this.queryRows(projectId, 'AND t.list_id IS NOT NULL')
+  }
+
+  calendarList() { return LOCAL_CALENDARS.map(item => ({ ...item })) }
+
+  eventRow(row) {
+    const calendar = LOCAL_CALENDARS.find(item => item.id === Number(row.calendar_id)) || LOCAL_CALENDARS[0]
+    return {
+      id: row.id,
+      source: 'calendar',
+      calendar_id: row.calendar_id || calendar.id,
+      calendar_name: calendar.name,
+      calendar_color: calendar.color,
+      title: row.title || '',
+      kind: row.kind || 'event',
+      start_date: row.start_date || '',
+      end_date: row.end_date || '',
+      start_time: row.start_time || '',
+      end_time: row.end_time || '',
+      all_day: Boolean(row.all_day),
+      location: row.location || '',
+      notes: row.notes || '',
+      tags: '',
+      recurrence_type: row.recurrence_type || 'none',
+      recurrence_value: row.recurrence_value || '',
+      recurrence_end_date: row.recurrence_end_date || ''
+    }
+  }
+
+  event(projectId, eventId) {
+    const row = this.db.prepare('SELECT * FROM project_events WHERE id = ? AND project_id = ?').get(Number(eventId), Number(projectId))
+    if (!row) throw new Error('日程不存在')
+    return row
+  }
+
+  listEvents(projectId) {
+    return this.db.prepare('SELECT * FROM project_events WHERE project_id = ? ORDER BY start_date ASC, start_time ASC, id ASC').all(Number(projectId)).map(row => this.eventRow(row))
+  }
+
+  createEvent(projectId, input = {}) {
+    const title = String(input.title || '').trim().slice(0, 300)
+    if (!title) throw new Error('请填写日程标题')
+    const startDate = String(input.start_date || '').trim()
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(startDate)) throw new Error('开始日期格式应为 YYYY-MM-DD')
+    const endDate = String(input.end_date || startDate).trim() || startDate
+    const result = this.db.prepare(`INSERT INTO project_events (project_id, calendar_id, title, kind, start_date, end_date, start_time, end_time, all_day,
+      location, notes, recurrence_type, recurrence_value, recurrence_end_date)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      Number(projectId),
+      Number(input.calendar_id) || 1,
+      title,
+      String(input.kind || 'event'),
+      startDate,
+      endDate,
+      String(input.start_time || ''),
+      String(input.end_time || ''),
+      input.all_day ? 1 : 0,
+      String(input.location || ''),
+      String(input.notes || ''),
+      String(input.recurrence_type || 'none'),
+      String(input.recurrence_value || ''),
+      String(input.recurrence_end_date || '')
+    )
+    return this.eventRow(this.db.prepare('SELECT * FROM project_events WHERE id = ?').get(result.lastInsertRowid))
+  }
+
+  updateEvent(projectId, eventId, patch = {}) {
+    const row = this.event(projectId, eventId)
+    const columns = []
+    const values = []
+    if (patch.title !== undefined) {
+      const title = String(patch.title).trim().slice(0, 300)
+      if (!title) throw new Error('标题不能为空')
+      columns.push('title = ?'); values.push(title)
+    }
+    if (patch.calendar_id !== undefined) { columns.push('calendar_id = ?'); values.push(Number(patch.calendar_id) || 1) }
+    for (const field of ['kind', 'start_date', 'end_date', 'start_time', 'end_time', 'location', 'notes', 'recurrence_type', 'recurrence_value', 'recurrence_end_date']) {
+      if (patch[field] !== undefined) { columns.push(`${field} = ?`); values.push(String(patch[field] ?? '')) }
+    }
+    if (patch.all_day !== undefined) { columns.push('all_day = ?'); values.push(patch.all_day ? 1 : 0) }
+    if (!columns.length) return this.eventRow(row)
+    columns.push('updated_at = CURRENT_TIMESTAMP')
+    values.push(row.id)
+    this.db.prepare(`UPDATE project_events SET ${columns.join(', ')} WHERE id = ?`).run(...values)
+    return this.eventRow(this.db.prepare('SELECT * FROM project_events WHERE id = ?').get(row.id))
+  }
+
+  deleteEvent(projectId, eventId) {
+    const info = this.db.prepare('DELETE FROM project_events WHERE id = ? AND project_id = ?').run(Number(eventId), Number(projectId))
+    return { deleted: info.changes > 0 }
   }
 
   task(projectId, taskId) {
@@ -100,10 +226,11 @@ class LocalTaskService {
   create(projectId, input = {}) {
     const title = String(input.title || '').trim().slice(0, 300)
     if (!title) throw new Error('请填写任务标题')
-    const result = this.db.prepare(`INSERT INTO project_tasks (project_id, title, notes, tags, date, due_time, remind_time, priority,
+    const result = this.db.prepare(`INSERT INTO project_tasks (project_id, list_id, title, notes, tags, date, due_time, remind_time, priority,
       is_completed, is_flagged, url, recurrence_type, recurrence_value, recurrence_end_date, repeat_from_completion)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       Number(projectId),
+      input.list_id ? Number(input.list_id) : null,
       title,
       String(input.notes || ''),
       String(input.tags || '').slice(0, 500),
@@ -138,6 +265,7 @@ class LocalTaskService {
     if (patch.is_completed !== undefined) set('is_completed', patch.is_completed ? 1 : 0)
     if (patch.is_flagged !== undefined) set('is_flagged', patch.is_flagged ? 1 : 0)
     if (patch.repeat_from_completion !== undefined) set('repeat_from_completion', patch.repeat_from_completion ? 1 : 0)
+    if (patch.list_id !== undefined) set('list_id', patch.list_id ? Number(patch.list_id) : null)
     if (!columns.length) return this.taskRow(row)
     columns.push('updated_at = CURRENT_TIMESTAMP')
     values.push(row.id)

@@ -12,6 +12,7 @@ import { useKimiLiveStore } from './stores/kimi-live-store'
 import { useWorkbenchStore } from './stores/workbench-store'
 import { projectColor } from './utils/project-color'
 import { nativeWebviewRect } from './utils/native-webview.mjs'
+import { hideLatexNative, resumeLatexNative } from './utils/latex-native-view.mjs'
 import { requestNewChat } from './utils/new-chat-request.mjs'
 import { capability } from './utils/platform-capabilities'
 
@@ -237,6 +238,15 @@ function openNavbarMenuFromRail(event) {
 }
 watch(isOverview, overview => {
   if (overview) closeNavbar()
+})
+// The floating rail menu opens over the native TeXCraft view on the LaTeX section: hide the
+// view while the menu is open, and bring it back when the menu closes.
+watch(() => railMenu.value.visible, visible => {
+  if (route.name !== 'Project' || route.params.section !== 'latex') return
+  const projectId = Number(route.params.id)
+  if (!projectId) return
+  if (visible) hideLatexNative(projectId)
+  else resumeLatexNative()
 })
 function onNavbarInteraction() {
   scheduleNavbarAutoHide()
@@ -617,7 +627,7 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.bp-data-transfer { position: fixed; z-index: 1300; left: 50%; bottom: 28px; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; max-width: min(560px, calc(100vw - 48px)); padding: 10px 16px; border: 1px solid var(--bm-border-default); border-radius: 999px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md); color: var(--bm-text-primary); font-size: 13px; }
+.bp-data-transfer { position: fixed; z-index: 1300; left: 50%; bottom: 28px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: min(560px, calc(100vw - 48px)); padding: 12px 16px; border: 1px solid var(--bm-border-default); border-radius: 999px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md); color: var(--bm-text-primary); font-size: 13px; }
 .bp-data-transfer-spinner { width: 14px; height: 14px; flex: none; border: 2px solid color-mix(in srgb, var(--bm-text-muted) 35%, transparent); border-top-color: var(--bm-accent-blue); border-radius: 50%; animation: bp-data-transfer-spin .8s linear infinite; }
 @keyframes bp-data-transfer-spin { to { transform: rotate(360deg); } }
 </style>

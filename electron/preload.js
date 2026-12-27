@@ -175,6 +175,72 @@ const electronAPI = {
     ipcRenderer.on('pdf-editor:open', listener)
     return () => ipcRenderer.removeListener('pdf-editor:open', listener)
   },
+  texcraft: {
+    status: () => ipcRenderer.invoke('texcraft:status'),
+    open: input => ipcRenderer.invoke('texcraft:open', input || {}),
+    setBounds: (bounds, input) => ipcRenderer.invoke('texcraft:setBounds', bounds || {}, input || {}),
+    show: input => ipcRenderer.invoke('texcraft:show', input || null),
+    hide: input => ipcRenderer.invoke('texcraft:hide', input || null),
+    syncFromDisk: () => ipcRenderer.invoke('texcraft:syncFromDisk'),
+    onComments: callback => {
+      const listener = (_event, payload) => callback(payload || {})
+      ipcRenderer.on('texcraft:comments', listener)
+      return () => ipcRenderer.removeListener('texcraft:comments', listener)
+    },
+    onError: callback => {
+      const listener = (_event, payload) => callback(payload || {})
+      ipcRenderer.on('texcraft:error', listener)
+      return () => ipcRenderer.removeListener('texcraft:error', listener)
+    },
+    onOverleafOpen: callback => {
+      const listener = () => callback()
+      ipcRenderer.on('texcraft:openOverleaf', listener)
+      return () => ipcRenderer.removeListener('texcraft:openOverleaf', listener)
+    },
+    onContext: callback => {
+      const listener = (_event, payload) => callback(payload || {})
+      ipcRenderer.on('texcraft:context', listener)
+      return () => ipcRenderer.removeListener('texcraft:context', listener)
+    },
+    onCompileStatus: callback => {
+      const listener = (_event, payload) => callback(payload || {})
+      ipcRenderer.on('texcraft:compile-status', listener)
+      return () => ipcRenderer.removeListener('texcraft:compile-status', listener)
+    },
+    onAiStatus: callback => {
+      const listener = (_event, payload) => callback(payload || {})
+      ipcRenderer.on('texcraft:ai-status', listener)
+      return () => ipcRenderer.removeListener('texcraft:ai-status', listener)
+    },
+    aiSettings: () => ipcRenderer.invoke('texcraft:aiSettingsGet'),
+    setAiSettings: input => ipcRenderer.invoke('texcraft:aiSettingsSet', input || {}),
+    setTheme: input => ipcRenderer.invoke('texcraft:setTheme', input || {}),
+    setLayout: layout => ipcRenderer.invoke('texcraft:setLayout', String(layout || 'split'))
+  },
+  latex: {
+    overleafState: () => ipcRenderer.invoke('latex:overleafState'),
+    overleafProjects: origin => ipcRenderer.invoke('latex:overleafProjects', origin),
+    overleafBrowsers: origin => ipcRenderer.invoke('latex:overleafBrowsers', origin),
+    overleafSignIn: input => ipcRenderer.invoke('latex:overleafSignIn', input || {}),
+    overleafCompare: (papilotId, url) => ipcRenderer.invoke('latex:overleafCompare', papilotId, url),
+    overleafLink: (papilotId, input) => ipcRenderer.invoke('latex:overleafLink', papilotId, input || {}),
+    overleafUnlink: papilotId => ipcRenderer.invoke('latex:overleafUnlink', papilotId),
+    overleafRetry: papilotId => ipcRenderer.invoke('latex:overleafRetry', papilotId),
+    overleafConflict: (papilotId, conflict, action) => ipcRenderer.invoke('latex:overleafConflict', papilotId, conflict, action),
+    overleafCookies: () => ipcRenderer.invoke('latex:overleafCookies'),
+    overleafLoginStart: () => ipcRenderer.invoke('latex:overleafLoginStart'),
+    overleafLoginStop: () => ipcRenderer.invoke('latex:overleafLoginStop'),
+    overleafSignOut: () => ipcRenderer.invoke('latex:overleafSignOut'),
+    overleafSettings: () => ipcRenderer.invoke('latex:overleafSettings'),
+    overleafImport: (projectId, url) => ipcRenderer.invoke('latex:overleafImport', projectId, url),
+    overleafReviewAction: (projectId, input) => ipcRenderer.invoke('latex:overleafReviewAction', projectId, input || {}),
+    overleafTrackedChanges: (projectId, fresh) => ipcRenderer.invoke('latex:overleafTrackedChanges', projectId, Boolean(fresh)),
+    onOverleafChanged: callback => {
+      const listener = () => callback()
+      ipcRenderer.on('texcraft:overleafChanged', listener)
+      return () => ipcRenderer.removeListener('texcraft:overleafChanged', listener)
+    }
+  },
   getWorkbench: projectId => ipcRenderer.invoke('workbench:get', projectId),
   saveWorkbench: (projectId, input) => ipcRenderer.invoke('workbench:save', projectId, input),
   readWorkbenchFile: (projectId, ref) => ipcRenderer.invoke('workbench:read', projectId, ref),
@@ -209,6 +275,7 @@ const electronAPI = {
   },
   checkForUpdates: force => ipcRenderer.invoke('update:check', Boolean(force)),
   downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  installLocalUpdate: () => ipcRenderer.invoke('update:installLocal'),
   onUpdateProgress: callback => {
     const listener = (_event, payload) => callback(payload)
     ipcRenderer.on('update:progress', listener)
@@ -219,10 +286,30 @@ const electronAPI = {
     ipcRenderer.on('update:open', listener)
     return () => ipcRenderer.removeListener('update:open', listener)
   },
+  onUpdateAvailable: callback => {
+    const listener = (_event, payload) => callback(payload)
+    ipcRenderer.on('update:available', listener)
+    return () => ipcRenderer.removeListener('update:available', listener)
+  },
   onDataTransferProgress: callback => {
     const listener = (_event, payload) => callback(payload || {})
     ipcRenderer.on('data:transfer-progress', listener)
     return () => ipcRenderer.removeListener('data:transfer-progress', listener)
+  },
+  submissions: {
+    list: () => ipcRenderer.invoke('submission:list'),
+    save: patch => ipcRenderer.invoke('submission:save', patch),
+    remove: id => ipcRenderer.invoke('submission:remove', id),
+    addLink: (url, projectId) => ipcRenderer.invoke('submission:addLink', url, projectId || null),
+    openUrl: url => ipcRenderer.invoke('submission:openUrl', url),
+    login: (platform, site) => ipcRenderer.invoke('submission:accountLogin', platform, site || ''),
+    logout: platform => ipcRenderer.invoke('submission:accountLogout', platform),
+    refresh: platform => ipcRenderer.invoke('submission:refresh', platform || null),
+    onChanged: callback => {
+      const listener = () => callback()
+      ipcRenderer.on('submission:changed', listener)
+      return () => ipcRenderer.removeListener('submission:changed', listener)
+    }
   },
   browser: {
     show: input => ipcRenderer.invoke('browser:show', input),
@@ -293,6 +380,7 @@ const electronAPI = {
   deleteBongmasterCategory: (projectId, name) => ipcRenderer.invoke('bongmaster:category:delete', projectId, name),
   getNoteImageBaseDir: projectId => ipcRenderer.invoke('notes:imageBaseDir', projectId),
   saveNoteImage: (projectId, noteId, imageData, ext) => ipcRenderer.invoke('notes:saveImage', projectId, noteId, imageData, ext),
+  exportNoteToPdf: (projectId, input) => ipcRenderer.invoke('notes:exportPdf', projectId, input || {}),
   listBongmasterTasks: projectId => ipcRenderer.invoke('bongmaster:tasks', projectId),
   createBongmasterTask: (projectId, input) => ipcRenderer.invoke('bongmaster:task:create', projectId, input),
   deleteBongmasterTask: (projectId, taskId) => ipcRenderer.invoke('bongmaster:task:delete', projectId, taskId),
@@ -454,6 +542,7 @@ const electronAPI = {
     setEnabled: enabled => ipcRenderer.invoke('learning:setEnabled', Boolean(enabled)),
     deleteSkill: name => ipcRenderer.invoke('learning:deleteSkill', name),
     clearMemory: kind => ipcRenderer.invoke('learning:clearMemory', kind),
+    consolidate: full => ipcRenderer.invoke('learning:consolidate', Boolean(full)),
     onEvent: callback => {
       const listener = (_event, payload) => callback(payload)
       ipcRenderer.on('learning:event', listener)

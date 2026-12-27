@@ -69,7 +69,7 @@ class ActivityService {
     for (const [key, sessions] of chatDays) addAt(key, 'chats', sessions.size)
 
     const localTasks = this.database.db.prepare(`
-      SELECT updated_at FROM project_tasks WHERE project_id = ? AND is_completed = 1
+      SELECT updated_at FROM project_tasks WHERE project_id = ? AND is_completed = 1 AND list_id IS NULL
     `).all(project.id)
     for (const task of localTasks) add(task.updated_at, 'tasks')
 

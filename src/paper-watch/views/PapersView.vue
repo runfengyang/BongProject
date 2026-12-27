@@ -418,7 +418,7 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <div v-if="error" class="pw-notice error" style="margin: 9px 14px 0">{{ error }}</div>
+    <div v-if="error" class="pw-notice error" style="margin: 16px 16px 0">{{ error }}</div>
 
     <div class="pw-tbl-scroll">
       <table class="pw-tbl">
@@ -451,7 +451,6 @@ onUnmounted(() => {
         v-if="!loading && !rows.length"
         compact
         title="没有匹配的论文"
-        text="调整筛选，或先从上游同步。"
         icon="papers"
       />
       <div v-if="loading && !rows.length" class="pw-loading-line">正在加载…</div>

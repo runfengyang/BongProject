@@ -16,7 +16,8 @@ const EXPORT_TABLES = [
   'projects', 'sources',
   'literature_collections', 'literature_items', 'literature_item_collections', 'literature_attachments', 'pdf_marks',
   'local_notes', 'local_note_categories',
-  'project_tasks', 'project_task_subtasks', 'project_task_attachments',
+  'project_tasks', 'project_task_subtasks', 'project_task_attachments', 'project_events',
+  'submissions', 'submission_accounts',
   'project_workspaces',
   'chat_sessions', 'chat_messages',
   'token_usage', 'token_usage_import',
@@ -626,7 +627,7 @@ class BackupService {
       db.prepare('ATTACH DATABASE ? AS src').run(archive.dbFile)
       attached = true
       // 目标库可能还没建某些服务自管的表（任务/设置等），按备份里的建表语句补齐
-      for (const table of ['settings', 'project_tasks', 'project_task_subtasks', 'project_task_attachments', 'local_note_categories', 'pdf_marks']) {
+      for (const table of ['settings', 'project_tasks', 'project_task_subtasks', 'project_task_attachments', 'project_events', 'local_note_categories', 'pdf_marks']) {
         if (tableExists(db, table, 'main') || !tableExists(db, table, 'src')) continue
         const ddl = db.prepare("SELECT sql FROM src.sqlite_master WHERE type = 'table' AND name = ?").get(table)?.sql
         if (!ddl) continue
@@ -853,10 +854,13 @@ class BackupService {
 
         /* ---------- tasks ---------- */
         if (tableExists(db, 'project_tasks', 'src')) {
-          const findTask = db.prepare('SELECT id FROM project_tasks WHERE project_id = ? AND title = ? AND date = ?')
+          if (!db.prepare('PRAGMA main.table_info(project_tasks)').all().some(col => col.name === 'list_id')) {
+            db.exec('ALTER TABLE project_tasks ADD COLUMN list_id INTEGER')
+          }
+          const findTask = db.prepare('SELECT id FROM project_tasks WHERE project_id = ? AND title = ? AND date = ? AND COALESCE(list_id, 0) = COALESCE(?, 0)')
           const insertTask = db.prepare(`INSERT INTO project_tasks
-            (project_id, title, notes, tags, date, due_time, remind_time, priority, is_completed, is_flagged, url, recurrence_type, recurrence_value, recurrence_end_date, repeat_from_completion, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+            (project_id, list_id, title, notes, tags, date, due_time, remind_time, priority, is_completed, is_flagged, url, recurrence_type, recurrence_value, recurrence_end_date, repeat_from_completion, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           const insertSubtask = db.prepare(`INSERT INTO project_task_subtasks (task_id, title, is_completed, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`)
           const insertAttachment = db.prepare(`INSERT INTO project_task_attachments (task_id, filename, original_filename, file_size, mime_type, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
           const srcSubtasks = tableExists(db, 'project_task_subtasks', 'src')
@@ -868,9 +872,11 @@ class BackupService {
           for (const row of db.prepare('SELECT * FROM src.project_tasks ORDER BY id').all()) {
             const projectId = projectMap.get(row.project_id)
             if (!projectId) continue
-            if (findTask.get(projectId, String(row.title || ''), String(row.date || ''))) continue
+            const listId = row.list_id ? Number(row.list_id) : null
+            if (findTask.get(projectId, String(row.title || ''), String(row.date || ''), listId)) continue
             const info = insertTask.run(
               projectId,
+              listId,
               String(row.title || ''),
               String(row.notes || ''),
               String(row.tags || ''),
@@ -899,6 +905,23 @@ class BackupService {
               const to = path.join(this.taskAttachmentsDir, String(taskId), String(attachment.filename || ''))
               if (from && fs.existsSync(from)) queueCopy(from, to)
             }
+          }
+        }
+        if (tableExists(db, 'project_events', 'src') && tableExists(db, 'project_events', 'main')) {
+          const findEvent = db.prepare('SELECT id FROM project_events WHERE project_id = ? AND title = ? AND start_date = ?')
+          const insertEvent = db.prepare(`INSERT INTO project_events
+            (project_id, calendar_id, title, kind, start_date, end_date, start_time, end_time, all_day, location, notes, recurrence_type, recurrence_value, recurrence_end_date, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          for (const row of db.prepare('SELECT * FROM src.project_events ORDER BY id').all()) {
+            const projectId = projectMap.get(row.project_id)
+            if (!projectId || findEvent.get(projectId, String(row.title || ''), String(row.start_date || ''))) continue
+            insertEvent.run(
+              projectId, Number(row.calendar_id) || 1, String(row.title || ''), String(row.kind || 'event'),
+              String(row.start_date || ''), String(row.end_date || ''), String(row.start_time || ''), String(row.end_time || ''),
+              Number(row.all_day) ? 1 : 0, String(row.location || ''), String(row.notes || ''),
+              String(row.recurrence_type || 'none'), String(row.recurrence_value || ''), String(row.recurrence_end_date || ''),
+              String(row.created_at || new Date().toISOString()), String(row.updated_at || new Date().toISOString())
+            )
           }
         }
 

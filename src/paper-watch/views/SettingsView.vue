@@ -141,7 +141,6 @@ onMounted(async () => {
       <div class="pw-ph-l">
         <h1>设置</h1>
         <div class="pw-ph-meta">
-          <span>本地数据库与上游同步</span><i class="pw-sep-dot" />
           <span class="pw-mono" :title="store.dataDir">{{ store.dataDir ? `…/${store.dataDir.split('/').slice(-2).join('/')}` : '…' }}</span>
         </div>
       </div>
@@ -158,13 +157,10 @@ onMounted(async () => {
     <div v-else class="pw-settings-grid">
       <section class="pw-card">
         <div class="pw-card-head">
-          <div>
-            <h2>上游同步</h2>
-            <p class="pw-card-sub">Paper Watch watchlists 与论文镜像</p>
-          </div>
+          <h2>上游同步</h2>
         </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>上游仓库</b><span>GitHub owner/repo，留空则仅本地</span></div>
+          <div class="pw-form-label"><b>上游仓库</b></div>
           <input v-model="form.repo" class="pw-inp pw-mono" style="width: 250px" placeholder="owner/repo" />
         </div>
         <div class="pw-form-row">
@@ -173,7 +169,7 @@ onMounted(async () => {
         </div>
         <div v-if="advancedOpen">
           <div class="pw-form-row">
-            <div class="pw-form-label"><b>来源模式</b><span>自动会优先使用本地 clone</span></div>
+            <div class="pw-form-label"><b>来源模式</b></div>
             <select v-model="form.source_mode" class="pw-inp" style="width: 190px">
               <option value="auto">自动（优先本地 clone）</option>
               <option value="clone">本地 clone</option>
@@ -181,43 +177,39 @@ onMounted(async () => {
             </select>
           </div>
           <div class="pw-form-row">
-            <div class="pw-form-label"><b>clone 路径</b><span>本地 TianTao 仓库目录</span></div>
+            <div class="pw-form-label"><b>clone 路径</b></div>
             <input v-model="form.clone_path" class="pw-inp pw-mono" style="width: 250px" />
           </div>
           <div class="pw-form-row">
-            <div class="pw-form-label"><b>GitHub token</b><span>可选，提高 API 限额</span></div>
+            <div class="pw-form-label"><b>GitHub token</b></div>
             <input v-model="form.github_token" class="pw-inp" type="password" autocomplete="off" style="width: 250px" />
           </div>
         </div>
         <div class="pw-form-row">
           <div class="pw-form-label">
             <b>高级选项</b>
-            <span>来源模式、clone 路径与 GitHub token</span>
           </div>
           <button type="button" class="pw-text-btn" @click="advancedOpen = !advancedOpen">
             {{ advancedOpen ? '收起' : '展开' }}
           </button>
         </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>启动时自动同步</b><span>打开 Paper Watch 时检查上游更新</span></div>
+          <div class="pw-form-label"><b>启动时自动同步</b></div>
           <button type="button" class="pw-tgl" :class="{ on: form.auto_sync_on_launch }" :aria-pressed="form.auto_sync_on_launch" aria-label="启动时自动同步" @click="toggle('auto_sync_on_launch')" />
         </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>每日检查</b><span>每天后台扫描一次关注作者</span></div>
+          <div class="pw-form-label"><b>每日检查</b></div>
           <button type="button" class="pw-tgl" :class="{ on: form.daily_check }" :aria-pressed="form.daily_check" aria-label="每日检查" @click="toggle('daily_check')" />
         </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>系统通知</b><span>有新 R&amp;R 或待审论文时提醒</span></div>
+          <div class="pw-form-label"><b>系统通知</b></div>
           <button type="button" class="pw-tgl" :class="{ on: form.notification }" :aria-pressed="form.notification" aria-label="系统通知" @click="toggle('notification')" />
         </div>
       </section>
 
       <section class="pw-card">
         <div class="pw-card-head">
-          <div>
-            <h2>本地抓取</h2>
-            <p class="pw-card-sub">只访问公开 HTTPS 主页</p>
-          </div>
+          <h2>本地抓取</h2>
         </div>
         <div class="pw-inputs-4">
           <div class="pw-field"><label>并发数</label><input v-model.number="form.concurrency" class="pw-inp" type="number" min="1" max="24" /></div>
@@ -229,27 +221,21 @@ onMounted(async () => {
 
       <section class="pw-card">
         <div class="pw-card-head">
-          <div>
-            <h2>机器审核</h2>
-            <p class="pw-card-sub">固定规则先过一遍</p>
-          </div>
+          <h2>机器审核</h2>
         </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>启用机器自动审核</b><span>同站主页、非 PDF、核心期刊、标题 ≥ 4 词、有论文链接</span></div>
+          <div class="pw-form-label"><b>启用机器自动审核</b></div>
           <button type="button" class="pw-tgl" :class="{ on: form.auto_approve }" :aria-pressed="form.auto_approve" aria-label="启用机器自动审核" @click="toggle('auto_approve')" />
         </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>自动通过分数线</b><span>默认 6 · 分数 ≥ 分数线自动入库</span></div>
-          <input v-model.number="form.auto_approve_score" class="pw-inp" type="number" min="1" max="12" style="width: 76px; text-align: right" />
+          <div class="pw-form-label"><b>自动通过分数线</b></div>
+          <input v-model.number="form.auto_approve_score" class="pw-inp" type="number" min="1" max="12" style="width: 80px; text-align: right" />
         </div>
       </section>
 
       <section class="pw-card">
         <div class="pw-card-head">
-          <div>
-            <h2>AI 审核</h2>
-            <p class="pw-card-sub">继承「AI 对话」当前默认模型</p>
-          </div>
+          <h2>AI 审核</h2>
         </div>
         <div class="pw-ai-card">
           <div class="pw-ai-ico"><Icon name="sparkles" /></div>
@@ -267,26 +253,22 @@ onMounted(async () => {
             <Icon name="refresh" />重新同步
           </button>
         </div>
-        <div class="pw-ai-hint">
-          <Icon name="check" />
-          <span>无需在这里再配 API Key；AI 对话切换默认模型后会自动跟随。</span>
-        </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>自动通过</b><span>AI 置信度高于阈值时自动加入 R&amp;R</span></div>
+          <div class="pw-form-label"><b>自动通过</b></div>
           <button type="button" class="pw-tgl" :class="{ on: form.ai_auto_approve }" :aria-pressed="form.ai_auto_approve" aria-label="AI 审核自动通过" @click="toggle('ai_auto_approve')" />
         </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>置信度阈值</b><span>0.70 – 0.95</span></div>
-          <input v-model.number="form.ai_confidence" class="pw-inp" type="number" min="0" max="1" step="0.05" style="width: 76px; text-align: right" />
+          <div class="pw-form-label"><b>置信度阈值</b></div>
+          <input v-model.number="form.ai_confidence" class="pw-inp" type="number" min="0" max="1" step="0.05" style="width: 80px; text-align: right" />
         </div>
       </section>
 
       <section class="pw-card">
         <div class="pw-card-head">
-          <div><h2>数据与导出</h2></div>
+          <h2>数据与导出</h2>
         </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>默认导出目录</b><span>留空使用默认导出目录</span></div>
+          <div class="pw-form-label"><b>默认导出目录</b></div>
           <input v-model="form.export_dir" class="pw-inp pw-mono" style="width: 250px" />
         </div>
         <div class="pw-form-row">
@@ -297,8 +279,8 @@ onMounted(async () => {
           <button type="button" class="pw-btn sm" @click="openDataDir">打开目录</button>
         </div>
         <div class="pw-form-row">
-          <div class="pw-form-label"><b>导出 / 导入</b><span>全部 R&amp;R 记录与作者镜像</span></div>
-          <div style="display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end">
+          <div class="pw-form-label"><b>导出 / 导入</b></div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end">
             <button type="button" class="pw-btn sm" @click="importDirectory">从本地目录导入</button>
             <button type="button" class="pw-btn sm" @click="exportCsv">导出 CSV</button>
             <button type="button" class="pw-btn sm" @click="exportXlsx">导出 XLSX</button>

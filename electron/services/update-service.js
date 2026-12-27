@@ -3,7 +3,8 @@ const fs = require('fs')
 const fsp = require('fs/promises')
 const os = require('os')
 const path = require('path')
-const { spawn } = require('child_process')
+const { spawn, execFile } = require('child_process')
+const { promisify } = require('util')
 const { Readable } = require('stream')
 const { finished } = require('stream/promises')
 
@@ -49,23 +50,44 @@ const fetchWithTimeout = async (url, options = {}) => {
   }
 }
 
-const pickAsset = assets => (Array.isArray(assets) ? assets : []).find(asset => (
-  /arm64.*\.zip$/i.test(asset.name || '') && !/blockmap|\.yml$|\.part\d+$/i.test(asset.name || '')
-)) || (Array.isArray(assets) ? assets : []).find(asset => (
-  /-mac\.zip$/i.test(asset.name || '') && !/blockmap|\.yml$|\.part\d+$/i.test(asset.name || '')
-))
+const isPersonalBuild = () => {
+  if (process.env.BONGPROJECT_OPENCODE_ONLY === '1') return false
+  try { return require('../../package.json').releaseMode !== 'opencode' } catch { return true }
+}
 
-const pickParts = assets => (Array.isArray(assets) ? assets : [])
-  .filter(asset => /-mac\.zip\.part\d+$/i.test(asset.name || ''))
+const isWholeZip = name => !/blockmap|\.yml$|\.part\d+$/i.test(name || '')
+
+const pickAsset = (assets, personal = isPersonalBuild()) => {
+  const list = Array.isArray(assets) ? assets : []
+  if (personal) {
+    return list.find(asset => /personal.*-mac\.zip$/i.test(asset.name) && isWholeZip(asset.name)) || null
+  }
+  return list.find(asset => /arm64.*-mac\.zip$/i.test(asset.name) && !/personal/i.test(asset.name) && isWholeZip(asset.name))
+    || list.find(asset => /-mac\.zip$/i.test(asset.name) && !/personal/i.test(asset.name) && isWholeZip(asset.name))
+    || null
+}
+
+const pickParts = (assets, personal = isPersonalBuild()) => (Array.isArray(assets) ? assets : [])
+  .filter(asset => (personal ? /personal.*-mac\.zip\.part\d+$/i : /(?<!personal)-mac\.zip\.part\d+$/i).test(asset.name || ''))
+  .filter(asset => personal || !/personal/i.test(asset.name || ''))
   .sort((a, b) => String(a.name).localeCompare(String(b.name)))
 
-const releasePayload = (release, currentVersion) => {
+const currentAppVersion = () => {
+  try { if (typeof app?.getVersion === 'function') return app.getVersion() } catch {}
+  return require('../../package.json').version
+}
+
+const releasePayload = (release, currentVersion, options = {}) => {
+  const personal = options.personal ?? isPersonalBuild()
   const latestVersion = String(release.tag_name || release.name || '').replace(/^v/i, '')
-  const asset = pickAsset(release.assets)
-  const parts = asset ? [] : pickParts(release.assets)
-  const available = Boolean(latestVersion && isNewer(latestVersion, currentVersion) && (asset || parts.length))
+  const asset = pickAsset(release.assets, personal)
+  const parts = asset ? [] : pickParts(release.assets, personal)
+  const versionNewer = Boolean(latestVersion && isNewer(latestVersion, currentVersion))
+  const available = Boolean(versionNewer && (asset || parts.length))
   return {
     available,
+    versionNewer,
+    channel: personal ? 'personal' : 'release',
     currentVersion,
     latestVersion,
     releaseUrl: release.html_url || RELEASE_PAGE,
@@ -76,16 +98,17 @@ const releasePayload = (release, currentVersion) => {
           id: asset.id,
           name: asset.name,
           size: asset.size,
-          url: asset.url
+          url: asset.url,
+          downloadUrl: asset.browser_download_url || asset.url
         }
       : null,
     parts: parts.map(part => ({
       id: part.id,
       name: part.name,
       size: part.size,
-      url: part.url
+      url: part.browser_download_url || part.url
     })),
-    packaged: app.isPackaged,
+    packaged: Boolean(app?.isPackaged),
     platform: process.platform
   }
 }
@@ -93,7 +116,7 @@ const releasePayload = (release, currentVersion) => {
 const checkForUpdates = async (options = {}) => {
   const force = options === true || Boolean(options?.force)
   if (!force && lastCheck && Date.now() - lastCheck.at < 60 * 1000) return lastCheck.result
-  const currentVersion = app.getVersion()
+  const currentVersion = options.currentVersion || currentAppVersion()
   try {
     const response = await fetchWithTimeout(RELEASE_API, {
       headers: {
@@ -110,7 +133,7 @@ const checkForUpdates = async (options = {}) => {
         notes: '',
         asset: null,
         parts: [],
-        packaged: app.isPackaged,
+        packaged: Boolean(app?.isPackaged),
         platform: process.platform,
         reason: 'no-release'
       }
@@ -132,7 +155,7 @@ const checkForUpdates = async (options = {}) => {
       notes: '',
       asset: null,
       parts: [],
-      packaged: app.isPackaged,
+      packaged: Boolean(app?.isPackaged),
       platform: process.platform,
       error: error.message || '检查更新失败'
     }
@@ -172,6 +195,71 @@ const downloadToFile = async (url, target, expectedSize = 0) => {
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+const execFileAsync = promisify(execFile)
+const shq = value => `'${String(value).replace(/'/g, `'\\''`)}'`
+
+// 在退出旧应用之前完成解压与签名校验：坏包直接报错，绝不把旧应用换成坏包或白重启一次。
+async function extractVerifiedApp(zipPath, workDir, execFileImpl = execFileAsync) {
+  const extractDir = path.join(workDir, 'extract')
+  await fsp.rm(extractDir, { recursive: true, force: true })
+  await fsp.mkdir(extractDir, { recursive: true })
+  await execFileImpl('/usr/bin/ditto', ['-x', '-k', zipPath, extractDir], { maxBuffer: 8 * 1024 * 1024 })
+  let newApp = path.join(extractDir, 'BongProject.app')
+  if (!fs.existsSync(path.join(newApp, 'Contents'))) {
+    const entries = await fsp.readdir(extractDir)
+    const candidates = entries.filter(name => name.endsWith('.app')).map(name => path.join(extractDir, name))
+    newApp = candidates.find(item => fs.existsSync(path.join(item, 'Contents'))) || ''
+  }
+  if (!newApp || !fs.existsSync(path.join(newApp, 'Contents', 'Info.plist'))) {
+    throw new Error('安装包里找不到完整的 BongProject.app（请选择 macOS 版 zip 安装包）')
+  }
+  await Promise.resolve(execFileImpl('/usr/bin/xattr', ['-dr', 'com.apple.quarantine', newApp], { maxBuffer: 1024 * 1024 })).catch(() => {})
+  try {
+    await execFileImpl('/usr/bin/codesign', ['--verify', '--deep', '--strict', newApp], { maxBuffer: 8 * 1024 * 1024 })
+  } catch {
+    throw new Error('安装包签名校验失败（文件不完整或已损坏），已取消更新，当前应用未受影响')
+  }
+  return newApp
+}
+
+function buildInstallScript({ appPath, newApp, root, backupPath, pid, openAfter = true }) {
+  const openCmd = openAfter ? '/usr/bin/open "$APP"' : 'true'
+  return `#!/bin/sh
+APP=${shq(appPath)}
+NEW=${shq(newApp)}
+ROOT=${shq(root)}
+BACKUP=${shq(backupPath)}
+PID=${shq(pid)}
+for i in $(seq 1 30); do
+  if ! kill -0 "$PID" 2>/dev/null; then break; fi
+  sleep 1
+done
+rm -rf "$BACKUP"
+if [ -d "$APP" ]; then
+  if ! mv "$APP" "$BACKUP"; then
+    ${openCmd}
+    rm -rf "$ROOT"
+    exit 1
+  fi
+fi
+if /usr/bin/ditto "$NEW" "$APP"; then
+  /usr/bin/xattr -dr com.apple.quarantine "$APP" >/dev/null 2>&1 || true
+  if /usr/bin/codesign --verify --deep "$APP" >/dev/null 2>&1; then
+    rm -rf "$BACKUP"
+    rm -rf "$ROOT"
+    ${openCmd}
+    exit 0
+  fi
+fi
+rm -rf "$APP"
+if [ -d "$BACKUP" ]; then
+  mv "$BACKUP" "$APP"
+  ${openCmd}
+fi
+rm -rf "$ROOT"
+exit 1
+`
+}
 
 const downloadParts = async (sender, parts, zipPath) => {
   const total = parts.reduce((sum, part) => sum + Number(part.size || 0), 0)
@@ -234,7 +322,7 @@ const downloadAndInstall = async sender => {
       await downloadParts(sender, release.parts, zipPath)
     } else {
       sendProgress(sender, { phase: 'downloading', percent: 0, received: 0, total: Number(release.asset.size) || 0 })
-      const response = await fetch(release.asset.url, {
+      const response = await fetch(release.asset.downloadUrl || release.asset.url, {
         headers: {
           'User-Agent': USER_AGENT,
           Accept: 'application/octet-stream'
@@ -256,57 +344,62 @@ const downloadAndInstall = async sender => {
       })
       stream.pipe(file)
       await finished(file)
+      const expected = Number(release.asset.size) || 0
+      if (expected && (await fsp.stat(zipPath)).size !== expected) throw new Error('下载的安装包大小不一致，请重试')
     }
+  } catch (error) {
+    sendProgress(sender, { phase: 'error', message: error.message || '下载失败' })
+    fs.rm(root, { recursive: true, force: true }, () => {})
+    throw error
+  }
+  return installFromZip(zipPath, { sender, workRoot: root })
+}
 
-    const appPath = bundlePathFor()
-    if (!fs.existsSync(appPath)) throw new Error('找不到当前应用安装位置')
+// 本地 zip 更新（个人完整版和公开版都可用）：不触发在线更新开关，也不受个人版禁用在线更新的限制。
+// 在 App 内已越过 Gatekeeper 的前提下完成覆盖、去 quarantine 和签名校验，因此不会再弹“恶意软件”或重新授权。
+const installFromZip = async (zipPath, options = {}) => {
+  const platform = options.platform || process.platform
+  if (platform !== 'darwin') throw new Error('当前更新器仅支持 macOS')
+  if (!options.appPath && !app.isPackaged) throw new Error('开发模式不安装更新，请使用打包版本')
+  const zip = path.resolve(String(zipPath || ''))
+  if (!zip.toLowerCase().endsWith('.zip') || !fs.existsSync(zip)) throw new Error('请选择有效的 macOS zip 安装包')
 
-    const scriptPath = path.join(root, 'install.sh')
-    const backupPath = `${appPath}.old.${process.pid}`
-    const extractDir = path.join(root, 'extract')
-    const script = `#!/bin/sh
-APP=${JSON.stringify(appPath)}
-ZIP=${JSON.stringify(zipPath)}
-EXTRACT=${JSON.stringify(extractDir)}
-BACKUP=${JSON.stringify(backupPath)}
-while pgrep -f "$APP/Contents/MacOS/BongProject" >/dev/null 2>&1; do sleep 1; done
-rm -rf "$EXTRACT"
-mkdir -p "$EXTRACT"
-if ! /usr/bin/ditto -x -k "$ZIP" "$EXTRACT"; then
-  /usr/bin/open "$APP"
-  exit 1
-fi
-NEW="$EXTRACT/BongProject.app"
-if [ ! -d "$NEW/Contents" ]; then
-  rm -rf "$EXTRACT"
-  /usr/bin/open "$APP"
-  exit 1
-fi
-rm -rf "$BACKUP"
-if mv "$APP" "$BACKUP"; then
-  if /usr/bin/ditto "$NEW" "$APP"; then
-    rm -rf "$BACKUP"
-    /usr/bin/xattr -dr com.apple.quarantine "$APP" >/dev/null 2>&1 || true
-    /usr/bin/open "$APP"
-  else
-    rm -rf "$APP"
-    mv "$BACKUP" "$APP"
-    /usr/bin/open "$APP"
-  fi
-else
-  /usr/bin/open "$APP"
-fi
-rm -rf "$EXTRACT"
-`
+  const sender = options.sender || null
+  let appPath = options.appPath || bundlePathFor()
+  if (!options.appPath) {
+    try { appPath = fs.realpathSync(appPath) } catch { /* keep */ }
+    // 从 zip 直接双击运行会被 macOS 放进 App Translocation 沙盒路径：更新时落回 /Applications，避免权限和更新丢失。
+    if (appPath.includes('/AppTranslocation/')) appPath = '/Applications/BongProject.app'
+  }
+  if (!options.appPath && !fs.existsSync(path.join(appPath, 'Contents'))) throw new Error('找不到当前应用安装位置')
+
+  const workRoot = options.workRoot || await fsp.mkdtemp(path.join(os.tmpdir(), 'bongproject-update-'))
+  try {
+    sendProgress(sender, { phase: 'extracting', percent: 0 })
+    const newApp = await extractVerifiedApp(zip, workRoot, options.execFile || execFileAsync)
+    const scriptPath = path.join(workRoot, 'install.sh')
+    const script = buildInstallScript({
+      appPath,
+      newApp,
+      root: workRoot,
+      backupPath: `${appPath}.old.${process.pid}`,
+      pid: options.pid || process.pid,
+      openAfter: options.openAfter !== false
+    })
     await fsp.writeFile(scriptPath, script, { mode: 0o755 })
-    const child = spawn('/bin/sh', [scriptPath], { detached: true, stdio: 'ignore' })
-    child.unref()
-    sendProgress(sender, { phase: 'installing' })
-    setTimeout(() => app.quit(), 1200)
-    return { ok: true }
+    if (options.runScript) {
+      await options.runScript(scriptPath)
+    } else {
+      const spawnImpl = options.spawn || spawn
+      const child = spawnImpl('/bin/sh', [scriptPath], { detached: true, stdio: 'ignore' })
+      child.unref()
+    }
+    sendProgress(sender, { phase: 'installing', percent: 100 })
+    if (options.quit !== false) setTimeout(() => (options.quitApp || app.quit)(), 1200)
+    return { ok: true, path: appPath }
   } catch (error) {
     sendProgress(sender, { phase: 'error', message: error.message || '更新失败' })
-    fs.rm(root, { recursive: true, force: true }, () => {})
+    fs.rm(workRoot, { recursive: true, force: true }, () => {})
     throw error
   }
 }
@@ -314,5 +407,11 @@ rm -rf "$EXTRACT"
 module.exports = {
   checkForUpdates,
   downloadAndInstall,
-  isNewer
+  installFromZip,
+  extractVerifiedApp,
+  buildInstallScript,
+  isNewer,
+  isPersonalBuild,
+  pickAsset,
+  releasePayload
 }

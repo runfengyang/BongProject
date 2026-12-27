@@ -276,22 +276,16 @@ onMounted(async () => {
   <div class="pw-rr-grid">
     <section class="pw-card">
       <div class="pw-card-head">
-        <div>
-          <h2>待审队列</h2>
-          <p class="pw-card-sub">
-            {{ formatCount(pendingCount) }} 条待审 · 机器规则打分 + AI 初审
-          </p>
-        </div>
-        <span class="pw-card-sub" :title="`固定规则分数 ≥ ${threshold} 自动通过`">规则 ≥ {{ threshold }} 分</span>
+        <h2>待审队列</h2>
       </div>
       <div class="pw-card-tools">
         <Seg :model-value="tab" :items="tabItems" size="xs" aria-label="候选状态" @update:model-value="setTab" />
-        <label class="pw-mini-search" style="height: 26px">
+        <label class="pw-mini-search">
           <Icon name="search" />
           <input v-model="query" type="search" placeholder="搜索标题、期刊、作者…" style="width: 170px" @keydown.enter="load" />
         </label>
       </div>
-      <div v-if="error" class="pw-notice error" style="margin: 0 14px 9px">{{ error }}</div>
+      <div v-if="error" class="pw-notice error" style="margin: 0 16px 16px">{{ error }}</div>
       <div v-if="loading && !rows.length" class="pw-loading-line">正在读取候选…</div>
       <div v-else-if="rows.length">
         <div
@@ -341,17 +335,13 @@ onMounted(async () => {
         v-else
         compact
         :title="tab === 'pending' ? '队列已清空' : '没有候选'"
-        :text="tab === 'pending' ? '新发现会先过机器规则。' : '运行一次本地扫描，或等待上游同步。'"
         icon="review"
       />
     </section>
 
     <section class="pw-card">
       <div class="pw-card-head">
-        <div>
-          <h2>AI 审核</h2>
-          <p class="pw-card-sub">继承「AI 对话」默认模型</p>
-        </div>
+        <h2>AI 审核</h2>
         <button
           type="button"
           class="pw-text-btn"
@@ -377,14 +367,9 @@ onMounted(async () => {
           <Icon name="refresh" />重新同步
         </button>
       </div>
-      <div class="pw-ai-hint">
-        <Icon name="check" />
-        <span>无需单独填写 API Key；在 AI 对话切换默认模型后自动同步。</span>
-      </div>
       <div class="pw-form-row">
         <div class="pw-form-label">
           <b>自动通过</b>
-          <span>置信度高于阈值时跳过人工</span>
         </div>
         <button
           type="button"
@@ -398,7 +383,6 @@ onMounted(async () => {
       <div class="pw-form-row">
         <div class="pw-form-label">
           <b>置信度阈值</b>
-          <span>建议 0.70 – 0.95</span>
         </div>
         <input
           v-model.number="aiConfidence"
@@ -407,7 +391,7 @@ onMounted(async () => {
           step="0.05"
           min="0"
           max="1"
-          style="width: 76px; text-align: right"
+          style="width: 80px; text-align: right"
           @change="changeConfidence"
         />
       </div>

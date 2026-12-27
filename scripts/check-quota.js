@@ -7,30 +7,63 @@ const {
   parseKimiCodeConfig,
   attachThirdPartySpend,
   attachSpendHistory,
-  sub2apiSpendFromTrend
+  sub2apiSpendFromTrend,
+  displayWindows
 } = require('../electron/services/quota-service')
 
-const kimi = parseKimiUsage({
+// Kimi 取消周额度后的接口形状：usages 池提供 5 小时窗口和月总额度，顶层 usage 是遗留的周字段（常驻 100/100）
+const kimiPools = {
+  usage: { limit: '100', remaining: '100', resetTime: '2027-01-02T02:07:11.377061Z' },
+  limits: [{
+    window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' },
+    detail: { limit: '100', used: '42', remaining: '58', resetTime: '2026-12-27T07:07:11.377061Z' }
+  }],
+  usages: {
+    limit_5h: { used_ratio: 0.4163, reset_time: '2026-12-27T07:07:11Z' },
+    limit_month_total: { used_ratio: 0.5096, reset_time: '2027-01-16T02:07:11Z' },
+    limit_month_code: { used_ratio: 0.5039, reset_time: '2027-01-16T02:07:11Z' }
+  }
+}
+const kimi = parseKimiUsage(kimiPools)
+assert.deepEqual(kimi.map(window => window.kind), ['session', 'billing'])
+assert.equal(Math.round(kimi[0].remainingPercent), 58)
+assert.equal(kimi[0].resetsAt, '2026-12-27T07:07:11.377Z')
+assert.equal(kimi[1].label, 'Monthly')
+assert.equal(Math.round(kimi[1].remainingPercent), 49)
+assert.equal(kimi[1].resetsAt, '2027-01-16T02:07:11.000Z')
+
+// 卡片实际走 vendor(token-monitor) 解析；没有周额度后不能再出现 Weekly 窗口
+const { parseKimiUsage: parseVendorKimiUsage } = require('../electron/vendor/token-monitor/src/shared/providers/kimi/limits')
+const vendorKimi = parseVendorKimiUsage(kimiPools).windows
+assert.deepEqual(vendorKimi.map(window => window.kind), ['session', 'billing'])
+assert.equal(vendorKimi[1].label, 'Monthly')
+assert.equal(vendorKimi[1].resetsAt, '2027-01-16T02:07:11.000Z')
+const kimiCard = displayWindows({ windows: vendorKimi })
+assert.deepEqual(kimiCard.map(window => window.label), ['Session', 'Monthly'])
+assert.equal(Math.round(kimiCard[1].remainingPercent), 49)
+
+// 没有 usages 池的旧形状仍按顶层 usage 解析出周窗口
+const kimiLegacy = parseKimiUsage({
   usage: { limit: '100', used: '100', resetTime: '2026-12-12T02:07:11.377061Z' },
   limits: [{
     window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' },
     detail: { limit: '100', remaining: '100', resetTime: '2026-12-11T06:07:11.377061Z' }
-  }],
-  usages: {
-    limit_5h: { used_ratio: 0, reset_time: '2026-12-11T06:07:11Z' },
-    limit_7d: { used_ratio: 1, reset_time: '2026-12-12T02:07:11Z' }
-  }
+  }]
 })
-assert.deepEqual(kimi.map(window => window.kind), ['session', 'weekly'])
-assert.equal(kimi[0].remainingPercent, 100)
-assert.equal(kimi[0].resetsAt, '2026-12-11T06:07:11.377Z')
-assert.equal(kimi[1].remainingPercent, 0)
-assert.equal(kimi[1].resetsAt, '2026-12-12T02:07:11.377Z')
+assert.deepEqual(kimiLegacy.map(window => window.kind), ['session', 'weekly'])
+assert.equal(kimiLegacy[0].remainingPercent, 100)
+assert.equal(kimiLegacy[0].resetsAt, '2026-12-11T06:07:11.377Z')
+assert.equal(kimiLegacy[1].remainingPercent, 0)
+assert.equal(kimiLegacy[1].resetsAt, '2026-12-12T02:07:11.377Z')
 
 const kimiPoolOnly = parseKimiUsage({ usages: { limit_5h: { used_ratio: 0.4 } } })
 assert.equal(kimiPoolOnly.length, 1)
 assert.equal(kimiPoolOnly[0].kind, 'session')
 assert.equal(Math.round(kimiPoolOnly[0].remainingPercent), 60)
+
+// 仍带 limit_7d 的账号保留周窗口
+const kimiWeeklyAccount = parseKimiUsage({ usages: { limit_5h: { used_ratio: 0.4 }, limit_7d: { used_ratio: 1, reset_time: '2026-12-12T02:07:11Z' } } })
+assert.deepEqual(kimiWeeklyAccount.map(window => window.kind), ['session', 'weekly'])
 
 const codex = parseCodexUsage({
   plan_type: 'plus',

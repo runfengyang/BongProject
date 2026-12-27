@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import ProjectDialog from '../components/ProjectDialog.vue'
 import QuotaPanel from '../components/QuotaPanel.vue'
@@ -9,6 +9,10 @@ import { EMPTY_TASK_SUMMARY, shortTaskDate as shortDate, summarizeTasks } from '
 import { formatTokens, tokenSeries } from '../utils/token-usage.mjs'
 import { useTabsStore } from '../stores/tab-store'
 import { OPENCODE_ONLY } from '../utils/release-mode'
+
+// package.json 的 submissionTracking 由 vite.config.js 在构建时注入；为 false 时投稿进展组件整个不打包。
+const SUBMISSION_TRACKING = import.meta.env.VITE_BONGPROJECT_SUBMISSION_TRACKING === '1'
+const SubmissionCard = SUBMISSION_TRACKING ? defineAsyncComponent(() => import('../components/SubmissionCard.vue')) : null
 
 const store = useProjectStore()
 const tabs = useTabsStore()
@@ -306,7 +310,7 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <div v-show="view === 'project'">
+      <div v-show="view === 'project'" class="bp-overview-project-view">
       <div class="bp-overview-top">
         <section class="bp-focus-stats" aria-label="项目概况">
           <div class="bp-focus-stat"><span>全部项目</span><strong>{{ visibleProjects.length }}</strong><em>个</em></div>
@@ -315,9 +319,14 @@ onBeforeUnmount(() => {
           <div class="bp-focus-stat amber"><span>超过 7 天未动</span><strong>{{ staleCount }}</strong><em>个</em></div>
         </section>
 
-        <QuotaPanel />
+        <div v-if="SUBMISSION_TRACKING" class="bp-overview-row">
+          <QuotaPanel />
+          <SubmissionCard variant="home" :projects="visibleProjects" class="bp-home-subs" />
+        </div>
+        <QuotaPanel v-else />
       </div>
 
+      <div class="bp-overview-focus">
       <div class="bp-focus-section-head">
         <div><h2>当前焦点</h2></div>
         <span class="bp-mono bp-muted">{{ focusProjects.length }} 个</span>
@@ -376,7 +385,9 @@ onBeforeUnmount(() => {
           </div>
         </article>
       </section>
+      </div>
 
+      <div class="bp-overview-group">
       <div class="bp-rest-toolbar">
         <div><h2>其余项目</h2><span>{{ restTotal }} 个</span></div>
         <input v-model="search" type="search" class="bm-form-control bp-focus-search" aria-label="搜索其余项目" placeholder="搜索其余项目" />
@@ -402,6 +413,7 @@ onBeforeUnmount(() => {
       <section v-else class="bp-panel bp-empty">
         <p>{{ search ? '没有匹配的项目。' : '还没有项目。' }}</p>
       </section>
+      </div>
       </div>
 
       <ExploreView ref="exploreRef" v-show="view === 'explore'" embedded />
@@ -464,6 +476,10 @@ onBeforeUnmount(() => {
 .bp-overview-top .bp-focus-stat strong { flex: none; margin-top: 0; font-size: 18px; line-height: 1.1; letter-spacing: -.03em; }
 .bp-overview-top .bp-focus-stat em { flex: none; margin-left: 2px; font-size: 9.5px; }
 .bp-overview-top :deep(.bp-quota) { min-width: 0; margin: 0; }
+.bp-overview-row { --bp-subs-width: clamp(340px, 38%, 400px); position: relative; display: grid; grid-template-columns: minmax(0, 1fr) var(--bp-subs-width); gap: 8px; min-width: 0; }
+.bp-overview-row > :deep(.bp-quota-shell) { grid-column: 1; min-width: 0; }
+.bp-home-subs { position: absolute; inset-block: 0; inset-inline-end: 0; width: var(--bp-subs-width); min-width: 0; height: auto; }
+@media (max-width: 980px) { .bp-overview-row { display: flex; flex-direction: column; } .bp-home-subs { position: static; width: 100%; min-width: 0; } }
 .bp-focus-stat { padding: 10px 12px; border: 1px solid var(--bm-border-default); border-radius: 7px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-sm); }
 .bp-focus-stat span { display: block; color: var(--bm-text-muted); font-size: 12px; letter-spacing: .03em; }
 .bp-focus-stat strong { display: inline-block; margin-top: 2px; font: 700 22px/1.15 var(--bm-font-heading); letter-spacing: -.04em; }
@@ -549,5 +565,42 @@ onBeforeUnmount(() => {
   .bp-focus-card:nth-child(2) { animation-delay: 35ms; }
   .bp-focus-card:nth-child(3) { animation-delay: 70ms; }
   .bp-focus-card:nth-child(4) { animation-delay: 105ms; }
+}
+</style>
+
+<style scoped>
+/* 4 倍数间距体系：页边距 24 · 组间距/卡片间距 16 · 卡片内边距 16 · 标题与内容 8 · 图标与文字 4；统一由 gap 控制。
+   「当前焦点」卡片区保持改动前原样（不套用 4 倍数覆盖），只调整页头/顶部统计/其余项目。 */
+.bm-page.bp-page.bp-overview-page { display: flex; flex-direction: column; gap: 16px; padding: 24px; }
+.bp-overview-page > * { margin: 0; }
+.bp-overview-head { padding: 0; gap: 16px; }
+.bp-overview-heading { gap: 16px; }
+.bp-overview-title { margin: 0; font-size: 20px; line-height: 24px; }
+.bp-overview-head .bp-actions { display: flex; align-items: center; gap: 8px; }
+.bp-overview-head .bm-btn, .bp-overview-sync { height: 32px; min-height: 32px; padding: 0 12px; }
+.bp-overview-sync { gap: 4px; }
+.bp-view-switch { gap: 4px; padding: 4px; }
+.bp-view-switch button { min-height: 24px; padding: 0 12px; line-height: 24px; }
+.bp-view-switch em { margin-left: 4px; }
+.bp-overview-project-view { display: flex; flex-direction: column; gap: 16px; }
+.bp-overview-project-view > * { margin: 0; }
+.bp-overview-top { gap: 16px; margin: 0; }
+.bp-overview-row { gap: 16px; }
+.bp-overview-top .bp-focus-stat { gap: 8px; padding: 8px 16px; }
+.bp-overview-top .bp-focus-stat + .bp-focus-stat::before { top: 8px; bottom: 8px; }
+.bp-overview-top .bp-focus-stat em { margin-left: 4px; }
+.bp-overview-group { display: flex; flex-direction: column; gap: 8px; }
+.bp-overview-group > * { margin: 0; }
+.bp-rest-toolbar { padding: 0; margin: 0; gap: 8px; }
+.bp-rest-toolbar > div { gap: 8px; }
+.bp-rest-toolbar h2 { margin: 0; font-size: 15px; line-height: 24px; }
+.bp-focus-search { width: 240px; height: 32px; padding: 0 12px; font-size: 12px; }
+.bp-rest-groups { border-radius: 12px; }
+.bp-rest-group-head { min-height: 36px; gap: 8px; padding: 8px 16px; }
+.bp-rest-hint { margin-left: auto; }
+.bp-rest-row { min-height: 40px; gap: 16px; padding: 8px 16px; }
+@media (max-width: 760px) {
+  .bm-page.bp-page.bp-overview-page { padding: 16px; }
+  .bp-focus-search { width: 160px; }
 }
 </style>

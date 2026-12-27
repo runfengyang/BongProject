@@ -1,6 +1,7 @@
 <script setup>
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { openInLatex } from '../utils/latex-file.mjs'
 import { dateTime, errorMessage } from '../stores/project-store'
 import { useWorkbenchStore } from '../stores/workbench-store'
 import { useUndoStore } from '../stores/undo-store'
@@ -1138,6 +1139,7 @@ async function openInWorkbench(item = selected.value, attachment = null) {
   const target = attachment || item.attachments?.[0] || (item.attachment_name ? { id: 0, path: item.attachment_path, name: item.attachment_name } : null)
   if (!target) return
   detailError.value = ''
+  if (await openInLatex(router, props.projectId, { type: 'literature', itemId: item.id, attachmentId: target.id || 0, name: target.name })) return
   try {
     const result = await workbench.open(props.projectId, { type: 'literature', itemId: item.id, attachmentId: target.id || 0, name: target.name, kind: attachmentKind({ attachment_name: target.name }) })
     if (result === 'limit') { detailError.value = '工作台最多同时打开 24 个标签，请先关闭一个。'; return }

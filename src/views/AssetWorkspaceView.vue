@@ -4,7 +4,7 @@ import { useRouter } from 'vue-router'
 import { dateTime, errorMessage, fileSize, FILE_KINDS, FILE_STATES, SOURCE_STATES } from '../stores/project-store'
 import { readAssetIcons, writeAssetIcons } from '../stores/asset-cache'
 import { useWorkbenchStore } from '../stores/workbench-store'
-import { assetTypeLabel, moveArrayItem, normalizeAssetBrowserState, parentAssetPath } from '../utils/asset-browser.mjs'
+import { assetTypeLabel, moveArrayItem, normalizeAssetBrowserState, parentAssetPath, targetWorkbenchTarget } from '../utils/asset-browser.mjs'
 import { defaultSortDirection, filterAssetRows, folderViewLocationKey, normalizeFolderViews, normalizeSortKeys, parseAssetQuery, recordFolderView, resolveFolderView, sortRows as sortRowsEngine } from '../../electron/shared/asset-query.mjs'
 import { assetClipboard as clipboard, consumeAssetProjectDirty, markAssetProjectDirty, markAssetProjectsDirty } from '../utils/asset-clipboard.mjs'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
@@ -1389,11 +1389,18 @@ function openFavorite(item, event = null) {
   selectionAnchorKey.value = fileKey(item.file.id)
 }
 function openFavoriteFile(item) {
-  if (item.type === 'local-file') { openLocalByPath(item.path); return }
+  if (item.type === 'local-file') {
+    if (/\.tex$/i.test(String(item.path || item.name || '')) && api?.latex) {
+      router.push({ name: 'Project', params: { id: projectId, section: 'latex' }, query: { file: item.path } })
+      return
+    }
+    openLocalByPath(item.path)
+    return
+  }
   if (item.type === 'local-dir') { openNewLocalTab(item.path); return }
   if (item.type !== 'file' || busy.value) return
   select(item.file)
-  openInWorkbench(item.file)
+  openInWorkbench(item.file, { preferLatex: true })
 }
 
 function toggleSort(key, event) {
@@ -2226,8 +2233,11 @@ const contextMenuItems = computed(() => {
       ]
     }
     return [
+      ...(row.type !== 'folder' && /\.tex$/i.test(String(row.file?.name || row.name || '')) && api?.latex ? [item('open-latex', '在 LaTeX 中打开', 'open')] : []),
       item('local-open', row.type === 'folder' ? '打开文件夹' : '打开文件', 'open'),
       item('open-local-tab', '在新标签页打开', 'tab', { disabled: row.type !== 'folder' }),
+      item('open-workbench', '在工作台打开', 'open'),
+      item('open-workbench-clone', '在分身中打开', 'split'),
       item('local-reveal', '在 Finder 中显示', 'pin'),
       item('copy-path', '复制路径', 'copy'),
       item('share', '共享…', 'share'),
@@ -2251,9 +2261,13 @@ const contextMenuItems = computed(() => {
   }
   if (target.type === 'favorite') {
     if (target.item.isLocal) {
+      const isFile = target.item.type === 'local-file'
       return [
-        item('open-favorite', '打开', 'open'),
-        item('open-local-tab', '在新标签页打开', 'tab', { disabled: target.item.type !== 'local-dir' }),
+        ...(isFile && /\.tex$/i.test(String(target.item.name || '')) && api?.latex ? [item('open-latex', '在 LaTeX 中打开', 'open')] : []),
+        item('open-favorite', isFile ? '用系统应用打开' : '打开', 'open'),
+        item('open-workbench', '在工作台打开', 'open'),
+        item('open-workbench-clone', '在分身中打开', 'split'),
+        ...(target.item.type === 'local-dir' ? [item('open-local-tab', '在新标签页打开', 'tab')] : []),
         item('reveal-target', '在 Finder 中显示', 'pin'),
         item('copy-path', '复制原路径', 'copy'),
         item('share', '共享…', 'share'),
@@ -2262,7 +2276,11 @@ const contextMenuItems = computed(() => {
       ]
     }
     const entry = targetEntry(target)
+    const isFile = target.item.type === 'file'
     return [
+      ...(isFile && /\.tex$/i.test(String(target.item.name || '')) && api?.latex ? [item('open-latex', '在 LaTeX 中打开', 'open')] : []),
+      item('open-workbench', '在工作台打开', 'open', { disabled: !entry?.available }),
+      item('open-workbench-clone', '在分身中打开', 'split', { disabled: !entry?.available }),
       item('open-favorite', '打开收藏', 'open'),
       item('reveal-target', '在 Finder 中显示', 'pin'),
       item('copy-path', '复制原路径', 'copy'),
@@ -2333,6 +2351,7 @@ const contextMenuItems = computed(() => {
   }
   if (target.type === 'file') {
     return [
+      ...(/\.tex$/i.test(String(target.file?.name || '')) && api?.latex ? [item('open-latex', '在 LaTeX 中打开', 'open')] : []),
       item('open-workbench', '在工作台打开', 'open', { disabled: !entry?.available, shortcut: '⌘↓' }),
       item('open-workbench-clone', '在分身中打开', 'split', { disabled: !entry?.available }),
     item('open-system', '用系统应用打开', 'external', { disabled: !entry?.available, shortcut: '⌘O' }),
@@ -2621,8 +2640,13 @@ function openLocalRow(row, event = null) {
     if (event?.metaKey || event?.ctrlKey) openNewLocalTab(row.localPath || row.path)
     else navigateLocal(row.localPath || row.path)
   } else {
-    recordVisit(row.file.path, false)
-    openLocalByPath(row.file.path)
+    const target = row.localPath || row.file?.path || row.path || ''
+    recordVisit(target, false)
+    if (/\.tex$/i.test(String(target || row.name || row.file?.name || '')) && api?.latex) {
+      router.push({ name: 'Project', params: { id: projectId, section: 'latex' }, query: { file: target } })
+      return
+    }
+    openLocalByPath(target)
   }
 }
 function onFileNameClick(row, event) {
@@ -2672,7 +2696,7 @@ function onRowDblClick(row, event) {
   if (row.type === 'folder') {
     if (event.metaKey || event.ctrlKey) openInNewTab(row.source.id, row.path)
     else navigate(row.source.id, row.path)
-  } else openInWorkbench(row.file)
+  } else openInWorkbench(row.file, { preferLatex: true })
 }
 function onRowDragStart(event, row) {
   startRowDrag(event, row)
@@ -2849,13 +2873,11 @@ async function runContextAction(action, event = null) {
   if (action === 'unlink-source') unlink(target.source)
   if (action === 'pull-local') await pullTarget(target)
   if (action === 'open-workbench') {
-    if (target.type === 'folder') await openFolderInWorkbench(target.node)
-    else await openInWorkbench(target.file)
+    if (target.type === 'file' && target.file) await openInWorkbench(target.file)
+    else await openRefInMainWorkbench(workbenchRefForTarget(target))
   }
-  if (action === 'open-workbench-clone') {
-    if (target.type === 'folder') await openFolderInCloneWorkbench(target.node)
-    else await openInCloneWorkbench(target.file)
-  }
+  if (action === 'open-workbench-clone') await openRefInCloneWorkbench(workbenchRefForTarget(target))
+  if (action === 'open-latex') await openTargetInLatex(target)
   if (action === 'open-system') { selectedId.value = target.file.id; await open('open') }
   if (action === 'quick-preview') { selectedId.value = target.file.id; await open('preview') }
   if (action === 'copy') setClipboard(target, false)
@@ -3390,59 +3412,61 @@ async function unlink(item) {
   await run('解除来源关联…', () => api.unlinkSource(projectId, item.id))
   if (sources.value.length < count) flash(`已解除关联「${item.name}」`)
 }
-async function openInWorkbench(file = selected.value) {
-  if (!file || busy.value) return
-  selectedId.value = file.id
-  const fileSource = sources.value.find(item => item.id === file.source_id)
-  if (fileSource) recordVisit(absoluteAssetPath(fileSource, file.path), false)
-  const result = await workbench.open(projectId, { type: 'asset', assetId: file.id, name: file.name, kind: file.kind, path: file.path })
-  if (result === 'limit') { error.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
+function latexTargetFor(file) {
+  const source = sources.value.find(item => item.id === file?.source_id)
+  if (!source) return null
+  const abs = source.kind === 'file' ? source.path : absoluteAssetPath(source, file.path)
+  if (!abs) return null
+  // 不把整个资产来源根目录当 LaTeX root（来源可能是上百 GB 的数据仓库）；由后端按该 .tex 推断它所属的 LaTeX 目录。
+  return { file: abs, root: '' }
+}
+async function openInLatex(file = selected.value) {
+  if (!file || !api?.latex) return false
+  const target = latexTargetFor(file)
+  if (!target) { error.value = '无法定位 LaTeX 文件路径'; return false }
+  await router.push({ name: 'Project', params: { id: projectId, section: 'latex' }, query: { file: target.file } })
+  return true
+}
+function workbenchRefForTarget(target) {
+  return targetWorkbenchTarget(target, sources.value)
+}
+async function openRefInMainWorkbench(ref) {
+  if (!ref || busy.value) return
+  const result = await workbench.open(projectId, ref, 'main')
+  if (result === 'limit') { flash('工作台最多同时打开 24 个标签，请先关闭一个'); return }
+  if (result === 'invalid') { flash('这个项目不能在工作台打开'); return }
   if (result === 'ok' || result === 'existing') router.push({ name: 'Project', params: { id: projectId, section: 'workbench' } })
 }
-function folderWorkbenchRef(node) {
-  const sourceId = node?.sourceId ?? node?.source?.id
-  const source = sources.value.find(item => item.id === sourceId)
-  if (!source) return null
-  const relative = String(node.path || '')
-  const absolute = relative ? `${source.path.replace(/\/+$/, '')}/${relative}` : source.path
-  return { type: 'dir', path: absolute, name: node.name || relative.split('/').pop() || source.name }
-}
-async function openFolderInWorkbench(node) {
-  const target = folderWorkbenchRef(node)
-  if (!target) return
-  const result = await workbench.open(projectId, target)
-  if (result === 'limit') { flash('工作台最多同时打开 24 个标签，请先关闭一个'); return }
-  if (result === 'invalid') { flash('这个文件夹不能在工作台打开'); return }
-  router.push({ name: 'Project', params: { id: projectId, section: 'workbench' } })
-}
-async function openFolderInCloneWorkbench(node) {
-  const target = folderWorkbenchRef(node)
-  if (!target) return
+async function openRefInCloneWorkbench(ref) {
+  if (!ref || busy.value) return
   try {
     const result = parallelView?.openInCloneWorkbench
-      ? await parallelView.openInCloneWorkbench(target)
-      : await workbench.open(projectId, target, 'clone')
+      ? await parallelView.openInCloneWorkbench(ref)
+      : await workbench.open(projectId, ref, 'clone')
     if (result === 'limit') { flash('工作台最多同时打开 24 个标签，请先关闭一个'); return }
-    if (result === 'invalid') { flash('这个文件夹不能在工作台打开'); return }
+    if (result === 'invalid') { flash('这个项目不能在工作台打开'); return }
     flash('已在分身工作台打开')
   } catch (failure) {
     flash(errorMessage(failure))
   }
 }
-async function openInCloneWorkbench(file = selected.value) {
+async function openTargetInLatex(target) {
+  const assetFile = target?.type === 'file' ? target.file : (target?.type === 'favorite' && target.item?.type === 'file' ? target.item.file : null)
+  if (assetFile) { await openInLatex(assetFile); return }
+  const localTarget = target?.type === 'localRow'
+    ? (target.row.localPath || target.row.file?.path || target.row.path || '')
+    : (target?.type === 'favorite' && target.item?.type === 'local-file' ? target.item.path : '')
+  if (localTarget) await router.push({ name: 'Project', params: { id: projectId, section: 'latex' }, query: { file: localTarget } })
+}
+async function openInWorkbench(file = selected.value, { preferLatex = false } = {}) {
   if (!file || busy.value) return
   selectedId.value = file.id
-  const target = { type: 'asset', assetId: file.id, name: file.name, kind: file.kind, path: file.path }
-  try {
-    const result = parallelView?.openInCloneWorkbench
-      ? await parallelView.openInCloneWorkbench(target)
-      : await workbench.open(projectId, target, 'clone')
-    if (result === 'limit') { flash('工作台最多同时打开 24 个标签，请先关闭一个'); return }
-    if (result === 'invalid') { flash('这个文件不能在工作台打开'); return }
-    flash('已在分身工作台打开')
-  } catch (failure) {
-    flash(errorMessage(failure))
-  }
+  if (preferLatex && /\.tex$/i.test(String(file.name || '')) && api?.latex) { await openInLatex(file); return }
+  const fileSource = sources.value.find(item => item.id === file.source_id)
+  if (fileSource) recordVisit(absoluteAssetPath(fileSource, file.path), false)
+  const result = await workbench.open(projectId, { type: 'asset', assetId: file.id, name: file.name, kind: file.kind, path: file.path }, 'main')
+  if (result === 'limit') { error.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
+  if (result === 'ok' || result === 'existing') router.push({ name: 'Project', params: { id: projectId, section: 'workbench' } })
 }
 function openInspected(mode) {
   if (!inspectedFile.value) return

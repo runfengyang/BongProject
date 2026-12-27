@@ -7,19 +7,25 @@ import ProjectTasksView from './ProjectTasksView.vue'
 import NotesView from './NotesView.vue'
 import AiChatView from './AiChatView.vue'
 import WorkbenchView from './WorkbenchView.vue'
+import LatexView from './LatexView.vue'
 import RailIcon from '../components/RailIcon.vue'
 import ThemeDock from '../components/ThemeDock.vue'
 import { errorMessage } from '../stores/project-store'
 import { onLiveChange } from '../utils/live-sync.mjs'
+import { initLatexAiStatus, latexAiStatus, clearLatexAiStatus } from '../utils/latex-ai-status.mjs'
+import { initLatexCompileStatus, latexCompileState } from '../utils/latex-compile-status.mjs'
+import { hideLatexNative, resumeLatexNative } from '../utils/latex-native-view.mjs'
 import { useTabsStore } from '../stores/tab-store'
+import { useThemeStore } from '../stores/theme-store'
 import { useWorkbenchStore } from '../stores/workbench-store'
 import { capability } from '../utils/platform-capabilities'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 const isMacPlatform = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')
 const props = defineProps({ projectId: { type: Number, required: true }, section: { type: String, default: 'assets' } })
 const api = window.electronAPI
 const tabs = useTabsStore()
+const themeStore = useThemeStore()
 const workbenchStore = useWorkbenchStore()
 const project = ref(null)
 const railRef = ref(null)
@@ -28,6 +34,7 @@ const railGliderStyle = ref({ opacity: 0, width: '40px', height: '40px', transfo
 const loading = ref(true)
 const error = ref('')
 const workbenchVisited = ref(false)
+const latexVisited = ref(false)
 // 长便签的预览 DOM 很大（成百上千个分段/公式），KeepAlive 会把它从文档里摘下再插回，
 // 每次切回笔记都要重新样式计算与布局（实测 900 KB 便签 ~4s 卡顿）。笔记分区改为首次访问后
 // 常驻 DOM，用 display:none 切换，避免反复 attach/detach。
@@ -65,11 +72,86 @@ const ALL_SECTIONS = [
   { id: 'literature', label: '文献', cap: 'literature' },
   { id: 'tasks', label: '任务', cap: 'tasks' },
   { id: 'notes', label: '笔记', cap: 'notes' },
-  { id: 'chat', label: 'AI 对话', cap: 'chat' }
+  { id: 'chat', label: 'AI 对话', cap: 'chat' },
+  { id: 'latex', label: 'LaTeX', cap: 'latex' }
 ]
-const SECTIONS = ALL_SECTIONS.filter(item => capability(item.cap))
+const hasLatex = Boolean(api?.latex)
+const SECTIONS = ALL_SECTIONS.filter(item => item.cap !== 'latex' || (capability(item.cap) && hasLatex))
 const showScreenshot = capability('screenshot')
 const router = useRouter()
+const route = useRoute()
+// 只读取属于当前项目的路由参数：切换项目时旧组件会在卸载前看到新项目的路由，不能把别的项目的
+// .tex 记到当前项目名下（否则每个项目 tab 都会打开同一个 tex）。
+const routeProjectId = computed(() => Number(route.params.id))
+const latexFile = computed(() => (routeProjectId.value === props.projectId ? String(route.query.file || '') : ''))
+const latexRoot = computed(() => (routeProjectId.value === props.projectId ? String(route.query.root || '') : ''))
+// 切到别的 tab 时路由查询参数会丢掉；记住上次打开的 .tex（按项目隔离），回来时仍停留在原文件。
+function latexTargetKey(projectId = props.projectId) {
+  return `bp-latex-target-${projectId}`
+}
+function readLatexTarget(projectId) {
+  try {
+    const saved = JSON.parse(localStorage.getItem(latexTargetKey(projectId)) || 'null')
+    if (!saved || typeof saved !== 'object' || Number(saved.projectId) !== Number(projectId)) return { file: '', root: '' }
+    return { file: String(saved.file || ''), root: String(saved.root || '') }
+  } catch { return { file: '', root: '' } }
+}
+const rememberedLatex = ref(readLatexTarget(props.projectId))
+// 路由显式给了 file 或 root 时只用路由参数（不拿 rememberedLatex 的另一半拼出「新 file + 旧 root」或「旧 file + 新 root」）；
+// 两者都没给（例如切走 LaTeX tab 再切回来）才恢复上次记住的整对目标。
+const hasRouteLatexTarget = computed(() => routeProjectId.value === props.projectId && Boolean(latexFile.value || latexRoot.value))
+const latexTargetFile = computed(() => (hasRouteLatexTarget.value ? latexFile.value : rememberedLatex.value.file))
+const latexTargetRoot = computed(() => (hasRouteLatexTarget.value ? latexRoot.value : rememberedLatex.value.root))
+initLatexAiStatus()
+initLatexCompileStatus()
+const latexAiDot = computed(() => latexAiStatus(props.projectId))
+const latexCompile = computed(() => latexCompileState(props.projectId))
+// 右键菜单 / 主题菜单浮在原生 TeXCraft 视图上方：菜单打开时隐藏它，关闭后让它重新同步显示。
+let latexNativeRestoreTimer = null
+watch([() => railMenu.value.visible, () => shotMenu.value.visible, () => themeStore.menuOpen], ([rail, shot, theme], previous) => {
+  clearTimeout(latexNativeRestoreTimer)
+  latexNativeRestoreTimer = null
+  if (rail || shot || theme) {
+    hideLatexNative(props.projectId)
+    return
+  }
+  // 主题菜单关闭时先让淡出过渡走完，再恢复原生视图，避免最后几帧被盖住
+  if (previous?.[2]) latexNativeRestoreTimer = setTimeout(() => { latexNativeRestoreTimer = null; resumeLatexNative() }, 200)
+  else resumeLatexNative()
+})
+// 「已完成」圆点在进入 LaTeX 视图后消失；「工作中」一直保留到任务结束。
+watch([latexAiDot, () => props.section], ([status, section]) => {
+  if (status === 'done' && section === 'latex') clearLatexAiStatus(props.projectId)
+}, { immediate: true })
+function persistLatexTarget(file, root) {
+  const next = { file: String(file || ''), root: String(root || '') }
+  rememberedLatex.value = next
+  try { localStorage.setItem(latexTargetKey(), JSON.stringify({ ...next, projectId: props.projectId })) } catch { /* ignore */ }
+}
+watch([latexFile, latexRoot], ([file, root]) => {
+  if ((!file && !root) || routeProjectId.value !== props.projectId) return
+  persistLatexTarget(file, root)
+}, { immediate: true })
+// TeXCraft 侧栏固定文件夹/文件夹图标打开、或 MCP openFolder 直接切了共享编辑器目录时同步记忆，切 tab 回来仍打开它。
+function onLatexTargetChange(target) {
+  const file = String(target?.file || '')
+  const root = String(target?.root || '')
+  if (!root) return
+  persistLatexTarget(file, root)
+  if (props.section === 'latex' && routeProjectId.value === props.projectId) {
+    const currentFile = String(route.query.file || '')
+    const currentRoot = String(route.query.root || '')
+    if (currentFile !== file || currentRoot !== root) {
+      const query = { ...route.query }
+      delete query.file
+      delete query.root
+      if (file) query.file = file
+      if (root) query.root = root
+      router.replace({ query }).catch(() => {})
+    }
+  }
+}
+watch(() => props.projectId, id => { rememberedLatex.value = readLatexTarget(id) })
 function ensureSectionEnabled(section) {
   if (SECTIONS.some(item => item.id === section)) return
   router.replace({ name: 'Project', params: { id: props.projectId, section: SECTIONS[0]?.id || 'detail' } })
@@ -91,21 +173,38 @@ function saveSplitState() {
 function restoreSplitState() {
   let saved = null
   try { saved = JSON.parse(localStorage.getItem(splitStorageKey(props.projectId)) || 'null') } catch { saved = null }
-  if (!saved || typeof saved !== 'object') return
+  if (!saved || typeof saved !== 'object') {
+    if (props.section === 'latex') { cloneSection.value = ''; cloneWidth.value = 0 }
+    return
+  }
   const ratio = Number(saved.ratio)
   splitRatio.value = Number.isFinite(ratio) ? Math.max(0.25, Math.min(0.75, ratio)) : 0.5
-  cloneSection.value = SECTIONS.some(item => item.id === saved.section) ? saved.section : ''
+  // LaTeX 分区独占主区域、不开任何分身；localStorage 保留进入 LaTeX 前的分身布局供切出时恢复。
+  if (props.section === 'latex') {
+    cloneSection.value = ''
+    cloneWidth.value = 0
+    return
+  }
+  cloneSection.value = saved.section !== 'latex' && SECTIONS.some(item => item.id === saved.section) ? saved.section : ''
   if (cloneSection.value) nextTick(measureCloneWidth)
 }
+// 只在内存里收起分身，不写 localStorage：切出 LaTeX 时由 restoreSplitState 恢复之前布局。
+function suspendCloneForLatex() {
+  if (!cloneSection.value) return
+  cloneNoteRequest.value = null
+  cloneSection.value = ''
+  cloneWidth.value = 0
+}
 const railMenuLabel = computed(() => sectionLabel(railMenu.value.section))
-const railMenuCanOpen = computed(() => !cloneSection.value)
-const railMenuCanSwitch = computed(() => Boolean(cloneSection.value) && railMenu.value.section !== cloneSection.value)
+const railMenuCanOpen = computed(() => props.section !== 'latex' && !cloneSection.value && railMenu.value.section !== 'latex')
+const railMenuCanSwitch = computed(() => props.section !== 'latex' && Boolean(cloneSection.value) && railMenu.value.section !== cloneSection.value)
 const railDropZoneStyle = computed(() => cloneSection.value
   ? { width: `${cloneWidth.value || Math.round((workspaceMainRef.value?.clientWidth || 0) * 0.5)}px` }
   : { width: '50%' })
 
 async function openInCloneWorkbench(file) {
   closeRailMenu()
+  if (props.section === 'latex') return 'invalid'
   if (!cloneSection.value) openClone('workbench')
   else if (cloneSection.value !== 'workbench') switchCloneTo('workbench')
   return workbenchStore.open(props.projectId, file, 'clone')
@@ -224,7 +323,7 @@ function measureCloneWidth() {
   cloneWidth.value = Math.round(total * (1 - splitRatio.value))
 }
 function openNoteInClone(noteId) {
-  if (noteId == null) return
+  if (noteId == null || props.section === 'latex') return
   closeRailMenu()
   if (!cloneSection.value) openClone('notes')
   else if (cloneSection.value !== 'notes') switchCloneTo('notes')
@@ -247,7 +346,7 @@ function openRailMenu(item, event) {
 }
 function openClone(sectionId) {
   closeRailMenu()
-  if (!sectionId || cloneSection.value) return
+  if (!sectionId || cloneSection.value || sectionId === 'latex' || props.section === 'latex') return
   cloneNoteRequest.value = null
   const host = workspaceMainRef.value
   splitRatio.value = 0.5
@@ -257,7 +356,7 @@ function openClone(sectionId) {
 }
 function switchCloneTo(sectionId) {
   closeRailMenu()
-  if (!cloneSection.value || !sectionId || sectionId === cloneSection.value) return
+  if (!cloneSection.value || !sectionId || sectionId === cloneSection.value || sectionId === 'latex' || props.section === 'latex') return
   cloneNoteRequest.value = null
   cloneSection.value = sectionId
   saveSplitState()
@@ -364,7 +463,7 @@ function releaseRailDragClickGuard() {
   railDragClickTimer = null
 }
 function startRailDrag(sectionId, event) {
-  if (event.button !== 0) return
+  if (event.button !== 0 || sectionId === 'latex') return
   releaseRailDragClickGuard()
   closeRailMenu()
   railDragState = { pointerId: event.pointerId, section: sectionId, startX: event.clientX, startY: event.clientY, moved: false }
@@ -511,17 +610,21 @@ watch(() => props.projectId, id => {
   load()
   restoreSplitState()
 })
-watch(() => props.section, section => {
+watch(() => props.section, (section, previous) => {
   if (project.value) tabs.setSection(props.projectId, section)
   closeRailMenu()
   closeShotMenu()
+  if (section === 'latex') suspendCloneForLatex()
+  else if (previous === 'latex') restoreSplitState()
 })
 watch(() => [props.projectId, props.section], ([, section]) => {
   if (section === 'workbench') workbenchVisited.value = true
   if (section === 'notes') notesVisited.value = true
+  if (section === 'latex') latexVisited.value = true
 }, { immediate: true })
 watch(() => props.projectId, () => {
   if (props.section !== 'workbench') workbenchVisited.value = false
+  if (props.section !== 'latex') latexVisited.value = false
   closeRailMenu()
 })
 watch(cloneSection, clearWorkbenchDrop)
@@ -557,6 +660,8 @@ onBeforeUnmount(() => {
   cleanupRailDrag()
   releaseRailDragClickGuard()
   clearTimeout(dropNoticeTimer)
+  clearTimeout(latexNativeRestoreTimer)
+  latexNativeRestoreTimer = null
   if (brandAnimTimer) { window.clearTimeout(brandAnimTimer); brandAnimTimer = null }
   window.removeEventListener('resize', scheduleRailGlider)
   window.removeEventListener('dragend', clearWorkbenchDrop)
@@ -581,8 +686,9 @@ onBeforeUnmount(() => {
               </svg>
             </span>
           </RouterLink>
-          <RouterLink v-for="item in SECTIONS" :key="item.id" :ref="el => setRailLink(el, item.id)" :to="{ name: 'Project', params: { id: projectId, section: item.id } }" class="bp-rail-link" :class="{ active: section === item.id }" :data-label="item.label" :aria-label="item.label" :aria-current="section === item.id ? 'page' : undefined" draggable="false" @dragstart.prevent @pointerdown="startRailDrag(item.id, $event)" @contextmenu.prevent="openRailMenu(item, $event)">
+          <RouterLink v-for="item in SECTIONS" :key="item.id" :ref="el => setRailLink(el, item.id)" :to="{ name: 'Project', params: { id: projectId, section: item.id } }" class="bp-rail-link" :class="{ active: section === item.id, 'is-compiling': item.id === 'latex' && latexCompile === 'compiling', 'is-done': item.id === 'latex' && latexCompile === 'done' }" :data-label="item.label" :aria-label="item.label" :aria-current="section === item.id ? 'page' : undefined" draggable="false" @dragstart.prevent @pointerdown="startRailDrag(item.id, $event)" @contextmenu.prevent="openRailMenu(item, $event)">
             <RailIcon :name="item.id" />
+            <span v-if="item.id === 'latex' && latexAiDot" class="bp-rail-dot" :class="`is-${latexAiDot}`" aria-hidden="true"></span>
           </RouterLink>
           <button v-if="showScreenshot" type="button" class="bp-rail-shot" :title="`截图 · 捕获区域（${isMacPlatform ? '⌘⇧X' : 'Ctrl+Shift+X'}，右键更多）`" aria-label="截图 · 捕获区域" @click="startScreenshot()" @contextmenu.prevent.stop="openShotMenu">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -598,10 +704,13 @@ onBeforeUnmount(() => {
             <div v-show="section === 'workbench'" class="bp-section">
               <WorkbenchView v-if="workbenchVisited" :project-id="projectId" :visible="section === 'workbench'" />
             </div>
+            <div v-show="section === 'latex'" class="bp-section bp-latex-section">
+              <LatexView v-if="latexVisited" :project-id="projectId" :visible="section === 'latex'" :file="latexTargetFile" :source-root="latexTargetRoot" @target-change="onLatexTargetChange" />
+            </div>
             <div v-show="section === 'notes'" class="bp-section">
               <NotesView v-if="notesVisited" :project-id="projectId" :project-name="project.name" />
             </div>
-            <div v-show="section !== 'workbench' && section !== 'notes'" class="bp-section">
+            <div v-show="section !== 'workbench' && section !== 'notes' && section !== 'latex'" class="bp-section">
               <KeepAlive>
                 <AssetWorkspaceView v-if="section === 'assets'" :project-id="projectId" />
                 <ProjectDetailView v-else-if="section === 'detail'" :project="project" @updated="onProjectUpdated" />
@@ -697,13 +806,13 @@ onBeforeUnmount(() => {
 .bp-workspace-main { position: relative; }
 .bp-rail-dropzone { position: absolute; top: 0; right: 0; bottom: 0; z-index: 30; display: grid; place-items: center; padding: 16px; border-left: 1px dashed color-mix(in srgb, var(--bm-accent-blue) 28%, transparent); background: color-mix(in srgb, var(--bm-accent-blue) 4%, transparent); pointer-events: none; transition: background 150ms ease, border-color 150ms ease; }
 .bp-rail-dropzone.is-over { border-left-color: var(--bm-accent-blue); background: color-mix(in srgb, var(--bm-accent-blue) 10%, var(--bm-bg-card)); }
-.bp-rail-dropzone-card { display: flex; flex-direction: column; align-items: center; gap: 3px; max-width: 190px; padding: 12px 16px; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); color: var(--bm-text-primary); text-align: center; box-shadow: var(--bm-shadow-md); opacity: .55; transform: scale(.97); transition: opacity 150ms ease, transform 160ms cubic-bezier(.22, 1, .36, 1), border-color 150ms ease; }
+.bp-rail-dropzone-card { display: flex; flex-direction: column; align-items: center; gap: 4px; max-width: 190px; padding: 12px 16px; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); color: var(--bm-text-primary); text-align: center; box-shadow: var(--bm-shadow-md); opacity: .55; transform: scale(.97); transition: opacity 150ms ease, transform 160ms cubic-bezier(.22, 1, .36, 1), border-color 150ms ease; }
 .bp-rail-dropzone.is-over .bp-rail-dropzone-card { border-color: color-mix(in srgb, var(--bm-accent-blue) 50%, var(--bm-border-default)); opacity: 1; transform: scale(1); }
-.bp-rail-dropzone-icon { display: grid; place-items: center; width: 34px; height: 34px; margin-bottom: 2px; border-radius: 9px; background: color-mix(in srgb, var(--bm-accent-blue) 11%, var(--bm-bg-card)); color: var(--bm-accent-blue-hover); }
+.bp-rail-dropzone-icon { display: grid; place-items: center; width: 34px; height: 34px; margin-bottom: 4px; border-radius: 9px; background: color-mix(in srgb, var(--bm-accent-blue) 11%, var(--bm-bg-card)); color: var(--bm-accent-blue-hover); }
 .bp-rail-dropzone-icon :deep(svg) { width: 20px; height: 20px; }
 .bp-rail-dropzone-card strong { font-size: 12px; font-weight: 600; line-height: 1.45; }
 .bp-rail-dropzone-card small { color: var(--bm-text-tertiary); font-size: 10px; line-height: 1.4; }
-.bp-rail-drag-ghost { position: fixed; z-index: 2000; display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px 6px 7px; border: 1px solid color-mix(in srgb, var(--bm-accent-blue) 34%, var(--bm-border-default)); border-radius: 10px; background: var(--bm-bg-card); color: var(--bm-text-primary); font-size: 11px; font-weight: 500; line-height: 1; white-space: nowrap; box-shadow: var(--bm-shadow-md); pointer-events: none; transform: translate(12px, -50%); }
+.bp-rail-drag-ghost { position: fixed; z-index: 2000; display: inline-flex; align-items: center; gap: 4px; padding: 4px 12px 4px 8px; border: 1px solid color-mix(in srgb, var(--bm-accent-blue) 34%, var(--bm-border-default)); border-radius: 10px; background: var(--bm-bg-card); color: var(--bm-text-primary); font-size: 11px; font-weight: 500; line-height: 1; white-space: nowrap; box-shadow: var(--bm-shadow-md); pointer-events: none; transform: translate(12px, -50%); }
 .bp-rail-drag-ghost :deep(svg) { width: 18px; height: 18px; color: var(--bm-accent-blue-hover); }
 .bp-workspace-pane-clone { position: relative; flex: none; }
 .bp-workspace-clone-close { position: absolute; top: 4px; right: 6px; z-index: 40; display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--bm-text-tertiary); font-size: 15px; line-height: 1; }
@@ -717,17 +826,17 @@ onBeforeUnmount(() => {
 .bp-workspace-divider:hover .bp-workspace-divider-line,
 .bp-workspace-main.is-split-dragging .bp-workspace-divider-line { background: color-mix(in srgb, var(--bm-accent-blue) 45%, var(--bm-border-default)); }
 .bp-workspace-main.is-split-dragging :deep(*) { cursor: col-resize !important; user-select: none !important; }
-.bp-rail-brand { position: relative; z-index: 2; display: grid; place-items: center; width: 40px; height: 40px; flex: none; margin-bottom: 2px; border-radius: 8px; color: var(--bm-text-primary); text-decoration: none; }
+.bp-rail-brand { position: relative; z-index: 2; display: grid; place-items: center; width: 40px; height: 40px; flex: none; margin-bottom: 4px; border-radius: 8px; color: var(--bm-text-primary); text-decoration: none; }
 .bp-rail-brand .bp-brand-icon { width: 36px; height: 36px; border-radius: 8px; cursor: pointer; }
 .bp-rail-brand .bp-brand-mark { width: 23px; height: 23px; }
 .bp-rail-brand::after { content: attr(data-label); position: absolute; left: calc(100% + 9px); top: 50%; z-index: 40; padding: 4px 8px; border-radius: 4px; background: var(--bm-text-primary); color: #fff; font-size: 10px; line-height: 1.4; white-space: nowrap; opacity: 0; visibility: hidden; transform: translate(-3px, -50%); transition: opacity 120ms ease, transform 140ms ease, visibility 0s linear 140ms; pointer-events: none; box-shadow: var(--bm-shadow-sm); }
 .bp-rail-brand:hover::after, .bp-rail-brand:focus-visible::after { opacity: 1; visibility: visible; transform: translate(0, -50%); transition: opacity 120ms ease, transform 140ms ease, visibility 0s; }
 .bp-workbench-dropzone { position: absolute; inset: 0; z-index: 45; display: grid; place-items: center; padding: 16px; border: 1px dashed color-mix(in srgb, var(--bm-accent-blue) 48%, transparent); background: color-mix(in srgb, var(--bm-accent-blue) 8%, var(--bm-bg-card)); pointer-events: none; }
-.bp-workbench-dropzone-card { display: flex; flex-direction: column; align-items: center; gap: 3px; max-width: 220px; padding: 14px 18px; border: 1px solid color-mix(in srgb, var(--bm-accent-blue) 42%, var(--bm-border-default)); border-radius: 12px; background: var(--bm-bg-card); color: var(--bm-text-primary); text-align: center; box-shadow: var(--bm-shadow-md); }
-.bp-workbench-dropzone-icon { display: grid; place-items: center; width: 34px; height: 34px; margin-bottom: 2px; border-radius: 9px; background: color-mix(in srgb, var(--bm-accent-blue) 11%, var(--bm-bg-card)); color: var(--bm-accent-blue-hover); }
+.bp-workbench-dropzone-card { display: flex; flex-direction: column; align-items: center; gap: 4px; max-width: 220px; padding: 16px; border: 1px solid color-mix(in srgb, var(--bm-accent-blue) 42%, var(--bm-border-default)); border-radius: 12px; background: var(--bm-bg-card); color: var(--bm-text-primary); text-align: center; box-shadow: var(--bm-shadow-md); }
+.bp-workbench-dropzone-icon { display: grid; place-items: center; width: 34px; height: 34px; margin-bottom: 4px; border-radius: 9px; background: color-mix(in srgb, var(--bm-accent-blue) 11%, var(--bm-bg-card)); color: var(--bm-accent-blue-hover); }
 .bp-workbench-dropzone-icon svg { width: 20px; height: 20px; }
 .bp-workbench-dropzone-card strong { font-size: 12px; font-weight: 600; line-height: 1.45; }
 .bp-workbench-dropzone-card small { color: var(--bm-text-tertiary); font-size: 10px; line-height: 1.4; }
-.bp-workspace-drop-notice { position: fixed; left: 50%; bottom: 22px; z-index: 2100; max-width: min(420px, calc(100vw - 32px)); padding: 8px 14px; border: 1px solid var(--bm-border-default); border-radius: 999px; background: var(--bm-bg-card); color: var(--bm-text-primary); font-size: 12px; line-height: 1.4; box-shadow: var(--bm-shadow-md); transform: translateX(-50%); }
+.bp-workspace-drop-notice { position: fixed; left: 50%; bottom: 24px; z-index: 2100; max-width: min(420px, calc(100vw - 32px)); padding: 8px 16px; border: 1px solid var(--bm-border-default); border-radius: 999px; background: var(--bm-bg-card); color: var(--bm-text-primary); font-size: 12px; line-height: 1.4; box-shadow: var(--bm-shadow-md); transform: translateX(-50%); }
 @media (prefers-reduced-motion: reduce) { .bp-workspace-divider-line, .bp-workspace-divider-grip { transition: none; } }
 </style>

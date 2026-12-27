@@ -4,6 +4,7 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
 const { app, dialog, Menu, clipboard, session, shell, WebContentsView } = require('electron')
+const { readPdfMetadata, titleFromFilename } = require('./pdf-metadata')
 
 const PARTITION = 'persist:workbench-browser'
 const MAX_PDF_BYTES = 200 * 1024 * 1024
@@ -56,6 +57,28 @@ const LITERATURE_META_SCRIPT = `(() => {
     site: first('og:site_name')
   }
 })()`
+
+// 浏览器打开的 PDF（Chromium PDF 查看器）主世界 DOM 里没有标题、作者等元数据；
+// 链接还可能带 #page=147 之类片段，所以按 pathname 判断并按去掉片段的地址作为文献 URL。
+function pdfUrlBase(input) {
+  try {
+    const url = new URL(String(input || ''))
+    if (!/\.pdf$/i.test(decodeURIComponent(url.pathname))) return ''
+    url.hash = ''
+    return url.href
+  } catch {
+    return ''
+  }
+}
+
+function cleanupRecordPdf(record) {
+  const temp = record?.pdfTemp
+  if (!temp) return
+  record.pdfTemp = null
+  Promise.resolve(temp.promise).then(pdf => {
+    if (pdf?.path) return fs.promises.rm(pdf.path, { force: true }).catch(() => {})
+  }).catch(() => {})
+}
 
 function normalizeBrowserUrl(input, allowMailto = false) {
   const value = String(input || '').trim()
@@ -213,7 +236,7 @@ class BrowserService {
     on('did-start-loading', () => { record.error = ''; this.emit(record) })
     on('did-stop-loading', () => this.emit(record))
     on('did-finish-load', () => { if (record.zoom && record.zoom !== 1) contents.setZoomFactor(record.zoom) })
-    on('did-navigate', (_event, target) => { record.url = target; this.emit(record) })
+    on('did-navigate', (_event, target) => { record.url = target; cleanupRecordPdf(record); this.emit(record) })
     on('did-navigate-in-page', (_event, target) => { record.url = target; this.emit(record) })
     on('page-title-updated', () => this.emit(record))
     const sendAction = action => this.onAction(projectId, key, action)
@@ -345,11 +368,35 @@ class BrowserService {
   async captureLiterature(projectId, key) {
     const record = this.record(projectId, key)
     if (!record) throw new Error('网页标签不存在')
+    const liveUrl = record.contents.getURL() || record.url
+    const pdfUrl = pdfUrlBase(liveUrl)
+    if (pdfUrl) {
+      // PDF 查看器页面读不到 HTML 元数据：下载到临时文件，从 PDF 内嵌信息 / 首页标题取元数据。
+      const pdf = await this.fetchPdf(projectId, key, pdfUrl)
+      const embedded = pdf ? await readPdfMetadata(pdf.path) : null
+      const fields = embedded || { title: '', authors: '', year: null, journal: '', doi: '', abstract: '', tags: '', kind: 'pdf', isbn: '' }
+      const title = fields.title || titleFromFilename(pdf?.name || new URL(pdfUrl).pathname.split('/').pop() || '') || record.contents.getTitle() || pdfUrl
+      return {
+        title,
+        authors: fields.authors || '',
+        year: fields.year || null,
+        journal: fields.journal || '',
+        doi: fields.doi || '',
+        url: pdfUrl,
+        abstract: fields.abstract || '',
+        tags: fields.tags || '',
+        kind: fields.kind || 'pdf',
+        isbn: fields.isbn || '',
+        pdfUrl,
+        isPdf: true,
+        site: ''
+      }
+    }
     const meta = await record.contents.executeJavaScript(LITERATURE_META_SCRIPT, true)
     if (!meta || typeof meta !== 'object') throw new Error('未能读取网页信息')
     return {
       ...meta,
-      url: record.contents.getURL() || meta.url || record.url,
+      url: liveUrl || meta.url || record.url,
       title: String(meta.title || record.contents.getTitle() || '').trim()
     }
   }
@@ -358,19 +405,25 @@ class BrowserService {
     const record = this.record(projectId, key)
     if (!record || !input) return null
     const url = normalizeBrowserUrl(input)
-    const response = await record.contents.session.fetch(url, { redirect: 'follow' })
-    if (!response.ok) return null
-    const type = String(response.headers.get('content-type') || '')
-    if (!/pdf/i.test(type) && !/\.pdf(?:$|\?)/i.test(url)) return null
-    const length = Number(response.headers.get('content-length')) || 0
-    if (length > MAX_PDF_BYTES) return null
-    const buffer = Buffer.from(await response.arrayBuffer())
-    if (buffer.length < 1024 || buffer.length > MAX_PDF_BYTES || buffer.subarray(0, 5).toString() !== '%PDF-') return null
-    const rawName = decodeURIComponent(new URL(url).pathname.split('/').pop() || 'paper.pdf')
-    const name = rawName.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 200) || 'paper.pdf'
-    const filePath = path.join(app.getPath('temp'), `bong-browser-${crypto.randomUUID()}.pdf`)
-    await fs.promises.writeFile(filePath, buffer)
-    return { path: filePath, name: name.toLowerCase().endsWith('.pdf') ? name : `${name}.pdf` }
+    // 预览读元数据和保存附件共用同一份临时 PDF，避免重复下载大文件；导航或关闭标签时清理。
+    if (record.pdfTemp?.url === url) return record.pdfTemp.promise
+    const promise = (async () => {
+      const response = await record.contents.session.fetch(url, { redirect: 'follow' })
+      if (!response.ok) return null
+      const type = String(response.headers.get('content-type') || '')
+      if (!/pdf/i.test(type) && !pdfUrlBase(url)) return null
+      const length = Number(response.headers.get('content-length')) || 0
+      if (length > MAX_PDF_BYTES) return null
+      const buffer = Buffer.from(await response.arrayBuffer())
+      if (buffer.length < 1024 || buffer.length > MAX_PDF_BYTES || buffer.subarray(0, 5).toString() !== '%PDF-') return null
+      const rawName = decodeURIComponent(new URL(url).pathname.split('/').pop() || 'paper.pdf')
+      const name = rawName.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 200) || 'paper.pdf'
+      const filePath = path.join(app.getPath('temp'), `bong-browser-${crypto.randomUUID()}.pdf`)
+      await fs.promises.writeFile(filePath, buffer)
+      return { path: filePath, name: name.toLowerCase().endsWith('.pdf') ? name : `${name}.pdf` }
+    })().catch(() => null)
+    record.pdfTemp = { url, promise }
+    return promise
   }
 
   async show({ projectId, key, url, bounds, scope: inputScope }) {
@@ -440,6 +493,7 @@ class BrowserService {
     if (!record) return
     if (this.activeId === id) this.hide()
     record.closed = true
+    cleanupRecordPdf(record)
     for (const [event, listener] of record.listeners) record.contents.removeListener(event, listener)
     this.views.delete(id)
     if (!record.contents.isDestroyed()) record.contents.destroy()
@@ -475,4 +529,4 @@ class BrowserService {
   }
 }
 
-module.exports = { BrowserService, chromeUserAgent, chromeUserAgentForVersion, installedChromeVersion, installedChromeMajor, normalizeBounds, normalizeBrowserUrl }
+module.exports = { BrowserService, chromeUserAgent, chromeUserAgentForVersion, installedChromeVersion, installedChromeMajor, normalizeBounds, normalizeBrowserUrl, pdfUrlBase }

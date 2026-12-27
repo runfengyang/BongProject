@@ -23,7 +23,7 @@ function kindOf(mediaType, name = '') {
 export const useKimiLiveStore = defineStore('kimi-live', () => {
   const api = window.electronAPI?.kimi || null
   const kernelMode = ref('kimi')
-  const kernelLabel = computed(() => kernelMode.value === 'opencode' ? 'OpenCode' : 'Kimi')
+  const kernelLabel = computed(() => kernelMode.value === 'opencode' ? 'AI' : 'Kimi')
   const kernelSource = computed(() => kernelMode.value === 'opencode' ? 'opencode' : 'kimi')
   const status = ref(null)
   const statusLoading = ref(false)
@@ -42,6 +42,8 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
   const pending = ref([])
   const attachments = ref([])
   const sessionStatus = reactive({})
+  // LaTeX AI 的会话（metadata.bongproject.latex）不参与项目的运行中/已完成/报错指示。
+  const latexSessions = new Set()
   const mediaUrls = reactive({})
   const state = reactive({ turns: [], agent: null, context: null, goal: null, todo: [], tasks: [], interactions: [], notices: [], sessionEvent: null, error: '' })
   const sideState = reactive({ turns: [], agent: null, context: null, goal: null, todo: [], tasks: [], interactions: [], notices: [], sessionEvent: null, error: '' })
@@ -715,11 +717,13 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     const id = String(session?.id || '')
     if (!id) return null
     const current = sessionStatus[id] || {}
+    const latex = Boolean(session.metadata?.bongproject?.latex) || latexSessions.has(id)
+    if (latex) latexSessions.add(id)
     sessionStatus[id] = {
       ...current,
       id,
       title: session.title !== undefined ? session.title : current.title,
-      activity: session.activity !== undefined ? session.activity : current.activity,
+      activity: latex ? 'idle' : session.activity !== undefined ? session.activity : current.activity,
       pendingInteraction: session.pending_interaction !== undefined ? session.pending_interaction : session.pendingInteraction !== undefined ? session.pendingInteraction : current.pendingInteraction,
       lastTurnOutcome: session.last_turn_outcome !== undefined ? session.last_turn_outcome : session.lastTurnOutcome !== undefined ? session.lastTurnOutcome : current.lastTurnOutcome,
       archived: session.archived !== undefined ? Boolean(session.archived) : current.archived,
@@ -730,6 +734,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
 
   async function markProjectCompletion(sourceSessionId, key) {
     if (!api || !sourceSessionId || !key) return
+    if (latexSessions.has(String(sourceSessionId))) return
     if (chatVisible.value && document.hasFocus?.() && String(sessionId.value) === String(sourceSessionId)) return
     if (seenCompletions.has(key)) return
     seenCompletions.set(key, Date.now())
@@ -768,6 +773,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
 
   async function markProjectFailure(sourceSessionId, key) {
     if (!api || !sourceSessionId || !key) return
+    if (latexSessions.has(String(sourceSessionId))) return
     if (chatVisible.value && document.hasFocus?.() && String(sessionId.value) === String(sourceSessionId)) return
     if (seenFailures.has(key)) return
     seenFailures.set(key, Date.now())
@@ -850,6 +856,11 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
   function updateStatusFromFrame(frame) {
     const id = String(frame?.session_id || '')
     if (!id) return
+    if (latexSessions.has(id)) {
+      const entry = sessionStatus[id] || (sessionStatus[id] = { id, pendingInteraction: 'none' })
+      entry.activity = 'idle'
+      return
+    }
     const status = sessionStatus[id] || (sessionStatus[id] = { id, pendingInteraction: 'none' })
     if (frame.type === 'agent') {
       if (frame.status === 'running') status.activity = 'turn'
@@ -877,6 +888,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       const sessionIdValue = String(frame.session.id || '')
       if (frame.change === 'deleted') {
         delete sessionStatus[sessionIdValue]
+        latexSessions.delete(sessionIdValue)
         sessionProjectCache.delete(sessionIdValue)
         if (sameKernel) {
           resolveRunningProjects().catch(() => {})
@@ -1686,9 +1698,12 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     return true
   }
 
-  async function fork(id, title) {
+  async function fork(id, title, before = '') {
     if (!api) throw new Error('Kimi 集成不可用')
-    return api.forkSession(id, title ? { title } : {})
+    const input = {}
+    if (title) input.title = title
+    if (before) input.before = before
+    return api.forkSession(id, input)
   }
 
   async function compact() {

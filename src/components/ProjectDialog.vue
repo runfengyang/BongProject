@@ -54,18 +54,18 @@ defineExpose({ open })
 .bp-dialog.bp-project-dialog { width: min(92vw, 560px); max-width: 560px; padding: 0; overflow: auto; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 8%, transparent); border-radius: 18px; background: var(--bm-bg-card); box-shadow: 0 24px 64px rgb(0 0 0 / .2), 0 4px 14px rgb(0 0 0 / .06); }
 .bp-dialog.bp-project-dialog::before { display: none; }
 .bp-project-dialog::backdrop { background: rgb(15 15 15 / .34); backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); }
-.bp-project-dialog .bm-modal-header { padding: 20px 22px 10px; border-bottom: 0; }
+.bp-project-dialog .bm-modal-header { padding: 20px 24px 12px; border-bottom: 0; }
 .bp-project-dialog .bm-modal-header h2 { color: var(--bm-text-primary); font-family: var(--bm-font-ui); font-size: 17px; font-weight: 650; letter-spacing: -.015em; }
-.bp-project-dialog .bm-modal-body { padding: 0 22px 20px; }
-.bp-project-dialog .bp-fields { gap: 14px; }
-.bp-project-dialog .bp-fields label { gap: 7px; color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 12.5px; font-weight: 500; }
-.bp-project-dialog .bp-field-row { gap: 14px; }
-.bp-project-dialog .bm-form-control { width: 100%; min-height: 40px; padding: 9px 12px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 12%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--bm-bg-card) 96%, var(--bm-text-primary)); color: var(--bm-text-primary); font: 400 13.5px/1.4 var(--bm-font-ui); box-shadow: none; transition: border-color 140ms ease, box-shadow 140ms ease; }
+.bp-project-dialog .bm-modal-body { padding: 0 24px 20px; }
+.bp-project-dialog .bp-fields { gap: 16px; }
+.bp-project-dialog .bp-fields label { gap: 8px; color: var(--bm-text-secondary); font-family: var(--bm-font-ui); font-size: 12.5px; font-weight: 500; }
+.bp-project-dialog .bp-field-row { gap: 16px; }
+.bp-project-dialog .bm-form-control { width: 100%; min-height: 40px; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--bm-text-primary) 12%, transparent); border-radius: 10px; background: color-mix(in srgb, var(--bm-bg-card) 96%, var(--bm-text-primary)); color: var(--bm-text-primary); font: 400 13.5px/1.4 var(--bm-font-ui); box-shadow: none; transition: border-color 140ms ease, box-shadow 140ms ease; }
 .bp-project-dialog textarea.bm-form-control { min-height: 92px; resize: vertical; }
 .bp-project-dialog .bm-form-control:focus { outline: none; border-color: color-mix(in srgb, var(--bm-text-primary) 26%, transparent); box-shadow: 0 0 0 3px rgb(13 13 13 / .06); }
-.bp-project-dialog select.bm-form-control { appearance: none; padding-right: 34px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238a8a8e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; }
-.bp-project-dialog .bm-modal-footer { gap: 8px; padding: 0 22px 20px; border-top: 0; }
-.bp-project-dialog .bm-btn { min-height: 38px; padding: 0 17px; border: 0; border-radius: 999px; font: 500 13px var(--bm-font-ui); white-space: nowrap; }
+.bp-project-dialog select.bm-form-control { appearance: none; padding-right: 36px; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238a8a8e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 12px center; }
+.bp-project-dialog .bm-modal-footer { gap: 8px; padding: 0 24px 20px; border-top: 0; }
+.bp-project-dialog .bm-btn { min-height: 38px; padding: 0 16px; border: 0; border-radius: 999px; font: 500 13px var(--bm-font-ui); white-space: nowrap; }
 .bp-project-dialog .bm-btn-ghost { background: transparent; color: var(--bm-text-secondary); }
 .bp-project-dialog .bm-btn-ghost:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-project-dialog .bm-btn-primary { background: var(--bm-primary); color: #fff; box-shadow: none; }

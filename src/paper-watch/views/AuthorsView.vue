@@ -325,7 +325,7 @@ onUnmounted(() => {
       </template>
     </div>
 
-    <div v-if="error" class="pw-notice error" style="margin: 9px 14px 0">{{ error }}</div>
+    <div v-if="error" class="pw-notice error" style="margin: 16px 16px 0">{{ error }}</div>
 
     <template v-if="tab === 'mine'">
       <div class="pw-tbl-scroll">
@@ -388,7 +388,6 @@ onUnmounted(() => {
           v-if="!loading && !authors.length"
           compact
           title="我的作者还是空的"
-          text="从论文详情加作者，或导入上游名单。"
           icon="authors"
         />
         <div v-if="loading && !authors.length" class="pw-loading-line">正在加载…</div>
@@ -434,7 +433,6 @@ onUnmounted(() => {
           v-if="!loading && !upstream.length"
           compact
           title="上游名单为空"
-          text="先同步上游作者镜像。"
           icon="authors"
         />
         <div v-if="loading && !upstream.length" class="pw-loading-line">正在加载…</div>

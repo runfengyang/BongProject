@@ -530,16 +530,16 @@ defineExpose({ open })
 .bp-quota-dialog::backdrop { background: rgb(15 15 15 / .34); backdrop-filter: blur(3px); -webkit-backdrop-filter: blur(3px); }
 .bp-quota-dialog[open] { position: fixed; inset: 0; display: flex; flex-direction: column; height: fit-content; }
 .bp-quota-dialog form { display: flex; flex: 1; flex-direction: column; min-height: 0; }
-.bp-quota-dialog .bm-modal-header { align-items: flex-start; padding: 16px 18px 10px; border-bottom: 0; }
+.bp-quota-dialog .bm-modal-header { align-items: flex-start; padding: 16px 20px 12px; border-bottom: 0; }
 .bp-quota-dialog .bm-modal-header h2 { margin: 0; color: var(--bm-text-primary); font-family: var(--bm-font-ui); font-size: 17px; font-weight: 650; letter-spacing: -.015em; }
-.bp-quota-dialog-sub { margin-top: 3px; color: var(--bm-text-muted); font: 400 10.5px/1.4 var(--bm-font-ui); }
+.bp-quota-dialog-sub { margin-top: 4px; color: var(--bm-text-muted); font: 400 10.5px/1.4 var(--bm-font-ui); }
 .bp-quota-dialog .bm-modal-close { width: 26px; height: 26px; border-radius: 7px; font-size: 17px; }
-.bp-quota-dialog-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 18px 10px; scrollbar-width: thin; }
-.bp-quota-options { display: flex; flex-direction: column; gap: 5px; margin-bottom: 8px; padding: 7px 10px; border: 1px solid var(--bm-border-subtle); border-radius: 10px; background: color-mix(in srgb, var(--bm-bg-hover) 34%, var(--bm-bg-card)); }
-.bp-quota-options-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
-.bp-quota-options-row.is-sub { gap: 4px 10px; padding-top: 5px; border-top: 1px solid color-mix(in srgb, var(--bm-border-subtle) 70%, transparent); }
+.bp-quota-dialog-body { flex: 1; min-height: 0; overflow-y: auto; padding: 0 20px 12px; scrollbar-width: thin; }
+.bp-quota-options { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; padding: 8px 12px; border: 1px solid var(--bm-border-subtle); border-radius: 10px; background: color-mix(in srgb, var(--bm-bg-hover) 34%, var(--bm-bg-card)); }
+.bp-quota-options-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; }
+.bp-quota-options-row.is-sub { gap: 4px 12px; padding-top: 4px; border-top: 1px solid color-mix(in srgb, var(--bm-border-subtle) 70%, transparent); }
 .bp-quota-options-label { color: var(--bm-text-muted); font: 500 9.5px/1.2 var(--bm-font-ui); letter-spacing: .04em; white-space: nowrap; }
-.bp-quota-refresh-field { display: inline-flex; align-items: center; gap: 5px; margin: 0; color: var(--bm-text-secondary); font-size: 10.5px; line-height: 1.2; white-space: nowrap; }
+.bp-quota-refresh-field { display: inline-flex; align-items: center; gap: 4px; margin: 0; color: var(--bm-text-secondary); font-size: 10.5px; line-height: 1.2; white-space: nowrap; }
 .bp-quota-refresh-field select { width: 78px; height: 24px; min-height: 0; padding: 0 4px; border: 1px solid var(--bm-border-subtle); border-radius: 6px; background: var(--bm-bg-card); color: var(--bm-text-primary); font-size: 10.5px; box-shadow: none; }
 .bp-quota-inline { display: inline-flex; align-items: center; gap: 4px; margin: 0; color: var(--bm-text-secondary); font-size: 10.5px; line-height: 1.2; white-space: nowrap; cursor: pointer; }
 .bp-quota-inline input[type="checkbox"] { width: 12px; height: 12px; margin: 0; flex: none; accent-color: var(--bm-text-primary); }
@@ -551,7 +551,7 @@ defineExpose({ open })
 .bp-quota-provider + .bp-quota-provider { border-top: 1px solid var(--bm-border-subtle); }
 .bp-quota-provider:hover { background: color-mix(in srgb, var(--bm-bg-hover) 55%, transparent); }
 .bp-quota-provider.is-expanded { background: color-mix(in srgb, var(--bm-bg-hover) 36%, var(--bm-bg-card)); }
-.bp-quota-provider-head { display: flex; align-items: center; gap: 5px; min-height: 28px; padding: 2px 9px; }
+.bp-quota-provider-head { display: flex; align-items: center; gap: 4px; min-height: 28px; padding: 4px 8px; }
 .bp-quota-order { display: inline-flex; gap: 0; flex: none; width: 30px; opacity: 0; transition: opacity 120ms ease; }
 .bp-quota-provider:hover .bp-quota-order, .bp-quota-provider:focus-within .bp-quota-order { opacity: 1; }
 .bp-quota-order button { width: 15px; height: 16px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--bm-text-muted); font-size: 9px; line-height: 1; }
@@ -567,28 +567,28 @@ defineExpose({ open })
 .bp-quota-enable input[type="checkbox"]:checked { background: var(--bm-primary); }
 .bp-quota-enable input[type="checkbox"]:checked::after { transform: translateX(10px); }
 .bp-quota-enable input[type="checkbox"]:focus-visible { outline: 2px solid color-mix(in srgb, var(--bm-accent-blue) 55%, transparent); outline-offset: 2px; }
-.bp-quota-configure { min-height: 20px; padding: 1px 6px; border: 0; border-radius: 5px; background: transparent; color: var(--bm-text-muted); font-size: 9.5px; }
+.bp-quota-configure { min-height: 20px; padding: 4px 8px; border: 0; border-radius: 5px; background: transparent; color: var(--bm-text-muted); font-size: 9.5px; }
 .bp-quota-configure:hover { background: var(--bm-bg-active); color: var(--bm-text-primary); }
-.bp-quota-provider-body { display: grid; gap: 6px; padding: 8px 10px 10px; border-top: 1px solid var(--bm-border-subtle); }
-.bp-quota-field { display: grid; gap: 3px; margin: 0; color: var(--bm-text-muted); font-size: 10px; }
+.bp-quota-provider-body { display: grid; gap: 8px; padding: 8px 12px 12px; border-top: 1px solid var(--bm-border-subtle); }
+.bp-quota-field { display: grid; gap: 4px; margin: 0; color: var(--bm-text-muted); font-size: 10px; }
 .bp-quota-field input, .bp-quota-field select { height: 27px; min-height: 0; padding: 0 8px; border: 1px solid var(--bm-border-subtle); border-radius: 7px; background: var(--bm-bg-card); color: var(--bm-text-primary); font-size: 11px; box-shadow: none; }
-.bp-quota-secret { display: flex; align-items: center; gap: 5px; }
+.bp-quota-secret { display: flex; align-items: center; gap: 4px; }
 .bp-quota-secret .bm-form-control { flex: 1; min-width: 0; }
 .bp-quota-secret .bm-btn { min-height: 27px; padding: 0 8px; font-size: 10px; }
 .bp-quota-field-note { margin: 0; color: var(--bm-text-muted); font-size: 10px; line-height: 1.5; }
 .bp-quota-field-hint { color: var(--bm-text-muted); font: 400 9.5px/1.45 var(--bm-font-ui); }
-.bp-quota-field-hint code { padding: 0 3px; border-radius: 3px; background: color-mix(in srgb, var(--bm-text-primary) 6%, transparent); font-family: var(--bm-font-mono); font-size: 9px; }
-.bp-quota-profiles { margin-top: 2px; padding-top: 7px; border-top: 1px dashed var(--bm-border-subtle); }
-.bp-quota-profiles-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+.bp-quota-field-hint code { padding: 0 4px; border-radius: 3px; background: color-mix(in srgb, var(--bm-text-primary) 6%, transparent); font-family: var(--bm-font-mono); font-size: 9px; }
+.bp-quota-profiles { margin-top: 4px; padding-top: 8px; border-top: 1px dashed var(--bm-border-subtle); }
+.bp-quota-profiles-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
 .bp-quota-profiles-head strong { color: var(--bm-text-secondary); font-size: 10px; font-weight: 600; }
-.bp-quota-profiles-head .bm-btn { min-height: 22px; padding: 0 7px; font-size: 10px; }
-.bp-quota-profile { margin-top: 4px; padding: 6px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-card); }
-.bp-quota-profile-head { display: flex; align-items: center; gap: 6px; }
+.bp-quota-profiles-head .bm-btn { min-height: 22px; padding: 0 8px; font-size: 10px; }
+.bp-quota-profile { margin-top: 4px; padding: 8px; border: 1px solid var(--bm-border-subtle); border-radius: 8px; background: var(--bm-bg-card); }
+.bp-quota-profile-head { display: flex; align-items: center; gap: 8px; }
 .bp-quota-profile-head .bm-form-control { flex: 1; min-width: 0; height: 27px; min-height: 0; font-size: 11px; }
-.bp-quota-profile-head .bm-btn { min-height: 24px; padding: 0 7px; font-size: 10px; }
-.bp-quota-profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; margin-top: 6px; }
-.bp-quota-dialog .bm-modal-footer { gap: 6px; padding: 9px 18px 12px; border-top: 1px solid var(--bm-border-subtle); }
-.bp-quota-dialog .bm-modal-footer .bm-btn { min-height: 32px; height: 32px; padding: 0 14px; border-radius: 999px; font: 500 12px var(--bm-font-ui); }
+.bp-quota-profile-head .bm-btn { min-height: 24px; padding: 0 8px; font-size: 10px; }
+.bp-quota-profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin-top: 8px; }
+.bp-quota-dialog .bm-modal-footer { gap: 8px; padding: 8px 20px 12px; border-top: 1px solid var(--bm-border-subtle); }
+.bp-quota-dialog .bm-modal-footer .bm-btn { min-height: 32px; height: 32px; padding: 0 16px; border-radius: 999px; font: 500 12px var(--bm-font-ui); }
 .bp-quota-dialog .bm-modal-footer .bm-btn-ghost { border: 0; background: transparent; color: var(--bm-text-secondary); }
 .bp-quota-dialog .bm-modal-footer .bm-btn-ghost:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-quota-dialog .bm-modal-footer .bm-btn-primary { border: 0; background: var(--bm-primary); color: #fff; box-shadow: none; }

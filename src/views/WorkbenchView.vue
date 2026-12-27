@@ -16,6 +16,7 @@ import { requestAssetFocus } from '../utils/asset-focus.mjs'
 import { assetTypeLabel, parentAssetPath } from '../utils/asset-browser.mjs'
 import { filterAssetRows, parseAssetQuery, sortRows as sortPickerRows } from '../../electron/shared/asset-query.mjs'
 import { fileGlyph } from '../utils/file-glyph.mjs'
+import { isTexRef, openInLatex } from '../utils/latex-file.mjs'
 
 const props = defineProps({ projectId: { type: Number, required: true }, visible: { type: Boolean, default: true }, paneKey: { type: String, default: 'main' } })
 const workbenchRoot = ref(null)
@@ -467,6 +468,15 @@ function cleanError(failure) {
 function hostOf(url) {
   try { return new URL(url).hostname.replace(/^www\./, '') } catch { return '' }
 }
+function saveKindLabel(meta) {
+  if (!meta) return ''
+  const kind = meta.kind || (meta.isPdf ? 'pdf' : '')
+  if (kind === 'book') return '书籍'
+  if (kind === 'article') return '期刊文章'
+  if (kind === 'preprint') return '预印本'
+  if (kind === 'pdf') return 'PDF'
+  return meta.journal ? '期刊文章' : '网页'
+}
 function looksLikeUrl(value) {
   const input = String(value || '').trim()
   if (!input || /\s/.test(input)) return false
@@ -606,13 +616,11 @@ function onBrowserQuote(payload) {
   if (scope !== paneScope.value) return
   const file = files.value.find(item => item.key === payload.key)
   if (!file || file.type !== 'web') return
-  const text = buildQuoteMessage({
-    text: payload.text,
-    source: { kind: 'web', title: payload.title || file.name || '', url: payload.url || file.url || '' }
-  })
+  const source = { kind: 'web', title: payload.title || file.name || '', url: payload.url || file.url || '' }
+  const text = buildQuoteMessage({ text: payload.text, source })
   if (!text) return
   const accepted = window.dispatchEvent(new CustomEvent(QUOTE_CHAT_EVENT, {
-    detail: { projectId: props.projectId, paneKey: paneScope.value, text },
+    detail: { projectId: props.projectId, paneKey: paneScope.value, text, rawText: String(payload.text || ''), source },
     cancelable: true
   }))
   if (!accepted) showToast('请先在另一侧打开 AI 对话')
@@ -1248,7 +1256,7 @@ function openTabMenu(file, event) {
   if (!file) return
   moreOpen.value = false
   addressMenu.value.visible = false
-  const rows = 2 + (file.type === 'asset' ? 1 : 0)
+  const rows = 2 + (file.type === 'asset' ? 1 : 0) + (isTexRef(file) ? 1 : 0)
   const height = 16 + rows * 32
   tabMenu.value = {
     visible: true,
@@ -1372,6 +1380,11 @@ async function openTabInMain() {
     if (result === 'invalid') { notice.value = '这个文件不能在工作台打开'; return }
     showToast(`已在主工作台打开 ${file.name || ''}`)
   } catch (failure) { notice.value = cleanError(failure) }
+}
+async function openTabInLatex() {
+  const file = tabMenu.value.file
+  closeTabMenu()
+  if (file) await openInLatex(router, props.projectId, file)
 }
 function onDocumentClick(event) {
   if (!event.target.closest('.wb-more-wrap')) moreOpen.value = false
@@ -1884,12 +1897,13 @@ watch(activeFile, async file => {
       <div v-else-if="savePopover.error" class="wb-save-error">{{ savePopover.error }}</div>
       <template v-else-if="savePopover.meta">
         <div class="wb-save-preview">
-          <span class="wb-save-kind">{{ savePopover.meta.journal ? '期刊文章' : '网页' }}</span>
+          <span class="wb-save-kind">{{ saveKindLabel(savePopover.meta) }}</span>
           <div class="wb-save-copy">
             <strong>{{ savePopover.meta.title }}</strong>
             <small v-if="savePopover.meta.authors">{{ savePopover.meta.authors }}</small>
             <small>{{ [savePopover.meta.year, savePopover.meta.journal].filter(Boolean).join(' · ') || hostOf(savePopover.meta.url) }}</small>
             <small v-if="savePopover.meta.doi" class="wb-save-doi">DOI {{ savePopover.meta.doi }}</small>
+            <small v-if="savePopover.meta.isbn" class="wb-save-doi">ISBN {{ savePopover.meta.isbn }}</small>
           </div>
         </div>
         <label v-if="savePopover.collections.length" class="wb-save-field">
@@ -2077,6 +2091,10 @@ watch(activeFile, async file => {
       <button v-else type="button" @click="openTabInMain">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2.2"/><path d="M12 5v14"/></svg>
         <span>在主工作台打开</span>
+      </button>
+      <button v-if="isTexRef(tabMenu.file)" type="button" @click="openTabInLatex">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
+        <span>在 LaTeX 中打开</span>
       </button>
       <button v-if="tabMenu.file.type === 'asset'" type="button" @click="revealTabInAssets">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><circle cx="11.5" cy="13" r="2.6"/><path d="m13.6 15.1 2.1 2.1"/></svg>

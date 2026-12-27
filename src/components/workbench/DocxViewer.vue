@@ -1,7 +1,7 @@
 <script setup>
-import { onMounted, ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { WordEditor } from 'docx-vue-viewer'
-import { bytesFromBase64, cleanFileError, useOfficeStorage } from '../../composables/useOfficeFile'
+import { DOCX_COMPACT_CSS, applyEditorChrome, bytesFromBase64, cleanFileError, useOfficeStorage } from '../../composables/useOfficeFile'
 
 const props = defineProps({
   data: { type: String, required: true },
@@ -13,13 +13,20 @@ const props = defineProps({
   readOnly: { type: Boolean, default: false }
 })
 
+const root = ref(null)
 const editor = ref(null)
 const loading = ref(true)
 const error = ref('')
 let mounted = false
 let token = 0
+let stopChrome = null
 
 const storage = useOfficeStorage(props.projectId, props.file, props.name, { paneKey: props.paneKey, fileKey: props.fileKey })
+
+function syncChrome() {
+  stopChrome?.()
+  stopChrome = applyEditorChrome(() => editor.value?.element || root.value?.querySelector('docx-editor'), 'docx', DOCX_COMPACT_CSS)
+}
 
 async function loadDocument() {
   const current = ++token
@@ -39,15 +46,20 @@ function onDocumentError(failure) {
   error.value = cleanFileError(failure)
 }
 
-watch(() => props.data, () => { if (mounted) loadDocument() })
+watch(() => props.data, () => { if (mounted) { loadDocument(); syncChrome() } })
 onMounted(() => {
   mounted = true
+  syncChrome()
   loadDocument()
+})
+onBeforeUnmount(() => {
+  stopChrome?.()
+  stopChrome = null
 })
 </script>
 
 <template>
-  <div class="wb-docx">
+  <div ref="root" class="wb-docx">
     <WordEditor
       ref="editor"
       class="wb-docx-editor"

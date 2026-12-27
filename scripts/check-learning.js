@@ -4,10 +4,33 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { OpenCodeKernelService } = require('../electron/services/opencode-kernel-service')
-const { LearningService } = require('../electron/services/learning-service')
+const { LearningService, lintSkillContent, extractSkillNames } = require('../electron/services/learning-service')
+
+const GOOD_SKILL = '---\nname: zh-short-style\ndescription: 用中文短句、先说结论地回答\n---\n\n## 何时使用\n\n- 用户要求中文短句或结论先行时。\n\n## 流程\n\n- 回答保持简洁，先说结论。\n'
+const MESSY_SKILL = [
+  '---',
+  'name: messy-skill',
+  'description: 用户问怎么核对表格、用户要求删列、用户追问显著性时分别怎么处理的记录，这条描述故意写得很长用来触发 lint 的长度提示并留出余量',
+  '---',
+  '',
+  '## 用户问怎么核对表格时',
+  '',
+  '1. 先锁定表号。',
+  '',
+  '## 用户要求删列时',
+  '',
+  '2. 删列前保存快照。',
+  '',
+  '## 追问显著性时',
+  '',
+  '3. 分开报名义显著性和 Holm 校正。',
+  ''
+].join('\n')
+const CURATED_SKILL = '---\nname: messy-skill\ndescription: 核对表格、删列与报告显著性\n---\n\n## 何时使用\n\n- 核对实证表格、删列或回答显著性追问时。\n\n## 流程\n\n1. 先锁定表号。\n2. 删列前保存快照。\n3. 分开报名义显著性和 Holm 校正。\n'
 
 function startMockProvider() {
   const requests = []
+  const state = { repairFixed: false, curatorFixed: false }
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', chunk => { body += chunk })
@@ -26,7 +49,28 @@ function startMockProvider() {
         send({ ...base, choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] })
         send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })
       }
-      if (userText.includes('LEARNING_REVIEW')) {
+      const toolCalls = calls => {
+        send({ ...base, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call_learn_${index}_${Math.random().toString(36).slice(2, 8)}`, type: 'function', function: { name: 'write', arguments: JSON.stringify(call) } })) }, finish_reason: null }] })
+        send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })
+      }
+      const systemText = messages.filter(message => message.role === 'system').map(message => String(message.content || '')).join('\n')
+      if (systemText.includes('You name conversations')) {
+        textChunk('学习复盘')
+      } else if (userText.includes('SKILL_CURATOR_REVIEW')) {
+        if (!state.curatorFixed) {
+          state.curatorFixed = true
+          toolCalls([{ path: 'skill/messy-skill/SKILL.md', content: CURATED_SKILL }])
+        } else {
+          textChunk('已整理 messy-skill：按任务类别重新分节并把 description 压到一句话。')
+        }
+      } else if (userText.includes('LEARNING_REVIEW_LINT_REPAIR')) {
+        if (!state.repairFixed) {
+          state.repairFixed = true
+          toolCalls([{ path: 'skill/zh-short-style/SKILL.md', content: GOOD_SKILL }])
+        } else {
+          textChunk('已按 lint 补充「何时使用」小节。')
+        }
+      } else if (userText.includes('LEARNING_REVIEW')) {
         if (!hasToolResult) {
           const calls = [
             { path: 'skill/zh-short-style/SKILL.md', content: '---\nname: zh-short-style\ndescription: 用中文短句回答的风格要求\n---\n\n# 中文短句\n\n- 回答保持简洁，先说结论。\n' },
@@ -34,8 +78,7 @@ function startMockProvider() {
             { path: 'escape.txt', content: 'must be blocked' },
             { path: '../evil.txt', content: 'must be blocked' }
           ]
-          send({ ...base, choices: [{ index: 0, delta: { role: 'assistant', tool_calls: calls.map((call, index) => ({ index, id: `call_learn_${index}`, type: 'function', function: { name: 'write', arguments: JSON.stringify(call) } })) }, finish_reason: null }] })
-          send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })
+          toolCalls(calls)
         } else {
           textChunk('已更新技能 zh-short-style 与用户偏好。')
         }
@@ -103,7 +146,7 @@ async function main() {
     learning = new LearningService({
       kernel: service,
       dataDir,
-      config: { turnsInterval: 1, toolIterInterval: 99, minIntervalMinutes: 0, maxPerDay: 50 }
+      config: { turnsInterval: 1, toolIterInterval: 99, minIntervalMinutes: 0, maxPerDay: 50, consolidate: false }
     })
     const skillsDir = path.join(profile, 'config', 'opencode', 'skill')
     assert.equal(learning.skillsDir, skillsDir)
@@ -115,13 +158,24 @@ async function main() {
 
     const review = learning.state.reviews[0]
     assert.equal(review.ok, true, 'review turn should complete')
-    assert.equal(review.toolCalls, 4, 'review should run 4 write tool calls')
+    assert.equal(review.toolCalls, 5, 'review should run 4 write calls plus 1 lint-repair write')
     assert.equal(review.toolFailures, 2, 'out-of-sandbox writes should be denied')
+    assert.equal(review.lint.repaired, true, 'missing 何时使用 should be repaired in a follow-up turn')
+    assert.equal(review.lint.findings.length, 0, 'lint should be clean after repair')
     assert.equal(learning.todayCount(), 1)
 
     const skillFile = path.join(skillsDir, 'zh-short-style', 'SKILL.md')
     assert.ok(fs.existsSync(skillFile), 'learned SKILL.md should be written into the user skill dir')
-    assert.ok(fs.readFileSync(skillFile, 'utf8').includes('name: zh-short-style'))
+    const skillRaw = fs.readFileSync(skillFile, 'utf8')
+    assert.ok(skillRaw.includes('name: zh-short-style'))
+    assert.ok(skillRaw.includes('## 何时使用'), 'lint repair should add the 何时使用 section')
+    assert.equal(lintSkillContent(skillRaw, { dir: 'zh-short-style', skillDir: path.join(skillsDir, 'zh-short-style') }).length, 0)
+    const reviewRequest = server.requests.find(request => String(request.body || '').includes('LEARNING_REVIEW') && !String(request.body || '').includes('LEARNING_REVIEW_LINT_REPAIR'))
+    const reviewText = JSON.stringify(reviewRequest?.payload?.messages || '')
+    assert.ok(reviewText.includes('现有用户技能'), 'review prompt should carry the skill library index')
+    assert.ok(reviewText.includes('本次会话加载过的技能'), 'review prompt should list skills loaded in the session')
+    assert.ok(reviewText.includes('用户问…时'), 'review prompt should forbid trigger-phrase section headings')
+    assert.ok(server.requests.some(request => String(request.body || '').includes('LEARNING_REVIEW_LINT_REPAIR')), 'lint findings should trigger a repair turn')
     assert.ok(fs.existsSync(path.join(skillsDir, '.learning', 'USER.md')), 'memory file should be written')
     assert.ok(!fs.existsSync(path.join(learning.reviewCwd, 'escape.txt')), 'write outside skill/ should be blocked')
     assert.ok(!fs.existsSync(path.join(profile, 'config', 'evil.txt')), 'parent escape should be blocked')
@@ -131,6 +185,8 @@ async function main() {
     assert.equal(learned[0].dir, 'zh-short-style')
     assert.equal(learned[0].name, 'zh-short-style')
     assert.ok(learned[0].description.includes('中文短句'))
+    assert.equal(learned[0].findings.length, 0)
+    assert.equal(learning.info().lintTotal, 0)
 
     const context = learning.sessionContext()
     assert.ok(context.includes('回答用中文短句'))
@@ -161,6 +217,36 @@ async function main() {
 
     learning.clearMemory('all')
     assert.equal(learning.sessionContext(), '')
+
+    // lint 规则本身
+    assert.ok(lintSkillContent('# no frontmatter').some(finding => finding.rule === 'frontmatter-missing' && finding.severity === 'error'))
+    assert.ok(lintSkillContent('---\nname: Other\ndescription: 短\n---\n', { dir: 'big' }).some(finding => finding.rule === 'name-dir-mismatch'))
+    assert.ok(lintSkillContent('---\nname: big\ndescription: 短\n---\n## 何时使用\n', { dir: 'big', bodySoftBudget: 5 }).some(finding => finding.rule === 'oversized-body'))
+    assert.deepEqual(
+      extractSkillNames([{ ordinal: 2, items: [{ type: 'tool_call', name: 'Skill', input: JSON.stringify({ name: 'alpha' }) }, { type: 'tool_call', name: 'Skill', input: JSON.stringify({ name: 'alpha' }) }, { type: 'tool_call', name: 'Skill', input: JSON.stringify({ name: 'beta' }) }] }]),
+      ['alpha', 'beta']
+    )
+
+    // 技能库整理（curator）：备份 → 重写结构有问题的技能 → lint 清零
+    const messyDir = path.join(skillsDir, 'messy-skill')
+    fs.mkdirSync(messyDir, { recursive: true })
+    fs.writeFileSync(path.join(messyDir, 'SKILL.md'), MESSY_SKILL)
+    const messyRules = lintSkillContent(MESSY_SKILL, { dir: 'messy-skill', skillDir: messyDir }).map(finding => finding.rule)
+    assert.ok(messyRules.includes('incident-headings'), 'incident-style headings should be flagged')
+    assert.ok(messyRules.includes('description-length'), 'long description should be flagged')
+    assert.ok(learning.info().lintTotal >= 2)
+
+    const consolidated = await learning.consolidate()
+    assert.equal(consolidated.ok, true, consolidated.error)
+    assert.equal(consolidated.remaining, 0, JSON.stringify(learning.consolidationTargets(false)))
+    assert.ok(consolidated.backup && fs.existsSync(path.join(consolidated.backup, 'skill', 'messy-skill', 'SKILL.md')), 'consolidate should back up the skill dir first')
+    assert.equal(fs.readFileSync(path.join(consolidated.backup, 'skill', 'messy-skill', 'SKILL.md'), 'utf8'), MESSY_SKILL)
+    const curatedRaw = fs.readFileSync(path.join(messyDir, 'SKILL.md'), 'utf8')
+    assert.equal(curatedRaw, CURATED_SKILL)
+    assert.equal(lintSkillContent(curatedRaw, { dir: 'messy-skill', skillDir: messyDir }).length, 0)
+    assert.equal(learning.listLearned().find(row => row.dir === 'messy-skill').findings.length, 0)
+    assert.equal(learning.state.consolidations.length, 1)
+    assert.ok(server.requests.some(request => String(request.body || '').includes('SKILL_CURATOR_REVIEW')), 'curator prompt should reach the model')
 
     const expectedRequests = server.requests.filter(request => String(request.body || '').includes('LEARNING_REVIEW'))
     assert.ok(expectedRequests.length >= 2, 'review prompts should reach the model')

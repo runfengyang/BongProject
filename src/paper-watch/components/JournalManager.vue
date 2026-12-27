@@ -89,7 +89,6 @@ defineExpose({ open: openManager })
 
 <template>
   <Modal :open="open" title="期刊管理" wide @close="open = false">
-    <p class="pw-jm-hint">停用的期刊不出现在检索结果、领域/期刊计数和 MCP 检索中，同步也会跳过；已有论文保留，重新启用即可恢复。</p>
     <div v-if="loading && !overview.length" class="pw-loading-line">正在读取期刊…</div>
     <div v-else class="pw-jm-groups">
       <section v-for="group in groups" :key="group.field" class="pw-jm-group">

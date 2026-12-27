@@ -285,6 +285,26 @@ async function main() {
     assert.ok(pdfUser, 'user message with PDF attachment should be synced')
     assert.ok(pdfUser.metadata.attachments.some(attachment => attachment.name === 'check.pdf' && attachment.kind === 'file'), 'synced user message should keep file attachments for display')
 
+    const forkedSide = await service.startSideChat(session.id)
+    assert.notEqual(forkedSide.agent_id, side.agent_id, 'new side chat on a non-empty session should fork the main session')
+    const forkedRaw = await service.apiData('GET', `/api/session/${encodeURIComponent(forkedSide.agent_id)}`)
+    assert.equal(forkedRaw?.metadata?.bongproject?.side, true, 'forked side chat should be marked as side')
+    assert.equal(forkedRaw?.metadata?.bongproject?.parentSessionId, session.id, 'forked side chat should record its parent session')
+    assert.ok(Array.isArray(forkedRaw?.permissions) && forkedRaw.permissions.some(rule => rule.action === '*' && rule.effect === 'deny'), 'forked side chat should be locked read-only')
+    assert.ok(!(await service.listSessions()).some(item => item.id === forkedSide.agent_id), 'forked side chat should stay out of main session list')
+    const inheritedTurnsBefore = (await service.getTurns(session.id, { agentId: forkedSide.agent_id })).turns
+    assert.ok(!inheritedTurnsBefore.some(turn => (turn.items || []).some(item => item.type === 'user_message' && item.text === 'run echo')), 'forked side chat should hide inherited main turns from the UI')
+    const forkedEntries = await service.apiData('GET', `/api/experimental/session/${encodeURIComponent(forkedSide.agent_id)}/instructions/entries`)
+    assert.ok((Array.isArray(forkedEntries) ? forkedEntries : []).some(entry => entry.key === 'bongproject-project-context'), 'forked side chat should inherit instruction entries')
+    const forkSideAt = events.length
+    await service.submitPrompt(session.id, { content: [{ type: 'text', text: 'forked side own question' }], agentId: forkedSide.agent_id, promptId: 'msg_fork_side' })
+    assert.ok(await waitFor(() => events.some((event, index) => index >= forkSideAt && event.frame.type === 'turn.ended' && event.frame.agent_id === forkedSide.agent_id), 12000), 'forked side turn should end')
+    const forkedTurnsAfter = (await service.getTurns(session.id, { agentId: forkedSide.agent_id })).turns
+    const forkedText = forkedTurnsAfter.flatMap(turn => turn.items || []).map(item => String(item.text || item.output || '')).join('\n')
+    assert.ok(forkedText.includes('forked side own question'), 'forked side chat should display its own new turns')
+    assert.ok(!forkedText.includes('run echo'), 'forked side chat should still hide pre-fork main turns after new turns')
+    assert.ok(server.requests.slice(-3).some(request => String(request.body || '').includes('run echo')), 'model in forked side chat should still receive the main conversation history')
+
     const undo = await service.undoSession(session.id, { turnId: turns[0].turn_id })
     assert.deepEqual(undo.removed_turn_ids, [turns[0].turn_id])
     assert.equal((await service.getTurns(session.id, { agentId: 'main' })).turns.length, 0)

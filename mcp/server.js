@@ -11,6 +11,7 @@ const { ocrPdf, ocrText } = require('../electron/services/pdf-ocr-service')
 const { normalizeExternalUrl, openExternalBrowser, requestBrowserOpen } = require('../electron/services/browser-bridge-service')
 const { requestPdfEdit } = require('../electron/services/pdf-edit-bridge-service')
 const { createServices, resolveConfig } = require('./context')
+const { requestTexcraft } = require('../electron/services/texcraft-bridge-service')
 
 if (process.versions.electron && process.env.ELECTRON_RUN_AS_NODE !== '1') {
   try {
@@ -305,12 +306,14 @@ function createMcpServer(context, options = {}) {
   registerTool(server, 'project_focus', {
     title: '设置焦点项目', description: '设置或取消项目焦点。', inputSchema: { projectId, focused: z.boolean() }, annotations: write
   }, ({ projectId, focused }) => context.database.setProjectFocus(projectId, focused))
-  registerTool(server, 'project_import_bongmaster', {
-    title: '从 BongMaster 导入项目', description: '从本机 BongMaster 数据库导入项目元数据，不读取便签或文件。', annotations: write
-  }, () => {
-    if (!fs.existsSync(context.config.bongmasterPath)) throw new Error(`找不到 BongMaster 数据库：${context.config.bongmasterPath}`)
-    return context.database.importProjects(context.config.bongmasterPath)
-  })
+  if (context.bongmasterEnabled !== false) {
+    registerTool(server, 'project_import_bongmaster', {
+      title: '从 BongMaster 导入项目', description: '从本机 BongMaster 数据库导入项目元数据，不读取便签或文件。', annotations: write
+    }, () => {
+      if (!fs.existsSync(context.config.bongmasterPath)) throw new Error(`找不到 BongMaster 数据库：${context.config.bongmasterPath}`)
+      return context.database.importProjects(context.config.bongmasterPath)
+    })
+  }
   registerTool(server, 'project_overview', {
     title: '项目工作区总览', description: '汇总项目、来源、资产、文献、便签、对话和最近内容，适合作为 AI 上下文入口。', inputSchema: { projectId }, annotations: read
   }, ({ projectId }) => projectOverview(context, projectId))
@@ -782,6 +785,81 @@ function createMcpServer(context, options = {}) {
     title: '列出便签分类', description: '列出当前项目便签使用的分类。', inputSchema: { projectId }, annotations: read
   }, ({ projectId }) => context.notes.list(projectId).categories)
 
+
+  // 投稿进展模块默认不进构建；package.json 的 submissionTracking 改为 true 并重新打包后才会注册这些工具。
+  if (require('../package.json').submissionTracking === true) {
+    registerTool(server, 'submission_list', {
+      title: '列出投稿进展',
+      description: '列出投稿进展记录（title、venue、source、status、detail、number、date、abs、note、projectId、statusUrl、extractScript）。可按 projectId 过滤；读取后可用 submission_save 编辑元数据或自定义抓取脚本。',
+      inputSchema: { projectId: z.number().int().positive().describe('可选：只看这个项目的投稿').optional() },
+      annotations: read
+    }, ({ projectId }) => context.submissions.list(projectId))
+    registerTool(server, 'submission_get', {
+      title: '读取单条投稿',
+      description: '按 id 读取一条投稿的完整元数据（含 statusUrl 与自定义抓取脚本 extractScript）。',
+      inputSchema: { id: z.string().min(1).describe('投稿 id（submission_list 返回）') },
+      annotations: read
+    }, ({ id }) => context.submissions.get(id))
+    registerTool(server, 'submission_save', {
+      title: '编辑投稿元数据或抓取脚本',
+      description: '更新一条已存在投稿的字段（只传要改的字段）：title（手动指定后不会被后续自动刷新覆盖）、venue、number、status（pending/accepted/rejected/withdrawn）、detail（状态原文，如 Under Review）、date（YYYY-MM-DD 或可识别英文日期）、abs（4*/4/3/2/1 或空）、note、projectId（null 取消关联）、extractScript（自定义页面提取脚本，传空字符串清除）。记录不存在时需先用 submission_add_link 建档。',
+      inputSchema: {
+        id: z.string().min(1).describe('投稿 id'),
+        title: z.string().max(500).optional(),
+        venue: z.string().max(200).optional(),
+        number: z.string().max(80).optional(),
+        status: z.enum(['pending', 'accepted', 'rejected', 'withdrawn']).optional(),
+        detail: z.string().max(200).optional(),
+        date: z.string().max(40).optional(),
+        abs: z.string().max(4).optional(),
+        note: z.string().max(4000).optional(),
+        projectId: z.number().int().positive().nullable().optional(),
+        extractScript: z.string().max(20000).optional()
+      },
+      annotations: write
+    }, input => context.submissions.save(input))
+    registerTool(server, 'submission_add_link', {
+      title: '添加投稿状态链接（支持自定义抓取）',
+      description: '用状态链接给期刊建档并抓取状态。内置支持 Editorial Express e-checksub 与 Elsevier Track 链接；其他任意 https 链接也可传入——若各投稿系统页面不同，可先调 submission_inspect_page 查看页面结构并试跑 script，再把自定义 script 一起传入（脚本会存到该记录，之后 submission_refresh 自动复用）。同时支持直接传 title/venue/number/date 一次填全元数据。返回记录上若带 warning 字段表示已建档但自动抓取未成功，可据提示用 submission_inspect_page 调试脚本。',
+      inputSchema: {
+        url: z.string().min(1).describe('投稿状态链接（https；支持任意期刊状态页）'),
+        projectId: z.number().int().positive().describe('可选：关联项目 id').optional(),
+        title: z.string().max(500).describe('可选：论文标题（传入后锁定，不被自动抓取覆盖）').optional(),
+        venue: z.string().max(200).describe('可选：期刊名').optional(),
+        number: z.string().max(80).describe('可选：稿件编号').optional(),
+        date: z.string().max(40).describe('可选：投稿日期（如 2026-10-14 或 October 14, 2026）').optional(),
+        script: z.string().max(20000).describe('可选：自定义提取脚本。在页面上下文执行的 JS 表达式/IIFE，返回对象、JSON 字符串或状态文字；对象字段支持 title、venue（或 journal）、number（或 manuscript）、status（pending/accepted/rejected/withdrawn 或 Under Review 等文字）、detail、date（或 submitted）。例：(() => ({ title: document.querySelector("h1")?.textContent?.trim(), status: document.querySelector(".status")?.textContent?.trim() }))()').optional()
+      },
+      annotations: write
+    }, ({ url, projectId, title, venue, number, date, script }) => context.submissions.addLink(url, projectId ?? null, { title, venue, number, date, script }))
+    registerTool(server, 'submission_inspect_page', {
+      title: '查看投稿页面结构 / 试跑自定义抓取脚本',
+      description: '让 AI 为不同投稿系统编写抓取方案：① 只传 url → 用无头 Chrome 打开页面，返回正文 text、表格 tables、键值对 fields、可选选择器线索 domHints、链接 links 和 loginWall（是否有密码框）；② 传 url + script → 在页面里试跑该脚本并返回 result（不写入任何投稿记录），返回空会自动轮询约 20 秒适应异步加载。调通后再用 submission_add_link 的 script 或 submission_save 的 extractScript 保存。注意：脚本只访问页面 DOM（安全沙箱），脚本需要有登录态的页面请在应用内登录平台同步；这里适合带 token/uuid/password 参数的免登录状态链接或公开页面。',
+      inputSchema: {
+        url: z.string().min(1).describe('要查看或试跑的页面链接（http/https）'),
+        script: z.string().max(20000).describe('可选：试跑的 JS 表达式/IIFE，建议返回 { title, venue, number, status, detail, date } 对象').optional(),
+        maxChars: z.number().int().min(1000).max(20000).optional(),
+        timeoutMs: z.number().int().min(5000).max(45000).optional()
+      },
+      annotations: read
+    }, ({ url, script, maxChars, timeoutMs }) => context.submissions.inspect(url, { script, maxChars, timeoutMs }))
+    registerTool(server, 'submission_refresh', {
+      title: '刷新链接类投稿状态',
+      description: '重新抓取链接类投稿（优先执行该记录保存的自定义脚本 extractScript，否则按 Editorial Express / Elsevier 内置规则抓取）。可选传 script 与 id 一起：先更新这条记录的抓取脚本再立即执行。登录账号类（EM/ScholarOne/OpenReview）的同步在应用内点「刷新」。',
+      inputSchema: {
+        id: z.string().min(1).describe('可选：只刷新这条投稿；不传则刷新全部链接类记录（最多前 40 条）').optional(),
+        script: z.string().max(20000).describe('可选：新的自定义提取脚本（需同时传 id）').optional()
+      },
+      annotations: write
+    }, ({ id, script }) => context.submissions.refresh(id, script))
+    registerTool(server, 'submission_delete', {
+      title: '删除投稿记录',
+      description: '删除一条投稿记录（仅删除本地记录）。',
+      inputSchema: { id: z.string().min(1).describe('投稿 id') },
+      annotations: destructive
+    }, ({ id }) => context.submissions.remove(id))
+  }
+
   registerTool(server, 'chat_scan', {
     title: '扫描对话索引', description: '扫描本机 Kimi/Codex 会话，更新项目关联、标题和可见消息。', annotations: write
   }, () => context.chats.scan())
@@ -948,6 +1026,272 @@ function createMcpServer(context, options = {}) {
       : await ocrText({ input: file.path, languages })
     return { provider: directory && models.length === requested.length ? 'engine' : 'tesseract', totalChars: text.length, truncated: text.length > maxChars, text: text.slice(0, maxChars) }
   })
+
+  // ── LaTeX 工作区（TeXCraft 编辑器 + 本机 MacTeX/Papilot 后端 + Overleaf 双向审阅）────────────
+  // OpenCode 每次 tools/call 在 _meta["ai.opencode/sessionID"] 传会话 ID：据此查 chat_sessions 得到
+  // 该对话所属的 BongProject 项目 ID 与工作目录 cwd，自动注入 latex_* 请求；不再跟随共享编辑器当前打开的项目。
+  const resolveLatexSessionContext = extra => {
+    const empty = { projectId: 0, cwd: '' }
+    try {
+      const sid = String(extra?._meta?.['ai.opencode/sessionID'] || extra?.meta?.['ai.opencode/sessionID'] || '').trim()
+      if (!sid) return empty
+      const row = context.database.db.prepare(
+        "SELECT project_id, cwd FROM chat_sessions WHERE source_session_id = ? OR id = ? OR id = ? ORDER BY CASE WHEN project_id IS NULL THEN 1 ELSE 0 END, updated_at DESC LIMIT 1"
+      ).get(sid, sid, 'opencode:' + sid)
+      const cwd = String(row?.cwd || '').replace(/\/+$/, '')
+      const pid = Number(row?.project_id) || 0
+      if (pid) return { projectId: pid, cwd }
+      if (cwd) {
+        let best = null
+        for (const project of context.database.listProjects() || []) {
+          const sources = context.database.getWorkspace(project.id).sources || []
+          for (const source of sources) {
+            if (source.kind !== 'directory' || !source.path) continue
+            const root = String(source.path).replace(/\/+$/, '')
+            if (cwd === root || cwd.startsWith(root + '/')) {
+              if (!best || root.length > best.len) best = { projectId: Number(project.id), len: root.length }
+            }
+          }
+        }
+        if (best) return { projectId: best.projectId, cwd }
+        return { projectId: 0, cwd }
+      }
+    } catch { /* 查询失败时回退到桥接默认解析 */ }
+    return empty
+  }
+  const latex = async (method, params = {}, extra) => {
+    const merged = { ...params }
+    const session = resolveLatexSessionContext(extra)
+    if (!merged.projectId && session.projectId) merged.projectId = session.projectId
+    if (!merged.cwd && session.cwd) merged.cwd = session.cwd
+    const result = await requestTexcraft(context.config.userData, { method, params: merged }, method === 'compile' ? 300000 : 180000)
+    if (!result?.ok) {
+      const hint = result?.signIn ? '（需要先登录 Overleaf：请用户在 BongProject 的 LaTeX 标签页里点开 Overleaf 对话框登录）' : ''
+      throw new Error(`${result?.error || 'LaTeX 操作失败'}${hint}`)
+    }
+    return result
+  }
+  const textArg = description => z.string().describe(description)
+  const latexPid = id('可选：BongProject 项目 ID；默认自动取当前对话所属的项目（不需要 TeXCraft 窗口打开这个项目）').optional()
+  const latexRoot = textArg('可选：锁定 LaTeX 目标目录的绝对路径（如主稿所在子文件夹）。优先级最高，不受共享 TeXCraft 窗口被其他会话切换的影响').optional()
+  const bridgeTargetFields = input => ({
+    ...(input?.projectId ? { projectId: input.projectId } : {}),
+    ...(input?.root ? { root: String(input.root) } : {})
+  })
+
+  registerTool(server, 'latex_status', {
+    title: 'LaTeX 工作区状态',
+    description: '读取当前对话所属 BongProject 项目的 LaTeX 状态：目标根目录 root、主文件 main、Overleaf 同步状态摘要、最近编译结果，以及 TeXCraft 编辑器窗口当前打开的目录（editorOpenRoot）。即使共享编辑器打开了别的项目/目录，本工具也按本项目（或显式 root）返回，不需要切换编辑器。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: read
+  }, (input, extra) => latex('status', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_compile', {
+    title: '编译 LaTeX',
+    description: '用本机 MacTeX（Papilot 后端）编译目标项目的 LaTeX：若目标目录正在 TeXCraft 打开则编译编辑器项目并刷新预览，否则直接在目标目录编译（不切换、不重载编辑器）。返回编译状态、页数、耗时、问题列表（severity/message/file/line）和日志尾部。多目录项目可传 root 锁定主稿所在目录。',
+    inputSchema: {
+      main: textArg('可选：主文档相对目标 root 的路径（也支持 root 内的绝对路径），默认目标目录的主文档').optional(),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ main, ...rest }, extra) => latex('compile', { ...(main ? { main } : {}), ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_build_result', {
+    title: '读取编译结果',
+    description: '读取目标项目最近一次 LaTeX 编译的结果（状态、页数、问题列表、日志尾部），不会重新编译。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: read
+  }, (input, extra) => latex('buildResult', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_history', {
+    title: '列出 LaTeX 历史版本',
+    description: '列出目标 LaTeX 项目的可恢复历史版本（id、时间、作者、说明、涉及文件），按时间倒序。版本由 TeXCraft 保存时自动记录（按项目名存于 IndexedDB）。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: read
+  }, (input, extra) => latex('history', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_restore_version', {
+    title: '恢复 LaTeX 历史版本',
+    description: '把目标项目恢复到指定历史版本（用 latex_history 取 id）：把该版本的文件写回目标目录磁盘；若该目录正在编辑器打开，原地合并刷新（不整页重载）。',
+    inputSchema: { id: textArg('要恢复的版本 id（来自 latex_history）'), projectId: latexPid, root: latexRoot },
+    annotations: destructive
+  }, ({ id: versionId, ...rest }, extra) => latex('restoreVersion', { id: versionId, ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_sync', {
+    title: '同步磁盘改动到 TeXCraft',
+    description: '把磁盘上的最新改动增量合并进正在打开的 TeXCraft 编辑器（原地合并，不重载页面，保留光标与未保存输入）。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: write
+  }, (input, extra) => latex('sync', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_overleaf_status', {
+    title: 'Overleaf 同步状态',
+    description: '读取项目的 Overleaf 同步状态（value.syncs 列表及 activePapilotId 字段，activePapilotId 对应该项目的 Overleaf 目录对应的 Papilot 项目 id；syncs 里 projectId 等于它的那一项就是本项目的同步状态）。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: read
+  }, (input, extra) => latex('overleafStatus', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_overleaf_projects', {
+    title: '列出 Overleaf 项目',
+    description: '列出已登录 Overleaf 账号里的项目（用来选择要关联的项目）。',
+    inputSchema: {
+      origin: textArg('可选：Overleaf 站点地址，默认 https://www.overleaf.com').optional(),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: read
+  }, ({ origin }, extra) => latex('overleafProjects', origin ? { origin } : {}, extra))
+  registerTool(server, 'latex_overleaf_compare', {
+    title: '比较 Overleaf 项目（只读）',
+    description: '把目标文件夹与指定 Overleaf 项目做只读比较：返回相同/仅 Overleaf/仅本地/内容不同的文件清单。绑定 Overleaf 请用 latex_overleaf_import（新建独立文件夹）。',
+    inputSchema: {
+      url: textArg('Overleaf 项目链接，例如 https://www.overleaf.com/project/...'),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: read
+  }, ({ url, ...rest }, extra) => latex('overleafCompare', { url, ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_overleaf_link', {
+    title: '绑定 Overleaf 项目（新建文件夹）',
+    description: '在项目第一个来源的根目录下新建一个文件夹，把 Overleaf 项目下载进去并开始双向同步（不会和本地已有目录比较/合并）。等价于 latex_overleaf_import。',
+    inputSchema: {
+      url: textArg('Overleaf 项目链接'),
+      choice: z.enum(['overleaf', 'local']).describe('已不再使用，仅为兼容保留').optional(),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ url }, extra) => latex('overleafImport', { url }, extra))
+  registerTool(server, 'latex_overleaf_unlink', {
+    title: '停止 Overleaf 同步',
+    description: '解除目标目录与 Overleaf 的关联并停止同步（不会删除本地或 Overleaf 的文件）。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: destructive
+  }, (input, extra) => latex('overleafUnlink', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_overleaf_retry', {
+    title: '重试 Overleaf 同步',
+    description: '对离线/无权限/登录失效的 Overleaf 同步执行重试。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: write
+  }, (input, extra) => latex('overleafRetry', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_overleaf_conflict', {
+    title: '处理 Overleaf 冲突',
+    description: '处理一个同步冲突：action=use-mine 保留本地版本，action=dismiss 保留 Overleaf 的版本。conflict 是 latex_overleaf_status 里 activePapilotId 对应 sync 项的冲突 id。',
+    inputSchema: {
+      conflict: textArg('冲突 id（来自 latex_overleaf_status）'),
+      action: z.enum(['use-mine', 'dismiss']).describe('use-mine 保留我的；dismiss 保留 Overleaf 的'),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ conflict, action, ...rest }, extra) => latex('overleafConflict', { conflict, action, ...bridgeTargetFields(rest) }, extra))
+
+  registerTool(server, 'latex_files', {
+    title: '列出 LaTeX 项目文件',
+    description: '列出目标项目目录（root）下的文件（相对路径、字节数）和主文档路径。不需要该目录正在 TeXCraft 中打开。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: read
+  }, (input, extra) => latex('files', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_read_file', {
+    title: '读取 LaTeX 文件',
+    description: '读取目标 LaTeX 项目目录里的一个文本文件（相对目标根 root 的路径，或 root 内的绝对路径）。不需要该目录正在 TeXCraft 中打开；共享编辑器打开别的目录也不受影响。',
+    inputSchema: {
+      path: textArg('相对目标根目录的文件路径（如 main.tex），或 root 内的绝对路径'),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: read
+  }, ({ path, ...rest }, extra) => latex('readFile', { path, ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_write_file', {
+    title: '写入 LaTeX 文件',
+    description: '把内容写入目标 LaTeX 项目目录的文件（相对 root 的路径或 root 内的绝对路径，不存在则新建）并写盘。若该目录正在 TeXCraft 打开，会实时原地合并进编辑器（不重载页面）；Overleaf 绑定目录的改动由 Papilot 自动同步到 Overleaf。',
+    inputSchema: {
+      path: textArg('相对目标根目录 root 的文件路径，或 root 内的绝对路径'),
+      content: textArg('完整的新文件内容（UTF-8 文本）'),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ path, content, ...rest }, extra) => latex('writeFile', { path, content, ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_save', {
+    title: '保存 TeXCraft 编辑器改动',
+    description: '把当前在 TeXCraft 里打开的编辑器尚未写盘的改动立即写回磁盘。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: write
+  }, (input, extra) => latex('flush', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_folders', {
+    title: '列出 LaTeX 项目文件夹',
+    description: '列出目标 BongProject 项目在 TeXCraft 侧栏里的文件夹（本地文件夹、Overleaf 绑定的文件夹、固定文件夹），active 为当前目标根目录。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: read
+  }, (input, extra) => latex('folders', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_open_folder', {
+    title: '切换 TeXCraft 打开的文件夹',
+    description: '把共享 TeXCraft 编辑器窗口切换到指定文件夹（会切换编辑器显示的目录）。只是读文件/编译/写评论不需要调用它。',
+    inputSchema: { root: textArg('文件夹的绝对路径'), projectId: latexPid },
+    annotations: write
+  }, ({ root, ...rest }, extra) => latex('openFolder', { root, ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_overleaf_push', {
+    title: '推送改动到 Overleaf',
+    description: '把编辑器改动写盘，并把本地评论/建议同步到 Overleaf（评论成 Overleaf 评论线程，建议成 tracked change），然后等 Overleaf 同步把本地文本改动发送出去（最多等 timeoutMs），返回同步状态、冲突与评论推送结果。',
+    inputSchema: {
+      timeoutMs: z.number().int().min(2000).max(120000).describe('等待同步完成的毫秒数，默认 20000').optional(),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ timeoutMs, ...rest }, extra) => latex('overleafPush', { ...(timeoutMs ? { timeoutMs } : {}), ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_review_list', {
+    title: '列出 LaTeX 审阅（评论与建议）',
+    description: '列出目标项目 .texcraft/review/ 里的评论线程与修改建议（id、kind=thread/suggestion、文件路径、起止字符偏移、原文、状态、评论文字/建议替换文字、overleaf 映射）。不需要 TeXCraft 打开该目录。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: read
+  }, (input, extra) => latex('reviewList', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_review_comment', {
+    title: '给 LaTeX 文字添加评论',
+    description: '在目标项目的源文件上，对字符区间 start..end（Unicode 码点，从 0 起，end 不含）添加一条审阅评论：原地显示到 TeXCraft 审阅面板（不重载编辑器）；若目录已绑定 Overleaf，几秒内自动推送到 Overleaf 成为评论线程。',
+    inputSchema: {
+      path: textArg('相对项目根目录的源文件路径，如 main.tex'),
+      start: z.number().int().min(0).describe('选区起始字符偏移（Unicode 码点，从 0 起）'),
+      end: z.number().int().min(0).describe('选区结束字符偏移（不含）'),
+      text: textArg('评论内容'),
+      author: textArg('可选：作者名，默认 Agent').optional(),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ path: filePath, start, end, text, author, ...rest }, extra) => latex('reviewComment', { path: filePath, start, end, text, ...(author ? { author } : {}), ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_review_suggest', {
+    title: '给 LaTeX 文字添加修改建议',
+    description: '在目标项目的源文件上，对字符区间 start..end（Unicode 码点，从 0 起，end 不含）提出替换建议 text（空字符串表示删除，start=end 表示插入）：原地显示到 TeXCraft 审阅面板（不重载编辑器）；若目录已绑定 Overleaf，几秒内自动作为 Overleaf tracked-change（审阅建议）推送，Overleaf 上会显示建议。',
+    inputSchema: {
+      path: textArg('相对项目根目录的源文件路径，如 main.tex'),
+      start: z.number().int().min(0).describe('选区起始字符偏移（Unicode 码点，从 0 起）'),
+      end: z.number().int().min(0).describe('选区结束字符偏移（不含）'),
+      text: textArg('建议替换成什么（空字符串表示删除）'),
+      author: textArg('可选：作者名，默认 Agent').optional(),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ path: filePath, start, end, text, author, ...rest }, extra) => latex('reviewSuggest', { path: filePath, start, end, text, ...(author ? { author } : {}), ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_overleaf_push_review', {
+    title: '推送评论和建议到 Overleaf',
+    description: '把目标项目的 TeXCraft 审阅（.texcraft/review/ 中未推过的评论与建议，以及已推送评论的新回复/状态）推到已关联的 Overleaf 项目：评论走 comments/threads 接口建成 Overleaf 评论线程，建议通过 OT 以真正的 tracked-change（即使账号 Track Changes 开关关闭也带跟踪标记）发送。返回每条结果与中文汇总 message。',
+    inputSchema: { projectId: latexPid, root: latexRoot },
+    annotations: write
+  }, (input, extra) => latex('overleafPushReview', bridgeTargetFields(input), extra))
+  registerTool(server, 'latex_review_sync', {
+    title: '同步 Overleaf 评论与修订',
+    description: '同步目标 Overleaf 目录的评论、回复、解决状态和修订：type=sync（默认，先推后拉）/ push（只推到 Overleaf）/ pull（只从 Overleaf 拉取新评论和回复到本地审阅面板）。',
+    inputSchema: {
+      type: z.enum(['sync', 'push', 'pull']).describe('sync=双向同步（默认）；push=推到 Overleaf；pull=从 Overleaf 拉取').optional(),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ type, ...rest }, extra) => latex('overleafReviewSync', { type: type || 'sync', ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_overleaf_merge', {
+    title: '合并 Overleaf 冲突',
+    description: '一次性处理目标项目的全部 Overleaf 冲突：strategy=local 全部保留本地版本，strategy=overleaf 全部保留 Overleaf 版本。没有冲突时返回 resolved: 0。',
+    inputSchema: {
+      strategy: z.enum(['local', 'overleaf']).describe('local 全部保留本地；overleaf 全部保留 Overleaf').default('local'),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ strategy, ...rest }, extra) => latex('overleafMerge', { strategy, ...bridgeTargetFields(rest) }, extra))
+  registerTool(server, 'latex_overleaf_import', {
+    title: '导入 Overleaf 项目为项目里的独立文件夹',
+    description: '在 BongProject 项目第一个来源的根目录下新建一个文件夹，把 Overleaf 项目下载进去并建立 Overleaf 同步（独立文件夹，不和本地目录比较/合并）。',
+    inputSchema: {
+      url: textArg('Overleaf 项目链接，例如 https://www.overleaf.com/project/...'),
+      projectId: latexPid, root: latexRoot
+    },
+    annotations: write
+  }, ({ url }, extra) => latex('overleafImport', { url }, extra))
 
   server.registerResource('projects', 'bongproject://projects', {
     title: '项目列表', description: 'BongProject 全部项目及统计。', mimeType: 'application/json'

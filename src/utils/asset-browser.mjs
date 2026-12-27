@@ -243,6 +243,54 @@ export function moveArrayItem(items, from, to) {
   return next
 }
 
+export function favoriteWorkbenchTarget(item, sources = []) {
+  if (!item) return null
+  if (item.type === 'local-file' || item.type === 'local-dir') {
+    const path = String(item.path || '')
+    if (!path.startsWith('/')) return null
+    return { type: item.type === 'local-dir' ? 'dir' : 'local', path, name: item.name || '' }
+  }
+  if (item.type === 'file' && item.file) {
+    const file = item.file
+    if (file.state !== 'available' && file.state !== 'unknown') return null
+    return { type: 'asset', assetId: file.id, name: file.name, kind: file.kind, path: file.path }
+  }
+  if (item.type === 'folder' && item.node) {
+    const source = (Array.isArray(sources) ? sources : []).find(entry => entry.id === (item.node.sourceId ?? item.node.source?.id))
+    if (!source || source.state === 'offline') return null
+    const relative = String(item.node.path || '')
+    const path = relative ? `${String(source.path || '').replace(/\/+$/, '')}/${relative}` : source.path
+    return { type: 'dir', path, name: item.node.name || relative.split('/').pop() || source.name }
+  }
+  return null
+}
+
+export function folderWorkbenchTarget(node, sources = []) {
+  if (!node) return null
+  const source = (Array.isArray(sources) ? sources : []).find(entry => entry.id === (node.sourceId ?? node.source?.id))
+  if (!source || !source.path) return null
+  const relative = String(node.path || '')
+  const path = relative ? `${String(source.path).replace(/\/+$/, '')}/${relative}` : source.path
+  return { type: 'dir', path, name: node.name || relative.split('/').pop() || source.name }
+}
+
+export function targetWorkbenchTarget(target, sources = []) {
+  if (!target) return null
+  if (target.type === 'file' && target.file) {
+    const file = target.file
+    return { type: 'asset', assetId: file.id, name: file.name, kind: file.kind, path: file.path }
+  }
+  if (target.type === 'folder') return folderWorkbenchTarget(target.node, sources)
+  if (target.type === 'localRow' && target.row) {
+    const row = target.row
+    const path = String(row.type === 'folder' ? (row.localPath || row.path || '') : (row.localPath || row.file?.path || row.path || ''))
+    if (!path.startsWith('/')) return null
+    return { type: row.type === 'folder' ? 'dir' : 'local', path, name: row.name || '' }
+  }
+  if (target.type === 'favorite') return favoriteWorkbenchTarget(target.item, sources)
+  return null
+}
+
 export function normalizeAssetBrowserState(input = {}) {
   const favorites = []
   const seen = new Set()

@@ -3,9 +3,18 @@
   "productName": "BongProject",
   "version": "1.0.8",
   "description": "BongProject 本地项目与资产工作台",
-  "author": "BongProject",
+  "author": "Runfeng Yang",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/runfengyang/BongProject.git"
+  },
+  "homepage": "https://github.com/runfengyang/BongProject",
+  "bugs": {
+    "url": "https://github.com/runfengyang/BongProject/issues"
+  },
   "private": true,
   "kimiKernel": false,
+  "submissionTracking": true,
   "license": "MIT",
   "main": "electron/main.js",
   "scripts": {
@@ -16,9 +25,10 @@
     "build": "npm run build:vite && npm run build:electron",
     "build:vite": "vite build",
     "build:electron": "node scripts/fetch-opencode.mjs && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir",
-    "check:asset-browser": "node --input-type=module -e \"import A from 'node:assert/strict'; import { buildAssetTree, findAssetNode, normalizeAssetBrowserState, parentAssetPath, pruneAssetHistory, sortAssetRows, moveArrayItem } from './src/utils/asset-browser.mjs'; const sources=[{id:1,name:'本机',kind:'directory'},{id:2,name:'单文件',kind:'file'}]; const assets=[{id:1,source_id:1,name:'z.py',path:'src/z.py'},{id:2,source_id:1,name:'root.pdf',path:'root.pdf'},{id:3,source_id:1,name:'b.csv',path:'src/nested/b.csv'},{id:4,source_id:2,name:'solo.md',path:'.'}]; const tree=buildAssetTree(sources,assets); A.deepEqual(tree[0].children.map(n=>n.name),['src','root.pdf']); A.deepEqual(findAssetNode(tree,1,'src').children.map(n=>n.name),['nested','z.py']); A.equal(findAssetNode(tree,1,'missing'),null); A.equal(findAssetNode(tree,2,'').children[0].file.id,4); const folderTree=buildAssetTree(sources,assets,[{source_id:1,path:'src/empty',name:'empty'}]); A.equal(findAssetNode(folderTree,1,'src/empty').children.length,0); A.equal(folderTree[0].children[0].children.map(n=>n.name).includes('empty'),true); A.equal(parentAssetPath('src/nested/b.csv'),'src/nested'); A.equal(parentAssetPath('.'), ''); const prefs=normalizeAssetBrowserState({favorites:['file:1','file:1','folder:1:src','bad','folder:x:no'],inspector:true}); A.deepEqual(prefs,{favorites:['file:1','folder:1:src'],inspector:true}); A.equal(normalizeAssetBrowserState({inspector:'true'}).inspector,false); const history=[{sourceId:null,path:''},{sourceId:1,path:'src'},{sourceId:1,path:'missing'},{sourceId:99,path:''}]; A.deepEqual(pruneAssetHistory(history,tree),history.slice(0,2)); const sortRows=[{type:'file',name:'big',file:{name:'big',size:10,modified_at:2}},{type:'folder',name:'z',path:'z'},{type:'file',name:'small',file:{name:'small',size:1,modified_at:3}}]; A.deepEqual(sortAssetRows(sortRows,'size','desc').map(r=>r.name),['big','small','z']); A.deepEqual(sortAssetRows(sortRows,'modified','asc').map(r=>r.name),['z','big','small']); A.deepEqual(moveArrayItem(['a','b','c'],0,2),['b','c','a']); console.log('asset browser check passed')\"",
+    "check:asset-browser": "node --input-type=module -e \"import A from 'node:assert/strict'; import { buildAssetTree, favoriteWorkbenchTarget, findAssetNode, normalizeAssetBrowserState, parentAssetPath, pruneAssetHistory, sortAssetRows, moveArrayItem, targetWorkbenchTarget } from './src/utils/asset-browser.mjs'; const sources=[{id:1,name:'本机',kind:'directory'},{id:2,name:'单文件',kind:'file'}]; const assets=[{id:1,source_id:1,name:'z.py',path:'src/z.py'},{id:2,source_id:1,name:'root.pdf',path:'root.pdf'},{id:3,source_id:1,name:'b.csv',path:'src/nested/b.csv'},{id:4,source_id:2,name:'solo.md',path:'.'}]; const tree=buildAssetTree(sources,assets); A.deepEqual(tree[0].children.map(n=>n.name),['src','root.pdf']); A.deepEqual(findAssetNode(tree,1,'src').children.map(n=>n.name),['nested','z.py']); A.equal(findAssetNode(tree,1,'missing'),null); A.equal(findAssetNode(tree,2,'').children[0].file.id,4); const folderTree=buildAssetTree(sources,assets,[{source_id:1,path:'src/empty',name:'empty'}]); A.equal(findAssetNode(folderTree,1,'src/empty').children.length,0); A.equal(folderTree[0].children[0].children.map(n=>n.name).includes('empty'),true); A.equal(parentAssetPath('src/nested/b.csv'),'src/nested'); A.equal(parentAssetPath('.'), ''); const prefs=normalizeAssetBrowserState({favorites:['file:1','file:1','folder:1:src','bad','folder:x:no'],inspector:true}); A.deepEqual(prefs,{favorites:['file:1','folder:1:src'],inspector:true}); A.equal(normalizeAssetBrowserState({inspector:'true'}).inspector,false); const history=[{sourceId:null,path:''},{sourceId:1,path:'src'},{sourceId:1,path:'missing'},{sourceId:99,path:''}]; A.deepEqual(pruneAssetHistory(history,tree),history.slice(0,2)); const sortRows=[{type:'file',name:'big',file:{name:'big',size:10,modified_at:2}},{type:'folder',name:'z',path:'z'},{type:'file',name:'small',file:{name:'small',size:1,modified_at:3}}]; A.deepEqual(sortAssetRows(sortRows,'size','desc').map(r=>r.name),['big','small','z']); A.deepEqual(sortAssetRows(sortRows,'modified','asc').map(r=>r.name),['z','big','small']); A.deepEqual(moveArrayItem(['a','b','c'],0,2),['b','c','a']); A.deepEqual(favoriteWorkbenchTarget({type:'file',name:'z.py',file:{id:7,name:'z.py',kind:'code',path:'src/z.py',state:'available'}}),{type:'asset',assetId:7,name:'z.py',kind:'code',path:'src/z.py'}); A.equal(favoriteWorkbenchTarget({type:'file',file:{id:7,name:'z.py',state:'offline'}}),null); A.deepEqual(favoriteWorkbenchTarget({type:'local-file',name:'a.pdf',path:'/tmp/a.pdf'}),{type:'local',path:'/tmp/a.pdf',name:'a.pdf'}); A.deepEqual(favoriteWorkbenchTarget({type:'local-dir',name:'docs',path:'/tmp/docs'}),{type:'dir',path:'/tmp/docs',name:'docs'}); A.deepEqual(favoriteWorkbenchTarget({type:'folder',node:{path:'sub',name:'sub',source:{id:1}}},[{id:1,path:'/data/',state:'available'}]),{type:'dir',path:'/data/sub',name:'sub'}); A.equal(favoriteWorkbenchTarget({type:'folder',node:{path:'sub',source:{id:1}}},[{id:1,path:'/data',state:'offline'}]),null); A.equal(favoriteWorkbenchTarget(null),null); A.deepEqual(targetWorkbenchTarget({type:'localRow',row:{type:'file',name:'n.pdf',localPath:'/a/n.pdf',file:{path:'/a/n.pdf'}}}),{type:'local',path:'/a/n.pdf',name:'n.pdf'}); A.deepEqual(targetWorkbenchTarget({type:'folder',node:{path:'d',source:{id:1}}},[{id:1,path:'/s'}]),{type:'dir',path:'/s/d',name:'d'}); A.deepEqual(targetWorkbenchTarget({type:'file',file:{id:3,name:'a.tex',kind:'paper',path:'a.tex'}}),{type:'asset',assetId:3,name:'a.tex',kind:'paper',path:'a.tex'}); console.log('asset browser check passed')\"",
     "check:asset-query": "node scripts/check-asset-query.mjs",
     "check:asset-services": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-asset-services.js",
+    "check:update": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-update.js",
     "check:browser": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-browser.js --model && electron scripts/check-browser.js",
     "check:edit-menu": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-edit-menu.js",
     "check:pdf-selection": "electron scripts/check-pdf-selection.js",
@@ -61,14 +71,19 @@
     "fetch:darkline": "node scripts/fetch-darkline.mjs",
     "fetch:darkline-web": "node scripts/fetch-darkline-web.mjs",
     "fetch:opencode": "node scripts/fetch-opencode.mjs",
+    "fetch:papilot": "node scripts/fetch-papilot.mjs",
     "check:darkline": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-darkline.js",
-    "check:darkline-web": "electron scripts/check-darkline-web.js"
+    "check:darkline-web": "electron scripts/check-darkline-web.js",
+    "check:papilot": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-papilot.js",
+    "check:texcraft": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-texcraft.js",
+    "setup:magic-scraper": "node scripts/setup-magic-scraper.mjs",
+    "check:magic-scraper": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-magic-scraper.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "better-sqlite3": "12.9.0",
     "canvg": "^4.0.3",
-    "docx-vue-viewer": "^2.3.1",
+    "docx-vue-viewer": "^2.13.0",
     "dompurify": "^3.4.11",
     "fast-xml-parser": "^5.12.1",
     "highlight.js": "^11.12.0",
@@ -79,17 +94,17 @@
     "marked-katex-extension": "^5.1.13",
     "pdfjs-dist": "3.11.174",
     "pinia": "3.0.4",
-    "pptx-vue-viewer": "^5.5.1",
+    "pptx-vue-viewer": "^5.25.0",
     "undici": "^6.29.1",
     "vue": "^3.5.46",
     "vue-i18n": "^11.4.24",
     "vue-router": "4.6.4",
+    "ws": "^8.23.2",
     "xlsx": "^0.18.5",
-    "xlsx-vue-viewer": "^2.2.1",
+    "xlsx-vue-viewer": "^2.6.0",
     "y-websocket": "^3.1.0",
     "yjs": "^13.6.33",
-    "zod": "^4.6.7",
-    "ws": "^8.23.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@rolldown/binding-darwin-arm64": "1.0.0-rc.17",
@@ -171,6 +186,18 @@
       {
         "from": "vendor/screenshot-helper",
         "to": "screenshot-helper"
+      },
+      {
+        "from": "vendor/texcraft-web",
+        "to": "texcraft-web"
+      },
+      {
+        "from": "vendor/papilot",
+        "to": "papilot"
+      },
+      {
+        "from": "vendor/papilot/node_modules",
+        "to": "papilot/node_modules"
       }
     ]
   }

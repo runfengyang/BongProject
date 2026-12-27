@@ -282,6 +282,7 @@ class OpenCodeKernelService {
     this.mediaDir = options.mediaDir || path.join(this.profileDir, 'media')
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {}
     this.mcpServer = options.mcpServer && Array.isArray(options.mcpServer.command) ? options.mcpServer : null
+    this.extraMcpServers = options.extraMcpServers && typeof options.extraMcpServers === 'object' ? options.extraMcpServers : {}
     this.resolveBinary = typeof options.resolveBinary === 'function' ? options.resolveBinary : resolveBundledBinary
     this.fetchImpl = options.fetch || globalThis.fetch
     this.child = null
@@ -494,20 +495,32 @@ class OpenCodeKernelService {
     if (changed) this.writeConfigFile(config)
   }
 
-  // bongproject MCP（项目/文献/资产/PDF 编辑等）随 App 启动写入 profile 配置，每个 OpenCode 会话自动挂载。
+  // bongproject MCP（项目/文献/资产/PDF 编辑等）与 extraMcpServers（如 magic-scraper 抓取/下载工具）随 App 启动写入 profile 配置。
   ensureMcpConfig(config) {
-    const entry = this.mcpServer
-    if (!entry || !Array.isArray(entry.command) || !entry.command.length) return false
-    const desired = { type: 'local', command: entry.command.map(String), enabled: true }
-    if (entry.environment && Object.keys(entry.environment).length) desired.environment = { ...entry.environment }
+    const servers = []
+    if (this.mcpServer && Array.isArray(this.mcpServer.command) && this.mcpServer.command.length) servers.push(['bongproject', this.mcpServer])
+    for (const [name, entry] of Object.entries(this.extraMcpServers)) {
+      if (name && entry && Array.isArray(entry.command) && entry.command.length) servers.push([String(name), entry])
+    }
+    if (!servers.length) return false
     if (!config.mcp || typeof config.mcp !== 'object' || Array.isArray(config.mcp)) config.mcp = {}
-    const current = config.mcp.bongproject
-    const same = current && typeof current === 'object' && current.type === desired.type && current.enabled === true
-      && JSON.stringify(current.command || []) === JSON.stringify(desired.command)
-      && JSON.stringify(current.environment || {}) === JSON.stringify(desired.environment || {})
-    if (same) return false
-    config.mcp.bongproject = { ...(current && typeof current === 'object' ? current : {}), ...desired }
-    return true
+    let changed = false
+    for (const [name, entry] of servers) {
+      const desired = { type: 'local', command: entry.command.map(String), enabled: true }
+      if (entry.environment && Object.keys(entry.environment).length) desired.environment = { ...entry.environment }
+      const current = config.mcp[name]
+      const same = current && typeof current === 'object' && current.type === desired.type && current.enabled === true
+        && JSON.stringify(current.command || []) === JSON.stringify(desired.command)
+        && JSON.stringify(current.environment || {}) === JSON.stringify(desired.environment || {})
+      if (same) continue
+      config.mcp[name] = { ...(current && typeof current === 'object' ? current : {}), ...desired }
+      changed = true
+    }
+    if (Object.prototype.hasOwnProperty.call(config.mcp, 'blood-browser')) {
+      delete config.mcp['blood-browser']
+      changed = true
+    }
+    return changed
   }
 
   profileEnv() {
@@ -2255,6 +2268,7 @@ class OpenCodeKernelService {
     const cwd = normalizeRoot(input.cwd || input.workspace_root || input.roots?.[0] || this.home)
     body.location = { directory: cwd }
     if (input.title) body.title = String(input.title)
+    if (input.metadata !== undefined) body.metadata = input.metadata
     const config = input.agentConfig || {}
     if (config.model) {
       const ref = parseModelRef(config.model)
@@ -2263,7 +2277,7 @@ class OpenCodeKernelService {
         if (config.thinking) body.model.variant = String(config.thinking)
       }
     } else {
-      const chosen = await this.pickDefaultModel().catch(() => null)
+      const chosen = await this.pickDefaultModel(config.thinking).catch(() => null)
       if (chosen) body.model = chosen
     }
     if (config.plan_mode) body.agent = 'plan'
@@ -2288,19 +2302,31 @@ class OpenCodeKernelService {
     return true
   }
 
-  async pickDefaultModel() {
+  async pickDefaultModel(thinking = '') {
     const rows = await this.apiData('GET', '/api/model', { timeout: 12000 }).catch(() => [])
     const list = Array.isArray(rows) ? rows : []
+    const withVariant = row => {
+      if (!row?.modelID || !row?.providerID) return null
+      const out = { providerID: row.providerID, id: row.modelID }
+      const wanted = String(thinking || '')
+      if (wanted) {
+        const variants = (Array.isArray(row.variants) ? row.variants : []).map(item => String(typeof item === 'string' ? item : item?.id || '')).filter(Boolean)
+        if (variants.includes(wanted)) out.variant = wanted
+      }
+      return out
+    }
     try {
       const fallback = await this.apiData('GET', '/api/model/default', { timeout: 8000 })
       if (fallback?.modelID && fallback?.providerID && fallback.providerID !== 'opencode') {
-        return { providerID: fallback.providerID, id: fallback.modelID }
+        const row = list.find(model => model?.modelID === fallback.modelID && model?.providerID === fallback.providerID)
+        const chosen = withVariant(row || fallback)
+        if (chosen) return chosen
       }
     } catch { /* ignore */ }
     const preferred = list.find(model => model?.modelID && model?.providerID && model.providerID !== 'opencode' && model.enabled !== false)
-    if (preferred) return { providerID: preferred.providerID, id: preferred.modelID }
+    if (preferred) return withVariant(preferred)
     const first = list.find(model => model?.modelID && model?.providerID)
-    return first ? { providerID: first.providerID, id: first.modelID } : null
+    return first ? withVariant(first) : null
   }
 
   async applyAgentConfig(sessionId, config = {}) {
@@ -2346,7 +2372,9 @@ class OpenCodeKernelService {
   }
 
   async forkSession(sessionId, input = {}) {
-    const data = await this.apiData('POST', `/api/session/${encodeURIComponent(sessionId)}/fork`, { body: {}, timeout: 30000 })
+    const body = {}
+    if (input.before) body.before = String(input.before)
+    const data = await this.apiData('POST', `/api/session/${encodeURIComponent(sessionId)}/fork`, { body, timeout: 30000 })
     const mapped = this.mapSession(data)
     if (mapped?.id && input.title) {
       await this.request('PATCH', `/api/session/${encodeURIComponent(mapped.id)}`, { body: { title: String(input.title) } }).catch(() => {})
@@ -2687,7 +2715,18 @@ class OpenCodeKernelService {
     const messages = tail
       ? await this.fetchMessagesTail(target, Number.isInteger(limit) && limit > 0 ? Math.min(limit, 100) : 12)
       : await this.fetchMessages(target)
-    let turns = await this.convertMessagesToTurns(messages, { sessionId: target })
+    // 侧边聊天由 fork 继承主对话上下文供模型使用，但界面只展示 fork 之后产生的侧边问答。
+    const isSideTarget = target !== String(sessionId) || this.sideParents.has(target) || (options.agentId && options.agentId !== 'main')
+    let visibleMessages = messages
+    if (isSideTarget) {
+      const info = await this.getSession(target).catch(() => this.sessionCache.get(target) || null)
+      const meta = info?.metadata?.bongproject || {}
+      const inheritedBefore = Number(meta.inheritedBefore) || (info?.fork ? Number(info?.time?.created) || 0 : 0)
+      if (inheritedBefore > 0) {
+        visibleMessages = messages.filter(message => (Number(message?.time?.created) || 0) >= inheritedBefore)
+      }
+    }
+    let turns = await this.convertMessagesToTurns(visibleMessages, { sessionId: target })
     if (tail && turns.length && !(turns[0].items || []).some(item => item.type === 'user_message')) turns = turns.slice(1)
     if (!tail && Number.isInteger(options.beforeOrdinal)) {
       turns = turns.filter(turn => Number(turn.ordinal) < Number(options.beforeOrdinal))
@@ -2995,7 +3034,7 @@ class OpenCodeKernelService {
     const cwd = await this.sessionDirectory(target)
     if (body.text) await this.expandMentions(body.text, cwd, files)
     if (files.length) body.files = files
-    const delivery = input.steer ? 'steer' : 'queue'
+    const delivery = input.steer || this.sideParents.has(target) ? 'steer' : 'queue'
     body.delivery = delivery
     await this.switchModelForPrompt(target, input).catch(() => {})
     const data = await this.apiData('POST', `/api/session/${encodeURIComponent(target)}/prompt`, { body, timeout: 45000 })
@@ -3130,10 +3169,54 @@ class OpenCodeKernelService {
   async startSideChat(sessionId) {
     const parent = await this.getSession(sessionId).catch(() => null)
     const cwd = parent?.cwd || await this.sessionDirectory(sessionId)
+    const parentId = String(sessionId)
+    // 侧边聊天是主会话的旁支：优先 fork 主会话，继承它已有的历史消息和指令条目。
+    // 主会话还没有消息时 OpenCode 会拒绝 fork，回退成空白侧边会话。
+    let data = null
+    try {
+      data = await this.apiData('POST', `/api/session/${encodeURIComponent(parentId)}/fork`, { body: {}, timeout: 30000 })
+    } catch { data = null }
+    if (data?.id) {
+      const id = String(data.id)
+      const parentMeta = data.metadata && typeof data.metadata === 'object' ? data.metadata : {}
+      const metadata = {
+        ...parentMeta,
+        bongproject: {
+          ...(parentMeta.bongproject && typeof parentMeta.bongproject === 'object' ? parentMeta.bongproject : {}),
+          side: true,
+          parentSessionId: parentId,
+          inheritedBefore: Number(data.time?.created) || Date.now()
+        }
+      }
+      try {
+        // fork 会复制主会话的 metadata 和权限；改回只读规则并打上 side 标记（列表隐藏），不能设 parentID。
+        await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { metadata } })
+        await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { permissions: sideChatPermissions() } })
+        // OpenCode fork 会投递一个 steer 的 fork-notice 到 inbox 并自动恢复主会话未完成的旧任务；
+        // 若不清掉，第一条侧边提问只会排在 queue 里不投递（界面重开丢失、模型也收不到）。先中断并清空 inbox。
+        await this.request('POST', `/api/session/${encodeURIComponent(id)}/interrupt`, { query: { resume: 'false' } }).catch(() => null)
+        const inbox = await this.apiData('GET', `/api/session/${encodeURIComponent(id)}/inbox`).catch(() => [])
+        for (const item of Array.isArray(inbox) ? inbox : []) {
+          if (!item?.id) continue
+          await this.request('DELETE', `/api/session/${encodeURIComponent(id)}/inbox/${encodeURIComponent(String(item.id))}`).catch(() => {})
+        }
+        await this.request('POST', `/api/session/${encodeURIComponent(id)}/interrupt`, { query: { resume: 'false' } }).catch(() => null)
+      } catch {
+        await this.request('DELETE', `/api/session/${encodeURIComponent(id)}`).catch(() => {})
+        data = null
+      }
+      if (data) {
+        this.sideParents.set(id, parentId)
+        this.setPermissionMode(id, 'auto')
+        this.permissionSynced.add(id)
+        this.sessionCache.set(id, this.mapSession({ ...data, metadata }))
+        return { agent_id: id, session_id: id }
+      }
+    }
     // 侧边聊天用独立会话，不能设 parentID，否则 OpenCode 会把它当子代理并把结果注入主对话。
     const body = {
       location: { directory: cwd },
-      metadata: { bongproject: { side: true, parentSessionId: String(sessionId) } }
+      metadata: { bongproject: { side: true, parentSessionId: parentId } }
     }
     if (parent?.model) {
       const ref = parseModelRef(parent.model)
@@ -3144,12 +3227,12 @@ class OpenCodeKernelService {
     }
     // 侧边聊天只读：不继承主会话的权限模式，避免在旁支提问里修改项目文件。
     body.permissions = sideChatPermissions()
-    const data = await this.apiData('POST', '/api/session', { body, timeout: 30000 })
-    if (!data?.id) throw new OpenCodeApiError('OpenCode 没有返回侧边会话')
-    this.sideParents.set(String(data.id), String(sessionId))
-    this.setPermissionMode(String(data.id), 'auto')
-    this.permissionSynced.add(String(data.id))
-    return { agent_id: String(data.id), session_id: String(data.id) }
+    const created = await this.apiData('POST', '/api/session', { body, timeout: 30000 })
+    if (!created?.id) throw new OpenCodeApiError('OpenCode 没有返回侧边会话')
+    this.sideParents.set(String(created.id), parentId)
+    this.setPermissionMode(String(created.id), 'auto')
+    this.permissionSynced.add(String(created.id))
+    return { agent_id: String(created.id), session_id: String(created.id) }
   }
 
   async startLearningSession(input = {}) {

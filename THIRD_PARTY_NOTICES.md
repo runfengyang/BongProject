@@ -87,3 +87,100 @@ walk, per-folder view memory, and folder watch batching under `electron/shared/a
 
 Upstream project: https://github.com/Koimsurai/Arke
 License: AGPL-3.0
+
+## TeXCraft
+
+The LaTeX workspace tab embeds TeXCraft's web build (`0.40.2`, WASM) under
+`vendor/texcraft-web`, fetched from the upstream GitHub release by
+`scripts/fetch-texcraft.mjs` and packaged as the `texcraft-web` resource.
+The bundled build is **modified**: Simplified Chinese interface catalog
+(`i18n/zh.tsv`), host font injection, the inline AI edit box and its context
+menu entry, an Overleaf rail button, and the removal of the Accounts settings
+page. The modified build is distributed under the Apache License 2.0 (or MIT),
+with the upstream `LICENSE-APACHE`, `LICENSE-MIT` and `NOTICE` files shipped
+alongside it in `vendor/texcraft-web/`.
+
+Upstream project: https://github.com/skadge/texcraft
+License: Apache-2.0 OR MIT (see `vendor/texcraft-web/NOTICE` for bundled
+third-party components such as retex, craft-libs, Lucide icons, Harper, etc.)
+Bundled version: 0.40.2 (web build, modified)
+
+## Papilot
+
+The LaTeX workspace's build and Overleaf backend uses an unmodified copy of
+the Papilot npm package (`papilot@0.18.0`) under `vendor/papilot`, installed
+by `scripts/fetch-papilot.mjs` and packaged as the `papilot` resource.
+Its local server, review/build engine and bundled assets are redistributed
+under the MIT License.
+
+Upstream project: https://github.com/PapilotAI/papilot
+License: MIT
+Bundled version: 0.18.0
+
+```
+MIT License
+
+Copyright (c) 2026 Cui Chen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## PaperDeck (portal readers)
+
+`electron/services/submission-portals.js` adapts the page-context readers for
+OpenReview, IEEE Research Exchange, Springer Nature and Elsevier from
+[PaperDeck](https://github.com/elianafang/PaperDeck). Only the portal-reading
+scripts are reused; submission records stay in BongProject's own database.
+
+Upstream project: https://github.com/elianafang/PaperDeck
+License: MIT
+
+```
+MIT License
+
+Copyright (c) PaperDeck contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## magic-scraper
+
+Magic Scraper (`magic-scraper-v3`) is mounted as a local MCP server for AI sessions
+(`magic-scraper-mcp --compact`). It is installed into the local virtual environment
+`<userData>/magic-scraper-venv` on demand rather than bundled into the app archive.
+Its Python runtime dependencies keep their own licenses.
+
+Upstream project: https://github.com/Abomination81/magic-scraper
+License: MIT

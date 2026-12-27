@@ -1,7 +1,7 @@
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { SpreadsheetEditor } from 'xlsx-vue-viewer'
-import { bytesFromBase64, cleanFileError, useOfficeStorage } from '../../composables/useOfficeFile'
+import { XLSX_COMPACT_CSS, applyEditorChrome, bytesFromBase64, cleanFileError, useOfficeStorage } from '../../composables/useOfficeFile'
 
 const props = defineProps({
   data: { type: String, required: true },
@@ -12,15 +12,29 @@ const props = defineProps({
   fileKey: { type: String, default: '' }
 })
 
+const root = ref(null)
+const editor = ref(null)
 const loading = ref(true)
 const error = ref('')
 const content = computed(() => bytesFromBase64(props.data))
 const storage = useOfficeStorage(props.projectId, props.file, props.name, { paneKey: props.paneKey, fileKey: props.fileKey })
 const editorKey = computed(() => `${props.data.length}:${props.data.slice(0, 48)}:${props.data.slice(-48)}`)
-watch(() => props.data, () => { loading.value = true; error.value = '' })
+let stopChrome = null
+
+function syncChrome() {
+  stopChrome?.()
+  stopChrome = applyEditorChrome(() => editor.value?.element || root.value?.querySelector('xlsx-editor'), 'xlsx', XLSX_COMPACT_CSS)
+}
+watch(() => props.data, () => { loading.value = true; error.value = ''; syncChrome() })
+onMounted(() => syncChrome())
+onBeforeUnmount(() => {
+  stopChrome?.()
+  stopChrome = null
+})
 
 function onReady() {
   loading.value = false
+  syncChrome()
 }
 function onError(failure) {
   error.value = cleanFileError(failure)
@@ -29,8 +43,9 @@ function onError(failure) {
 </script>
 
 <template>
-  <div class="wb-office">
+  <div ref="root" class="wb-office">
     <SpreadsheetEditor
+      ref="editor"
       :key="editorKey"
       class="wb-office-editor"
       :bytes="content"

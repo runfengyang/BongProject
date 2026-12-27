@@ -1,9 +1,13 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import ProjectMarkdownEditor from '../components/ProjectMarkdownEditor.vue'
 import ProjectDialog from '../components/ProjectDialog.vue'
 import ProjectActivityHeatmap from '../components/ProjectActivityHeatmap.vue'
+
+// package.json 的 submissionTracking 由 vite.config.js 在构建时注入；为 false 时投稿进展组件整个不打包。
+const SUBMISSION_TRACKING = import.meta.env.VITE_BONGPROJECT_SUBMISSION_TRACKING === '1'
+const SubmissionCard = SUBMISSION_TRACKING ? defineAsyncComponent(() => import('../components/SubmissionCard.vue')) : null
 import { renderMarkdown } from '../utils/markdown'
 import { dateTime, errorMessage } from '../stores/project-store'
 import { formatTokens } from '../utils/token-usage.mjs'
@@ -23,6 +27,7 @@ const SECTIONS = [
   { id: 'detail-description', label: '项目描述' },
   { id: 'detail-overview', label: '项目概况' },
   { id: 'detail-progress', label: '项目进展' },
+  ...(SUBMISSION_TRACKING ? [{ id: 'detail-submissions', label: '投稿进展' }] : []),
   { id: 'detail-activity', label: 'Token 用量' }
 ]
 const activeSection = ref(SECTIONS[0].id)
@@ -179,6 +184,11 @@ function onSaved(project) { emit('updated', project) }
           <p v-else class="bp-empty-text">暂无内容</p>
         </section>
 
+        <section v-if="SUBMISSION_TRACKING" id="detail-submissions" class="bp-detail-sec">
+          <div class="bp-detail-sec-h"><h2>投稿进展</h2></div>
+          <SubmissionCard variant="detail" :project-id="project.id" :projects="[project]" />
+        </section>
+
         <section id="detail-activity" class="bp-detail-sec">
           <div class="bp-detail-sec-h"><h2>Token 用量</h2><span class="bp-token-sec-note">近半年 · 数据截至今天</span></div>
           <div class="bp-token-board">
@@ -195,14 +205,16 @@ function onSaved(project) { emit('updated', project) }
                   <div><dt>活跃</dt><dd>{{ tokenStats ? `${tokenStats.activeDays} 天` : '—' }}</dd></div>
                 </dl>
               </div>
-              <div class="bp-token-models-head"><b>模型分布</b><span>近 30 天 · 按 token 占比</span></div>
-              <div class="bp-token-bar">
-                <i v-for="model in legendModels" :key="model.full" :style="{ width: `${model.share}%`, background: model.color }"></i>
+              <div class="bp-token-models-group">
+                <div class="bp-token-models-head"><b>模型分布</b><span>近 30 天 · 按 token 占比</span></div>
+                <div class="bp-token-bar">
+                  <i v-for="model in legendModels" :key="model.full" :style="{ width: `${model.share}%`, background: model.color }"></i>
+                </div>
+                <div class="bp-token-legend">
+                  <div v-for="model in legendModels" :key="model.full"><i :style="{ background: model.color }"></i>{{ model.name }}<em>{{ model.share }}%</em></div>
+                </div>
+                <p v-if="!tokenModels.length" class="bp-token-muted">暂无模型分布</p>
               </div>
-              <div class="bp-token-legend">
-                <div v-for="model in legendModels" :key="model.full"><i :style="{ background: model.color }"></i>{{ model.name }}<em>{{ model.share }}%</em></div>
-              </div>
-              <p v-if="!tokenModels.length" class="bp-token-muted">暂无模型分布</p>
             </div>
           </div>
         </section>
@@ -213,3 +225,49 @@ function onSaved(project) { emit('updated', project) }
     <ProjectDialog ref="dialog" @saved="onSaved" />
   </div>
 </template>
+
+<style scoped>
+/* 4 倍数间距体系：页边距 24 · 卡片/组间距与内边距 16 · 标题与说明 8 · 图标与文字 4；间距统一由 gap 控制。 */
+.bp-detail-notebook { grid-template-columns: 200px minmax(0, 1fr); }
+.bp-detail-outline { display: flex; flex-direction: column; gap: 24px; padding: 24px 16px; }
+.bp-detail-toc { gap: 4px; }
+.bp-detail-toc button { height: 32px; margin: 0; padding: 0 8px; border-radius: 8px; gap: 8px; line-height: 20px; }
+.bp-detail-mini { display: flex; flex-direction: column; gap: 8px; margin: 0; padding-top: 16px; }
+.bp-detail-mini h4 { margin: 0; }
+.bp-detail-mini dl { gap: 4px; margin: 0; }
+.bp-detail-mini dl > div { gap: 8px; padding: 0; line-height: 20px; }
+.bp-detail-doc { display: flex; flex-direction: column; gap: 16px; padding: 24px; }
+.bp-detail-doc > * { margin: 0; }
+.bp-detail-doc-head { display: flex; flex-direction: column; gap: 8px; padding: 0; }
+.bp-detail-doc-bar { gap: 16px; }
+.bp-detail-doc-head h1 { font-size: 20px; line-height: 24px; }
+.bp-detail-chips { gap: 8px; margin: 0; }
+.bp-detail-chip { height: 24px; padding: 0 8px; border-radius: 999px; gap: 4px; }
+.bp-detail-hero-actions { gap: 8px; margin-left: 0; }
+.bp-detail-sec { display: flex; flex-direction: column; gap: 16px; padding: 16px; border-radius: 12px; }
+.bp-detail-sec:first-of-type { border-top: 1px solid var(--bm-border-subtle); }
+.bp-detail-sec + .bp-detail-sec { margin-top: 0; }
+.bp-detail-sec-h { justify-content: space-between; gap: 8px; margin: 0; padding: 0; border: 0; background: transparent; }
+.bp-detail-sec-h h2 { font: 600 15px/20px var(--bm-font-ui); }
+.bp-detail-sec-h .bp-detail-actions { margin-left: 0; gap: 8px; }
+.bp-detail-sec-h .bp-detail-actions .bm-btn { min-height: 24px; height: 24px; padding: 0 8px; border-radius: 999px; }
+.bp-detail-sec > p { line-height: 1.6; }
+.bp-token-board { gap: 16px; }
+.bp-token-col { display: flex; flex-direction: column; gap: 8px; }
+.bp-token-eyebrow { gap: 4px; margin-bottom: 0; }
+.bp-token-summary { display: flex; flex-direction: column; gap: 16px; padding-top: 0; }
+.bp-token-total-row { gap: 16px; padding-bottom: 0; border-bottom: 0; }
+.bp-token-total { gap: 8px; }
+.bp-token-total strong { font-size: 28px; line-height: 32px; }
+.bp-token-quick { gap: 16px; }
+.bp-token-quick div { gap: 4px; }
+.bp-token-models-group { display: flex; flex-direction: column; gap: 8px; }
+.bp-token-models-head { margin: 0; gap: 8px; }
+.bp-token-legend { gap: 4px 16px; margin-top: 0; }
+.bp-token-legend div { gap: 4px; }
+.bp-token-muted { margin: 0; }
+@container detail-view (max-width: 760px) {
+  .bp-detail-outline { padding: 16px; }
+  .bp-detail-doc { padding: 16px; }
+}
+</style>

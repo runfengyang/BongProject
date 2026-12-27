@@ -325,15 +325,18 @@ function windowLabel(kind) {
 }
 
 function kimiWindowKind(minutes) {
-  return minutes !== null && minutes <= 6 * 60 ? 'session' : 'weekly'
+  if (minutes === null) return 'weekly'
+  if (minutes <= 6 * 60) return 'session'
+  if (minutes >= 28 * 24 * 60) return 'billing'
+  return 'weekly'
 }
 
-function pushWindow(windows, seen, kind, usedPercent, resetsAt) {
+function pushWindow(windows, seen, kind, usedPercent, resetsAt, label) {
   if (seen.has(kind) || usedPercent === null) return
   seen.add(kind)
   windows.push({
     kind,
-    label: windowLabel(kind),
+    label: label || windowLabel(kind),
     usedPercent,
     remainingPercent: clampPercent(100 - usedPercent),
     resetsAt: resetsAt || null
@@ -344,12 +347,17 @@ function parseKimiUsage(raw) {
   const body = raw?.data && typeof raw.data === 'object' ? raw.data : raw
   const windows = []
   const seen = new Set()
+  const pools = body?.usages
+  // 新版 Kimi Code 接口用 usages 池汇报额度（5 小时窗口 + 月总额度，旧账号可能还有 limit_7d）；
+  // 顶层 usage 是已取消的周额度遗留字段（常驻 100/100），有池时不再读它。
+  const hasPools = Boolean(pools && ['limit_5h', 'limit_7d', 'limit_month_total', 'limit_month_code'].some(key => pools[key] && typeof pools[key] === 'object'))
 
   const usage = body?.usage
-  if (usage && typeof usage === 'object') {
+  if (!hasPools && usage && typeof usage === 'object') {
     const name = pickString(usage, ['name', 'label', 'title'])
-    const kind = /(hour|小时|時間|시간)/i.test(name) ? 'session' : 'weekly'
-    pushWindow(windows, seen, kind, usedPercentFromDetail(usage), toIso(pickRaw(usage, DETAIL_RESET_KEYS)))
+    const monthly = /(month|月)/i.test(name)
+    const kind = monthly ? 'billing' : /(hour|小时|時間|시간)/i.test(name) ? 'session' : 'weekly'
+    pushWindow(windows, seen, kind, usedPercentFromDetail(usage), toIso(pickRaw(usage, DETAIL_RESET_KEYS)), monthly ? 'Monthly' : undefined)
   }
 
   for (const entry of firstArray(body, LIMIT_ARRAY_KEYS)) {
@@ -368,12 +376,15 @@ function parseKimiUsage(raw) {
     )
   }
 
-  const pools = body?.usages
-  for (const [key, kind] of [['limit_5h', 'session'], ['limit_7d', 'weekly']]) {
+  for (const [key, kind, label] of [
+    ['limit_5h', 'session', ''],
+    ['limit_7d', 'weekly', ''],
+    ['limit_month_total', 'billing', 'Monthly']
+  ]) {
     const pool = pools?.[key]
     const ratio = numberOrNull(pool?.used_ratio ?? pool?.usedRatio)
     if (ratio === null || ratio < 0) continue
-    pushWindow(windows, seen, kind, clampPercent(ratio * 100), toIso(pool.reset_time ?? pool.resetTime))
+    pushWindow(windows, seen, kind, clampPercent(ratio * 100), toIso(pool.reset_time ?? pool.resetTime), label)
   }
 
   return windows.sort((a, b) => (a.kind === 'session' ? -1 : 1) - (b.kind === 'session' ? -1 : 1))
@@ -642,9 +653,11 @@ function displayWindows(row) {
       ?? (numberOrNull(window.usedPercent) !== null ? 100 - numberOrNull(window.usedPercent) : null)
     if (remaining === null) continue
     const kind = String(window.kind || '')
+    // billing 类窗口（Kimi 月度额度 / 各类 credits）优先用供应商给的名字，避免一律显示成 Balance
+    const label = window.label && (window.additional || kind === 'billing') ? String(window.label) : windowLabel(kind)
     windows.push({
       kind,
-      label: window.additional && window.label ? String(window.label) : windowLabel(kind),
+      label,
       remainingPercent: clampPercent(remaining),
       resetsAt: window.resetsAt || null
     })
@@ -844,5 +857,6 @@ module.exports = {
   attachThirdPartySpend,
   attachSpendHistory,
   spendWindow,
-  sub2apiSpendFromTrend
+  sub2apiSpendFromTrend,
+  displayWindows
 }

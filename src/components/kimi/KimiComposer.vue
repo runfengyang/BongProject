@@ -9,7 +9,9 @@ import KimiContextDialog from './KimiContextDialog.vue'
 import KimiSlashMenu from './KimiSlashMenu.vue'
 import KimiMentionMenu from './KimiMentionMenu.vue'
 import KimiCommentChip from './KimiCommentChip.vue'
+import KimiTextBlockChip from './KimiTextBlockChip.vue'
 import { formatCommentMessage } from '../../utils/chat-comment.mjs'
+import { blockStats, formatCharCount, makePasteBlock, makeQuoteBlock, normalizeBlockText, shouldCollapsePaste } from '../../utils/paste-block.mjs'
 import { extractSkillInvocation, replaceSlashToken, slashTokenAt } from '../../utils/slash-skill.mjs'
 
 const props = defineProps({
@@ -27,6 +29,11 @@ const store = useKimiLiveStore()
 const draftKernel = computed(() => store.kernelSource)
 const text = ref('')
 const commentQuote = ref('')
+const textBlocks = ref([])
+const openBlockId = ref('')
+const blockCopied = ref(false)
+let textBlockSeq = 0
+let blockCopiedTimer = null
 const sending = ref(false)
 const uploading = ref(0)
 const localError = ref('')
@@ -80,7 +87,7 @@ watch(() => [store.busy, store.streaming, store.messages.length], () => { clearT
 
 const connected = computed(() => Boolean(store.status?.authenticated))
 const kernelLabel = computed(() => {
-  if (!props.draftMode && props.session?.source === 'opencode') return 'OpenCode'
+  if (!props.draftMode && props.session?.source === 'opencode') return 'AI'
   if (!props.draftMode && props.session?.source === 'kimi') return 'Kimi'
   return store.kernelLabel || 'Kimi'
 })
@@ -461,7 +468,7 @@ const {
   onCancel: clearDictation
 })
 const voiceClock = computed(() => `${Math.floor(voiceElapsed.value / 60)}:${String(voiceElapsed.value % 60).padStart(2, '0')}`)
-const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (commentQuote.value ? Boolean(text.value.trim()) : (Boolean(text.value.trim()) || attachments.value.length > 0)) && !sending.value && uploading.value === 0)
+const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (commentQuote.value ? Boolean(text.value.trim()) : (Boolean(text.value.trim()) || textBlocks.value.length > 0 || attachments.value.length > 0)) && !sending.value && uploading.value === 0)
 const voicePercent = computed(() => voiceProgress.value.total
   ? Math.max(1, Math.round((voiceProgress.value.received / voiceProgress.value.total) * 100))
   : 0)
@@ -565,6 +572,64 @@ function appendComment(value) {
   nextTick(() => { resize(); focus() })
 }
 
+const activeBlock = computed(() => textBlocks.value.find(item => item.id === openBlockId.value) || null)
+const activeBlockStats = computed(() => blockStats(activeBlock.value?.content || ''))
+const activeBlockCharsLabel = computed(() => formatCharCount(activeBlockStats.value.chars))
+
+function addPasteBlock(raw) {
+  const block = makePasteBlock(raw)
+  if (!block.content.trim()) return false
+  textBlocks.value = [...textBlocks.value, { ...block, id: `tb-${Date.now()}-${++textBlockSeq}` }]
+  scheduleSave()
+  nextTick(() => { resize(); focus() })
+  return true
+}
+
+function appendQuote(input = {}) {
+  const block = makeQuoteBlock(input)
+  if (!block.content.trim()) return
+  textBlocks.value = [...textBlocks.value, { ...block, id: `tb-${Date.now()}-${++textBlockSeq}` }]
+  menu.value = ''
+  scheduleSave()
+  nextTick(() => { resize(); focus() })
+}
+
+function removeTextBlock(id) {
+  textBlocks.value = textBlocks.value.filter(item => item.id !== id)
+  if (openBlockId.value === id) openBlockId.value = ''
+  scheduleSave()
+}
+
+function onBlockModalKeydown(event) {
+  if (event.key === 'Escape' && openBlockId.value) {
+    event.preventDefault()
+    openBlockId.value = ''
+  }
+}
+
+watch(openBlockId, value => {
+  if (blockCopiedTimer) { clearTimeout(blockCopiedTimer); blockCopiedTimer = null }
+  blockCopied.value = false
+  if (value) window.addEventListener('keydown', onBlockModalKeydown, true)
+  else window.removeEventListener('keydown', onBlockModalKeydown, true)
+})
+
+function openTextBlock(id) {
+  openBlockId.value = id
+}
+
+async function copyActiveBlock() {
+  const value = activeBlock.value?.content || ''
+  if (!value) return
+  try {
+    if (window.electronAPI?.writeClipboardText) await window.electronAPI.writeClipboardText(value)
+    else await navigator.clipboard.writeText(value)
+    blockCopied.value = true
+    if (blockCopiedTimer) clearTimeout(blockCopiedTimer)
+    blockCopiedTimer = setTimeout(() => { blockCopiedTimer = null; blockCopied.value = false }, 1800)
+  } catch { /* 剪贴板不可用时忽略 */ }
+}
+
 // Undo in Kimi Code puts the withdrawn message back into the composer so it can
 // be edited and sent again.
 function restoreText(value) {
@@ -581,7 +646,7 @@ function restoreText(value) {
   })
 }
 
-defineExpose({ appendMention, appendText, appendComment, restoreText, focus, flushDraft: () => saveDraftSnapshot(true) })
+defineExpose({ appendMention, appendText, appendQuote, appendComment, restoreText, focus, flushDraft: () => saveDraftSnapshot(true) })
 function toggleContext() {
   menu.value = ''
   contextOpen.value = !contextOpen.value
@@ -688,22 +753,28 @@ async function submit(options = {}) {
   try {
     const original = text.value.trim()
     const comment = commentQuote.value
-    if (comment && !original) return
-    if (!original && !attachments.value.length) return
+    const sentBlocks = [...textBlocks.value]
+    if (comment && !original && !sentBlocks.length) return
+    if (!original && !sentBlocks.length && !attachments.value.length) return
     localError.value = ''
-    const command = !comment && /^\/(plan|model|permission|compact|fork|undo)\s*$/.exec(original)
+    const command = !comment && !sentBlocks.length && /^\/(plan|model|permission|compact|fork|undo)\s*$/.exec(original)
     if (command) { await runCommand(command[1]); return }
-    const invocation = comment ? null : extractSkillInvocation(original, store.skills || [])
+    const invocation = comment || sentBlocks.length ? null : extractSkillInvocation(original, store.skills || [])
     const skill = invocation
       ? {
           name: invocation.skill.name,
           args: `${original.slice(0, invocation.start)}${original.slice(invocation.end)}`.trim() ? original : ''
         }
       : null
-    const submission = comment ? formatCommentMessage(comment, original) : (invocation ? invocation.text : original)
+    // 折叠的长文本/PDF 引用在发送时按完整内容拼回 prompt（引用块自带 > 与出处），输入框里始终只显示缩略胶囊。
+    const blocksPrompt = sentBlocks.map(block => block.promptText || block.content).filter(Boolean).join('\n\n')
+    const composed = [blocksPrompt, original].filter(Boolean).join('\n\n')
+    const submission = comment ? formatCommentMessage(comment, composed) : (invocation ? invocation.text : composed)
     const steer = isBusy.value && canSteer.value && !options.queue
     clearTimeout(saveTimer)
     text.value = ''
+    textBlocks.value = []
+    openBlockId.value = ''
     historyIndex.value = -1
     store.dropDraft(draftStorageKey.value)
     nextTick(resize)
@@ -715,6 +786,7 @@ async function submit(options = {}) {
       focus()
     } catch (failure) {
       if (!text.value.trim()) text.value = original
+      if (!textBlocks.value.length) textBlocks.value = sentBlocks
       localError.value = errorMessage(failure)
       emit('error', localError.value, failure)
       nextTick(() => { resize(); focus() })
@@ -902,9 +974,16 @@ function mentionAttachment(item) {
 
 function onPaste(event) {
   const files = [...(event.clipboardData?.files || [])]
-  if (!files.length) return
-  event.preventDefault()
-  addFiles(files)
+  if (files.length) {
+    event.preventDefault()
+    addFiles(files)
+    return
+  }
+  const plain = event.clipboardData?.getData('text/plain') || ''
+  if (plain && shouldCollapsePaste(plain)) {
+    event.preventDefault()
+    addPasteBlock(plain)
+  }
 }
 
 async function onDrop(event) {
@@ -1067,6 +1146,7 @@ async function runComposerAction(action) {
     let value = ''
     try { value = await (window.electronAPI?.readClipboardText?.() || Promise.resolve('')) } catch { value = '' }
     if (value) {
+      if (shouldCollapsePaste(value)) { addPasteBlock(value); return }
       element.focus()
       document.execCommand('insertText', false, value)
     }
@@ -1104,6 +1184,7 @@ function saveDraftSnapshot(force = false, owner = activeDraft || draftOwnerNow()
   const payload = {
     text: text.value,
     comment: commentQuote.value,
+    textBlocks: textBlocks.value.map(item => ({ ...item })),
     scope: ownerScope,
     kernel: ownerKernel,
     attachments: attachments.value.map(item => ({ fileId: item.fileId, name: item.name, mediaType: item.mediaType, size: item.size, kind: item.kind })),
@@ -1126,6 +1207,8 @@ function loadDraftSnapshot() {
   if (saved?.kernel && saved.kernel !== draftKernel.value) saved = null
   text.value = saved?.scope === scope.value ? String(saved.text || '') : ''
   commentQuote.value = saved?.scope === scope.value ? String(saved.comment || '') : ''
+  textBlocks.value = saved?.scope === scope.value && Array.isArray(saved.textBlocks) ? saved.textBlocks.map(item => ({ ...item })) : []
+  openBlockId.value = ''
   if (saved?.scope === scope.value) {
     store.attachments = Array.isArray(saved.attachments) ? saved.attachments.map(item => ({ ...item })) : []
     if (props.draftMode) {
@@ -1147,6 +1230,7 @@ function loadDraftSnapshot() {
 
 watch(text, () => { resize(); updateSlash(); updateMention(); scheduleSave() })
 watch(commentQuote, () => { updateSlash(); scheduleSave() })
+watch(textBlocks, () => { resize(); scheduleSave() }, { deep: true })
 watch(bgTasks, list => {
   if (!list.length && showTasks.value) {
     showTasks.value = false
@@ -1186,6 +1270,8 @@ onBeforeUnmount(() => {
   if (contextSummaryTimer) clearTimeout(contextSummaryTimer)
   clearTimeout(noticeTimer)
   clearTimeout(localErrorTimer)
+  if (blockCopiedTimer) clearTimeout(blockCopiedTimer)
+  window.removeEventListener('keydown', onBlockModalKeydown, true)
   stopTaskClock()
   if (openTaskId.value) store.unwatchTask(openTaskId.value)
   document.removeEventListener('pointerdown', closeMenus)
@@ -1265,6 +1351,9 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="commentQuote" class="bp-kimi-comments">
       <KimiCommentChip :quote="commentQuote" :comment="text" removable @remove="commentQuote = ''" />
+    </div>
+    <div v-if="textBlocks.length" class="bp-kimi-text-blocks">
+      <KimiTextBlockChip v-for="block in textBlocks" :key="block.id" :block="block" @open="openTextBlock(block.id)" @remove="removeTextBlock(block.id)" />
     </div>
     <div v-if="attachments.length" class="bp-kimi-attachments">
       <template v-for="(item, index) in attachments" :key="`${item.fileId}-${index}`">
@@ -1436,6 +1525,33 @@ onBeforeUnmount(() => {
         </template>
       </div>
     </div>
+    <Teleport to="body">
+      <div v-if="activeBlock" class="bp-paste-modal-mask" @click.self="openBlockId = ''" @keydown.esc.stop="openBlockId = ''">
+        <div class="bp-paste-modal" role="dialog" aria-modal="true" :aria-label="activeBlock.title || '粘贴的文本'">
+          <div class="bp-paste-modal-head">
+            <div class="bp-paste-modal-titles">
+              <h3>{{ activeBlock.title || '粘贴的文本' }}</h3>
+              <p>
+                <span>{{ activeBlockStats.lines }} 行 · {{ activeBlockCharsLabel }} 个字符</span>
+                <span v-if="activeBlock.originLabel" class="bp-paste-modal-origin"> · {{ activeBlock.originLabel }}</span>
+              </p>
+            </div>
+            <button type="button" class="bp-paste-modal-x" aria-label="关闭" title="关闭" @click="openBlockId = ''">×</button>
+          </div>
+          <div class="bp-paste-modal-body">{{ activeBlock.content }}</div>
+          <div class="bp-paste-modal-foot">
+            <button type="button" class="bp-paste-modal-copy" @click="copyActiveBlock">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="11" height="11" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>
+              <span>{{ blockCopied ? '已复制' : '复制' }}</span>
+            </button>
+            <button type="button" class="bp-paste-modal-close" @click="openBlockId = ''">
+              <span class="bp-paste-modal-close-x">×</span>
+              <span>关闭</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -1621,4 +1737,22 @@ onBeforeUnmount(() => {
 .bp-kimi-mode-row.is-danger .bp-kimi-mode-name { color: var(--bm-accent-red); }
 .bp-kimi-mode-row.is-danger .bp-kimi-mode-hint { color: color-mix(in srgb, var(--bm-accent-red) 62%, var(--bm-text-muted)); }
 .bp-kimi-mode-check { color: var(--bm-text-primary); font-size: 12px; line-height: 20px; text-align: center; }
+
+.bp-kimi-text-blocks { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0 6px; }
+.bp-paste-modal-mask { position: fixed; inset: 0; z-index: 1300; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgb(0 0 0 / .32); }
+.bp-paste-modal { display: flex; flex-direction: column; width: min(640px, 100%); max-height: min(80vh, 780px); padding: 22px 24px 20px; border-radius: 16px; background: var(--bm-bg-card); color: var(--bm-text-primary); box-shadow: 0 24px 64px rgb(0 0 0 / .28); font-family: var(--bm-font-ui); }
+.bp-paste-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.bp-paste-modal-titles h3 { margin: 0; font: 650 17px/1.35 var(--bm-font-ui); }
+.bp-paste-modal-titles p { margin: 5px 0 0; color: var(--bm-text-tertiary, var(--bm-text-muted)); font: 400 13px/1.45 var(--bm-font-ui); }
+.bp-paste-modal-origin { overflow-wrap: anywhere; }
+.bp-paste-modal-x { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-secondary); font-size: 20px; line-height: 1; cursor: pointer; }
+.bp-paste-modal-x:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.bp-paste-modal-body { flex: 1; min-height: 180px; margin-top: 16px; padding: 14px 16px; overflow: auto; border: 1px solid color-mix(in srgb, var(--bm-accent-blue) 45%, var(--bm-border-default)); border-radius: 10px; background: var(--bm-bg-card); font: 400 13.5px/1.75 var(--bm-font-ui); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.bp-paste-modal-foot { display: flex; align-items: center; justify-content: flex-end; gap: 14px; margin-top: 16px; }
+.bp-paste-modal-copy { display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 10px; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-primary); font: 500 13px/1 var(--bm-font-ui); cursor: pointer; }
+.bp-paste-modal-copy:hover { background: var(--bm-bg-hover); }
+.bp-paste-modal-copy svg { width: 15px; height: 15px; }
+.bp-paste-modal-close { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 18px; border: 0; border-radius: 9px; background: #1f1e1c; color: #fff; font: 500 13.5px/1 var(--bm-font-ui); cursor: pointer; }
+.bp-paste-modal-close:hover { background: #353330; }
+.bp-paste-modal-close-x { font-size: 16px; line-height: 1; }
 </style>

@@ -1,7 +1,7 @@
 <template>
-  <div class="notepad-view">
+  <div ref="rootRef" class="notepad-view">
     <!-- Two-column layout like Apple Notes -->
-    <div class="notepad-container" :class="{ 'is-sidebar-collapsed': sidebarCollapsed }">
+    <div class="notepad-container" :class="{ 'is-sidebar-collapsed': sidebarCollapsed, 'is-list-motion-muted': listMotionMuted }">
       <!-- Left Sidebar - Note List -->
       <div
         class="notepad-sidebar"
@@ -166,6 +166,10 @@
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2.2"/><path d="M12 5v14"/></svg></i>
             <span>在分身打开</span>
           </button>
+          <button v-if="menuTargetNotes.length === 1" type="button" class="context-menu-item" :disabled="exportingPdf" @click="exportContextNoteToPdf">
+            <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M12 12v5m0 0 2-2m-2 2-2-2"/></svg></i>
+            <span>导出为 PDF</span>
+          </button>
           <div v-if="menuTargetNotes.length === 1" class="context-menu-divider" role="separator"></div>
           <button type="button" class="context-menu-item" @click="toggleContextNotePin">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 4 8 0-1 6 3 3v2H6v-2l3-3Z"/><path d="M12 15v5"/></svg></i>
@@ -289,6 +293,16 @@
               </div>
 
               <div class="toolbar-spacer"></div>
+
+              <button
+                class="toolbar-btn pdf-export-btn"
+                :disabled="exportingPdf"
+                @click="exportCurrentNoteToPdf"
+                :title="exportingPdf ? '正在导出 PDF…' : '导出为 PDF'"
+                aria-label="导出为 PDF"
+              >
+                <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M12 12v5m0 0 2-2m-2 2-2-2"/></svg></i>
+              </button>
 
               <button
                 class="toolbar-btn archive-btn"
@@ -501,6 +515,9 @@
         </template>
       </div>
     </div>
+    <transition name="note-toast-fade">
+      <div v-if="toastMessage" class="note-toast" role="status">{{ toastMessage }}</div>
+    </transition>
         <!-- Category Manager Modal -->
         <Teleport to="body">
         <transition name="category-modal-motion">
@@ -547,7 +564,7 @@ import { ref, computed, inject, onMounted, onBeforeUnmount, onUnmounted, watch, 
 import { useSlidingThumb } from '../composables/useSlidingThumb'
 import { useUndoStore } from '../stores/undo-store'
 import { errorMessage } from '../stores/project-store'
-import { extractPreview } from '../utils/markdown.js'
+import { extractPreview, renderMarkdown } from '../utils/markdown.js'
 import { applyMarkdownCommandToValue } from '../composables/useMarkdownCommands.js'
 import MarkdownTextareaEditor from '../components/MarkdownTextareaEditor.vue'
 import MarkdownPreviewPane from '../components/MarkdownPreviewPane.vue'
@@ -588,6 +605,48 @@ async function shareNoteToNative() {
     notice.value = errorMessage(failure)
   }
 }
+const exportingPdf = ref(false)
+const toastMessage = ref('')
+let toastTimer = null
+function showToast(message) {
+  toastMessage.value = message
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => { toastMessage.value = '' }, 2800)
+}
+function currentNoteDraft(note) {
+  if (!note) return null
+  const active = selectedNote.value?.id === note.id
+  return {
+    title: (active ? editTitle.value : note.title) || '无标题便签',
+    content: String((active ? editContent.value : note.content) || '')
+  }
+}
+async function exportNoteToPdf(note) {
+  if (!note || exportingPdf.value) return
+  exportingPdf.value = true
+  try {
+    if (selectedNote.value?.id === note.id) await flushPendingSave()
+    const draft = currentNoteDraft(note)
+    if (!draft) return
+    const html = renderMarkdown(draft.content, imageBaseDir.value)
+    const result = await api.exportNoteToPdf(props.projectId, { title: draft.title, html })
+    if (result?.cancelled) return
+    if (!result?.success) throw new Error(result?.error || '导出 PDF 失败')
+    showToast(`PDF 已导出：${result.filePath}`)
+  } catch (failure) {
+    notice.value = errorMessage(failure)
+  } finally {
+    exportingPdf.value = false
+  }
+}
+function exportCurrentNoteToPdf() {
+  if (selectedNote.value) exportNoteToPdf(selectedNote.value)
+}
+function exportContextNoteToPdf() {
+  const note = getContextNote()
+  closeNoteContextMenu()
+  if (note) exportNoteToPdf(note)
+}
 const loading = ref(true)
 const notice = ref('')
 const conflict = ref(null)
@@ -608,6 +667,7 @@ function toggleSidebarCollapsed() {
   } catch { /* storage can be disabled */ }
   nextTick(() => updateNoteIndicator())
 }
+const rootRef = ref(null)
 const listRef = ref(null)
 const indicatorRef = ref(null)
 const searchQuery = ref('')
@@ -634,6 +694,21 @@ function releaseListMotion() {
     listMotionMuted.value = false
     listMotionTimer = null
   }, 380)
+}
+// 便签界面被 v-show 隐藏再显示时，指示条、分段滑块与图标动画会从 0 重新量测并重播；
+// 观察根节点的可见性，隐藏期间保持静音，重新显示时等量测完成再放开过渡，便签直接出现。
+let revealObserver = null
+function observeReveal() {
+  if (typeof IntersectionObserver === 'undefined' || !rootRef.value) return
+  revealObserver = new IntersectionObserver(entries => {
+    const visible = entries.some(entry => entry.isIntersecting)
+    if (!visible) {
+      muteListMotion()
+    } else if (listMotionMuted.value) {
+      releaseListMotion()
+    }
+  }, { threshold: 0 })
+  revealObserver.observe(rootRef.value)
 }
 
 const selectedNote = ref(null)
@@ -1626,7 +1701,7 @@ function onNoteItemClick(note, event) {
 }
 async function openNoteContextMenu(note, event) {
   const menuWidth = 204
-  const menuHeight = 304
+  const menuHeight = 340
   const x = Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8))
   const y = Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8))
   if (selectedNoteIds.value.includes(note.id) && selectedNoteIds.value.length > 1) {
@@ -2155,6 +2230,7 @@ async function loadImageBaseDir() {
 }
 
 onMounted(async () => {
+  observeReveal()
   await Promise.all([load(), fetchCategories()])
   await loadImageBaseDir()
   const savedNoteId = Number(savedUiState?.noteId)
@@ -2239,6 +2315,7 @@ onBeforeUnmount(() => {
 
 onUnmounted(() => {
   clearTimeout(saveTimer)
+  clearTimeout(toastTimer)
   clearTimeout(saveStateTimer)
   clearTimeout(reloadTimer)
   if (sidebarSwitchTimer !== null) window.clearTimeout(sidebarSwitchTimer)
@@ -2263,6 +2340,8 @@ onUnmounted(() => {
   window.removeEventListener('pointerdown', stopScrollRestore, { capture: true })
   window.removeEventListener('keydown', stopScrollRestore, true)
   stopScrollRestore()
+  revealObserver?.disconnect()
+  revealObserver = null
   listResizeObserver?.disconnect()
   listResizeObserver = null
   const listEl = listScrollEl()
@@ -2349,7 +2428,7 @@ onUnmounted(() => {
 .notepad-view {
   height: 100%;
   min-height: 0;
-  padding: 12px;
+  padding: 24px;
   background: var(--np-canvas);
   color: var(--np-ink);
   font-family: var(--np-font-ui);
@@ -2434,7 +2513,7 @@ textarea {
 .np-rail-toggle:hover {
   width: 54px;
   flex-direction: row;
-  gap: 2px;
+  gap: 4px;
   color: var(--np-ink);
   border-color: var(--np-edge-strong);
   background: var(--np-bg);
@@ -2481,15 +2560,15 @@ textarea {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 10px 12px 8px;
+  gap: 8px;
+  padding: 12px 12px 8px;
   container-type: inline-size;
 }
 
 .sidebar-topbar-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex: none;
 }
 
@@ -2497,7 +2576,7 @@ textarea {
 @container (max-width: 300px) {
   .archive-switch-btn {
     gap: 4px;
-    padding: 0 6px;
+    padding: 0 8px;
   }
 }
 
@@ -2585,9 +2664,9 @@ textarea {
   min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 2px;
+  gap: 4px;
   margin: 0;
-  padding: 2px;
+  padding: 4px;
   background: var(--np-surface);
   border: 0;
   border-radius: var(--np-r-pill);
@@ -2617,10 +2696,10 @@ textarea {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   height: 30px;
-  padding: 0 9px;
+  padding: 0 8px;
   border: 0;
   border-radius: var(--np-r-pill);
   background: transparent;
@@ -2672,7 +2751,6 @@ textarea {
 
 .archive-switch-btn.active i {
   opacity: 1;
-  animation: npIconPop 340ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 .archive-switch-btn.active strong {
@@ -2706,15 +2784,15 @@ textarea {
 .sidebar-category {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 8px 14px 0;
+  gap: 8px;
+  padding: 8px 16px 0;
 }
 
 .category-select {
   flex: 1 1 0;
   min-width: 0;
   height: 30px;
-  padding: 0 24px 0 11px;
+  padding: 0 24px 0 12px;
   border: 1px solid var(--np-edge);
   border-radius: 9px;
   background-color: var(--np-surface);
@@ -2748,15 +2826,15 @@ textarea {
 }
 
 .sidebar-search {
-  padding: 8px 14px;
+  padding: 8px 16px;
 }
 
 .search-box {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   height: 32px;
-  padding: 0 10px;
+  padding: 0 12px;
   background: var(--np-surface);
   border: 1px solid var(--np-edge);
   border-radius: 9px;
@@ -2812,15 +2890,15 @@ textarea {
 .sidebar-filter-hint {
   display: flex;
   align-items: center;
-  padding: 0 14px 8px;
+  padding: 0 16px 8px;
 }
 
 .btn-filter-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   height: 26px;
-  padding: 0 10px;
+  padding: 0 12px;
   border: 1px solid var(--np-edge);
   border-radius: var(--np-r-pill);
   background: var(--np-surface);
@@ -2868,9 +2946,9 @@ textarea {
   overflow: hidden;
   display: flex;
   align-items: flex-start;
-  gap: 6px;
+  gap: 8px;
   min-height: 78px;
-  padding: 10px 11px;
+  padding: 12px 12px;
   border-radius: var(--np-r-inner);
   cursor: pointer;
   user-select: none;
@@ -2913,7 +2991,7 @@ textarea {
 }
 
 .pin-indicator {
-  padding-top: 1px;
+  padding-top: 0px;
   color: var(--np-gold);
   font-size: 11px;
   flex: none;
@@ -2930,13 +3008,13 @@ textarea {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
 }
 
 .note-title-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -2963,7 +3041,7 @@ textarea {
 .note-meta-row {
   display: flex;
   align-items: baseline;
-  gap: 6px;
+  gap: 8px;
   margin-top: 0;
   min-width: 0;
   overflow: hidden;
@@ -2993,8 +3071,8 @@ textarea {
 .note-folder-row {
   display: flex;
   align-items: center;
-  gap: 5px;
-  margin-top: 1px;
+  gap: 4px;
+  margin-top: 0px;
   min-width: 0;
   color: var(--np-ink-5);
   font-size: 10.5px;
@@ -3006,7 +3084,7 @@ textarea {
   display: inline-flex;
   align-items: center;
   height: 19px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: var(--np-r-pill);
   background: rgba(23, 24, 26, 0.055);
   color: var(--np-ink-3);
@@ -3030,7 +3108,7 @@ textarea {
   display: inline-flex;
   align-items: center;
   height: 19px;
-  padding: 0 7px;
+  padding: 0 8px;
   border: 0;
   border-radius: var(--np-r-pill);
   background: var(--np-surface-2);
@@ -3082,6 +3160,12 @@ textarea {
   animation: none !important;
 }
 
+/* 载入/重新显示时不要重播分段滑块动画：量测完再放开（列表与指示条已有同样的静音规则）。 */
+.notepad-container.is-list-motion-muted .archive-switch-thumb,
+.notepad-container.is-list-motion-muted .editor-mode-thumb {
+  transition: none !important;
+}
+
 .sidebar-empty {
   display: flex;
   flex-direction: column;
@@ -3108,7 +3192,7 @@ textarea {
 /* Sidebar footer */
 .sidebar-footer {
   flex: none;
-  padding: 8px 10px 10px;
+  padding: 8px 12px 12px;
   border-top: 1px solid var(--np-line-soft);
 }
 
@@ -3145,7 +3229,7 @@ textarea {
   margin-left: auto;
   height: 19px;
   min-width: 22px;
-  padding: 0 6px;
+  padding: 0 8px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3195,7 +3279,7 @@ textarea {
   position: fixed;
   z-index: 1200;
   min-width: 143px;
-  padding: 5px;
+  padding: 4px;
   border: 1px solid var(--np-edge);
   border-radius: 14px;
   background: #fff;
@@ -3209,7 +3293,7 @@ textarea {
   height: 34px;
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   padding: 0 8px;
   border: 0;
   border-radius: 9px;
@@ -3249,13 +3333,13 @@ textarea {
 
 .context-menu-divider {
   height: 1px;
-  margin: 4px 6px;
+  margin: 4px 8px;
   background: var(--np-line-soft);
 }
 
 .context-menu-count {
-  margin: 0 0 3px;
-  padding: 5px 10px 4px;
+  margin: 0 0 4px;
+  padding: 4px 12px 4px;
   color: var(--np-ink-5);
   font-size: 11px;
 }
@@ -3324,7 +3408,7 @@ textarea {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 18px 18px 14px;
+  padding: 20px 20px 16px;
   border-bottom: 0;
 }
 
@@ -3363,13 +3447,13 @@ textarea {
 .category-modal-body {
   flex: 1;
   overflow-y: auto;
-  padding: 0 18px 16px;
+  padding: 0 20px 16px;
 }
 
 .new-category-form {
   display: flex;
-  gap: 6px;
-  margin-bottom: 14px;
+  gap: 8px;
+  margin-bottom: 16px;
 }
 
 .category-input {
@@ -3403,8 +3487,8 @@ textarea {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 0 14px;
+  gap: 8px;
+  padding: 0 16px;
   border: 0;
   border-radius: var(--np-r-pill);
   background: var(--np-primary-bg);
@@ -3437,7 +3521,7 @@ textarea {
 .category-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .category-item {
@@ -3445,7 +3529,7 @@ textarea {
   align-items: center;
   gap: 8px;
   height: 38px;
-  padding: 0 4px 0 11px;
+  padding: 0 4px 0 12px;
   border-radius: 9px;
   transition: background 140ms ease;
 }
@@ -3565,10 +3649,10 @@ textarea {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
+  gap: 8px;
   height: 34px;
   margin-top: 8px;
-  padding: 0 14px;
+  padding: 0 16px;
   background: var(--np-primary-bg);
   color: var(--np-primary-text);
   border: 0;
@@ -3623,10 +3707,18 @@ textarea {
 .editor-toolbar {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   flex-wrap: nowrap;
   min-width: 0;
   padding-bottom: 8px;
+}
+
+.editor-toolbar .np-ic {
+  font-size: 15px;
+}
+
+.editor-toolbar .mode-btn i {
+  font-size: 14.5px;
 }
 
 .toolbar-btn {
@@ -3692,7 +3784,7 @@ textarea {
 .category-dropdown {
   height: 30px;
   max-width: 124px;
-  padding: 0 25px 0 11px;
+  padding: 0 24px 0 12px;
   border: 0;
   border-radius: var(--np-r-pill);
   background-color: var(--np-surface);
@@ -3728,8 +3820,8 @@ textarea {
   max-width: 164px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 0 11px;
+  gap: 4px;
+  padding: 0 12px;
   border: 0;
   border-radius: var(--np-r-pill);
   background: var(--np-surface);
@@ -3773,7 +3865,7 @@ textarea {
   left: 0;
   z-index: 40;
   min-width: 200px;
-  padding: 6px;
+  padding: 8px;
   background: #fff;
   border: 1px solid var(--np-edge);
   border-radius: 14px;
@@ -3782,7 +3874,7 @@ textarea {
 }
 
 .selector-panel-title {
-  padding: 5px 10px 6px;
+  padding: 4px 12px 8px;
   font-size: 10.5px;
   font-weight: 500;
   letter-spacing: 0.07em;
@@ -3793,9 +3885,9 @@ textarea {
 .project-option {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   height: 34px;
-  padding: 0 10px;
+  padding: 0 12px;
   border-radius: 9px;
   color: var(--np-ink-2);
   font-size: 12.5px;
@@ -3817,7 +3909,7 @@ textarea {
 }
 
 .project-selector-empty {
-  padding: 9px 10px;
+  padding: 8px 12px;
   font-size: 12px;
   color: var(--np-ink-5);
 }
@@ -3837,8 +3929,8 @@ textarea {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
+  gap: 4px;
+  padding: 4px;
   flex: none;
   background: var(--np-surface);
   border: 0;
@@ -3862,7 +3954,7 @@ textarea {
   z-index: 1;
   width: auto;
   height: 30px;
-  padding: 0 11px;
+  padding: 0 12px;
   border: 0;
   border-radius: var(--np-r-pill);
   background: transparent;
@@ -3890,7 +3982,6 @@ textarea {
 
 .mode-btn.active i {
   opacity: 1;
-  animation: npIconPop 340ms cubic-bezier(0.34, 1.56, 0.64, 1);
 }
 
 
@@ -3906,7 +3997,7 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 7px 0;
+  padding: 8px 0;
   border-top: 1px solid var(--np-line-soft);
   transition: padding 280ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -3924,8 +4015,8 @@ textarea {
   min-height: 0;
   display: flex;
   align-items: center;
-  gap: 1px;
-  padding: 3px;
+  gap: 0px;
+  padding: 4px;
   background: var(--np-surface);
   border: 0;
   border-radius: 11px;
@@ -4012,7 +4103,7 @@ textarea {
 .toolbar-divider {
   width: 1px;
   height: 16px;
-  margin: 0 3px;
+  margin: 0 4px;
   background: var(--np-edge);
   flex: none;
 }
@@ -4088,8 +4179,8 @@ textarea {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 9px;
+  gap: 8px;
+  margin-top: 8px;
   font-size: 11.5px;
   color: var(--np-ink-5);
   font-variant-numeric: tabular-nums;
@@ -4117,7 +4208,7 @@ textarea {
 }
 
 .meta-time {
-  margin-left: 2px;
+  margin-left: 4px;
 }
 
 .editor-workspace {
@@ -4195,7 +4286,7 @@ textarea {
 }
 
 .notepad-editor-area :deep(.markdown-preview-scroll) {
-  padding: 10px 40px 64px;
+  padding: 12px 40px 64px;
 }
 
 .notepad-editor-area :deep(.markdown-preview-content) {
@@ -4265,7 +4356,7 @@ textarea {
 
 .notepad-editor-area :deep(.markdown-preview-content blockquote) {
   margin: 1.05em 0;
-  padding: 10px 14px;
+  padding: 12px 16px;
   border-left: 2px solid var(--np-ink);
   border-radius: 0 10px 10px 0;
   background: var(--np-surface);
@@ -4280,7 +4371,7 @@ textarea {
 .notepad-editor-area :deep(.markdown-preview-content code) {
   font-family: var(--np-font-mono);
   font-size: 0.9em;
-  padding: 1px 5px;
+  padding: 0px 4px;
   border-radius: 5px;
   background: var(--np-surface);
   border: 1px solid var(--np-line-soft);
@@ -4289,7 +4380,7 @@ textarea {
 
 .notepad-editor-area :deep(.markdown-preview-content pre) {
   margin: 0.9em 0;
-  padding: 12px 14px;
+  padding: 12px 16px;
   border-radius: 12px;
   background: var(--np-surface);
   border: 1px solid var(--np-edge);
@@ -4314,7 +4405,7 @@ textarea {
 }
 
 .notepad-editor-area :deep(.markdown-preview-content th) {
-  padding: 0 10px 6px 0;
+  padding: 0 12px 8px 0;
   border: 0;
   border-bottom: 1px solid var(--np-edge-strong);
   background: transparent;
@@ -4327,7 +4418,7 @@ textarea {
 }
 
 .notepad-editor-area :deep(.markdown-preview-content td) {
-  padding: 8px 10px 8px 0;
+  padding: 8px 12px 8px 0;
   border: 0;
   border-bottom: 1px solid var(--np-line-soft);
   color: var(--np-ink-2);
@@ -4422,7 +4513,7 @@ textarea {
 }
 
 .notepad-editor-area :deep(.markdown-preview-outline-item) {
-  padding: 6px 9px;
+  padding: 8px 8px;
   border-radius: 8px;
   color: var(--np-ink-4);
   font-size: 12px;
@@ -4465,7 +4556,7 @@ textarea {
   width: 100%;
   justify-self: stretch;
   margin: 0;
-  padding: 22px 40px 8px;
+  padding: 24px 40px 8px;
   font-family: var(--np-font-mono);
   font-size: 26px;
   font-weight: 600;
@@ -4489,7 +4580,7 @@ textarea {
   width: 100%;
   justify-self: stretch;
   margin: 0;
-  padding: 14px 40px 64px;
+  padding: 16px 40px 64px;
   font-family: var(--np-font-mono);
   font-size: 13.5px;
   line-height: 1.85;
@@ -4510,7 +4601,7 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   padding: 8px 16px;
   border-top: 1px solid var(--np-line-soft);
   background: #fcfcfb;
@@ -4534,7 +4625,7 @@ textarea {
 .footer-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -4543,7 +4634,7 @@ textarea {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
   color: var(--np-ink-4);
   font-size: 11.5px;
@@ -4632,11 +4723,38 @@ textarea {
 }
 
 .sidebar-status-text {
-  margin: 6px 8px 0;
+  margin: 8px 8px 0;
   color: var(--np-ink-5);
   font-size: 10.5px;
   line-height: 1.45;
 }
+
+.note-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 56px;
+  z-index: 1400;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  max-width: min(720px, 80vw);
+  padding: 0 16px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: var(--np-ink);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 8px 22px -8px rgba(23, 24, 26, .4);
+}
+.note-toast-fade-enter-active, .note-toast-fade-leave-active { transition: opacity .18s ease, transform .22s cubic-bezier(.34, 1.4, .64, 1); }
+.note-toast-fade-enter-from, .note-toast-fade-leave-to { opacity: 0; transform: translate(-50%, 10px) scale(.95); }
 
 .note-notice {
   display: flex;
@@ -4644,8 +4762,8 @@ textarea {
   justify-content: space-between;
   gap: 8px;
   flex: none;
-  margin: 8px 14px 0;
-  padding: 7px 10px;
+  margin: 8px 16px 0;
+  padding: 8px 12px;
   border-radius: 10px;
   background: var(--np-ember-soft);
   color: var(--np-ember);
@@ -4683,8 +4801,8 @@ textarea {
   justify-content: space-between;
   gap: 8px;
   flex: none;
-  margin: 8px 14px 0;
-  padding: 7px 10px;
+  margin: 8px 16px 0;
+  padding: 8px 12px;
   border-radius: 10px;
   background: var(--np-gold-soft);
   color: var(--np-gold);
@@ -4699,7 +4817,7 @@ textarea {
 .note-btn {
   flex: none;
   height: 26px;
-  padding: 0 10px;
+  padding: 0 12px;
   border: 1px solid var(--np-edge-strong);
   border-radius: var(--np-r-pill);
   background: #fff;
@@ -4740,12 +4858,6 @@ textarea {
   to { opacity: 1; transform: none; }
 }
 
-@keyframes npIconPop {
-  0% { transform: scale(0.86); }
-  55% { transform: scale(1.2); }
-  100% { transform: scale(1); }
-}
-
 @keyframes npPinWiggle {
   0% { transform: rotate(0) scale(1); }
   35% { transform: rotate(-18deg) scale(1.18); }
@@ -4771,8 +4883,8 @@ textarea {
   .notepad-editor-area :deep(.markdown-preview-scroll),
   .notepad-editor-area :deep(.markdown-title-input),
   .notepad-editor-area :deep(.markdown-body-textarea) {
-    padding-left: 30px;
-    padding-right: 30px;
+    padding-left: 32px;
+    padding-right: 32px;
   }
 }
 
@@ -4782,7 +4894,7 @@ textarea {
   }
 
   .mode-btn {
-    padding: 0 9px;
+    padding: 0 8px;
   }
 
   .project-selector-btn {

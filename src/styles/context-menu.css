@@ -31,7 +31,7 @@ body .bp-cmenu.bp-cmenu [role="menuitemradio"] {
   gap: 8px;
   width: 100%;
   min-height: 29px;
-  padding: 3px 8px;
+  padding: 4px 8px;
   border: 0;
   border-radius: 8px;
   background: transparent;
@@ -104,14 +104,14 @@ body .bp-cmenu.bp-cmenu .wb-address-menu-sep,
 body .bp-cmenu.bp-cmenu .sep {
   display: block;
   height: 1px;
-  margin: 3px 5px;
+  margin: 4px 4px;
   border: 0;
   background: color-mix(in srgb, var(--bm-text-primary) 9%, transparent);
 }
 
 body .bp-cmenu.bp-cmenu .bp-chat-menu-count,
 body .bp-cmenu.bp-cmenu .bp-lit-menu-caption {
-  margin: 3px 9px 5px;
+  margin: 4px 8px 4px;
   color: color-mix(in srgb, var(--bm-text-primary) 45%, transparent);
   font-family: var(--bm-font-ui);
   font-size: 11.5px;

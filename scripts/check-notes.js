@@ -174,6 +174,15 @@ assert.deepEqual(bongmaster.listNotes(legacyRemote).map(note => note.title), ['�
 assert.equal(migrateProjectNotes(database, bongmaster, linkedLegacy), 0)
 assert.equal(bongmaster.listNotes(legacyRemote).length, 1)
 
+// 便签导出 PDF：打印 HTML 需要转义标题、保留正文并内联 KaTeX（字体改为 file:// 绝对路径）
+const { buildNotePrintHtml, sanitizePdfFilename } = require('../electron/services/note-pdf-service')
+const printHtml = buildNotePrintHtml({ title: '测试 <标题>', html: '<p>正文内容</p>' })
+assert.ok(printHtml.includes('<h1>测试 &lt;标题&gt;</h1>'))
+assert.ok(printHtml.includes('<p>正文内容</p>'))
+assert.ok(printHtml.includes('.katex-display'))
+assert.ok(!/url\(["']?fonts\//.test(printHtml), 'KaTeX 字体应重写为 file:// 绝对路径')
+assert.equal(sanitizePdfFilename('报告/2026:总结*?'), '报告-2026-总结--')
+
 bongmaster.db.close()
 database.db.close()
 fs.rmSync(tmp, { recursive: true, force: true })

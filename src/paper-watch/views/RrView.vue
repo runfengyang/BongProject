@@ -145,10 +145,7 @@ onMounted(load)
       <div class="pw-rr-grid">
         <section class="pw-card">
           <div class="pw-card-head">
-            <div>
-              <h2>待审队列</h2>
-              <p class="pw-card-sub">{{ formatCount(pendingCount) }} 条待审 · 按 AI 置信度排序</p>
-            </div>
+            <h2>待审队列</h2>
             <button type="button" class="pw-text-btn" @click="router.push('/paper-watch/rr/review')">查看全部 →</button>
           </div>
           <div v-if="pending.length" class="pw-ev-list">
@@ -169,15 +166,12 @@ onMounted(load)
               <span class="pw-ev-side">{{ row.machine_score }} 分</span>
             </div>
           </div>
-          <EmptyState v-else compact title="队列已清空" text="新发现会先过机器规则。" icon="review" />
+          <EmptyState v-else compact title="队列已清空" icon="review" />
         </section>
 
         <section class="pw-card">
           <div class="pw-card-head">
-            <div>
-              <h2>R&amp;R 构成</h2>
-              <p class="pw-card-sub">共 {{ formatCount(ringTotal) }} 条记录</p>
-            </div>
+            <h2>R&amp;R 构成</h2>
           </div>
           <ArcRing
             :entries="ringEntries"
@@ -192,10 +186,7 @@ onMounted(load)
       <div class="pw-rr-grid2">
         <section class="pw-card">
           <div class="pw-card-head">
-            <div>
-              <h2>最近变化</h2>
-              <p class="pw-card-sub">最近 7 天</p>
-            </div>
+            <h2>最近变化</h2>
             <button type="button" class="pw-text-btn" @click="router.push('/paper-watch/rr/runs')">采集记录 →</button>
           </div>
           <div v-if="events.length" class="pw-ev-list">
@@ -213,17 +204,12 @@ onMounted(load)
               </div>
             </div>
           </div>
-          <EmptyState v-else compact title="还没有变更" text="同步或扫描后会记录在这里。" icon="runs" />
+          <EmptyState v-else compact title="还没有变更" icon="runs" />
         </section>
 
         <section class="pw-card pw-chart-card">
           <div class="pw-card-head">
-            <div>
-              <h2>近 14 天变化</h2>
-              <p class="pw-card-sub">
-                新增 +{{ formatCount(barTotals.added) }} · 移除 {{ barTotals.removed ? '−' + formatCount(barTotals.removed) : '0' }}
-              </p>
-            </div>
+            <h2>近 14 天变化</h2>
             <div class="pw-bar-legend">
               <span><i style="background: #17181a" />新增</span>
               <span><i style="background: #c9c7c0" />移除</span>

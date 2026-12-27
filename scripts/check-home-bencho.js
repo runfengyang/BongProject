@@ -57,3 +57,9 @@ test('archive ring has hover but no client filtering or source footnote', () => 
   assert.match(source, /archiveHover/)
   assert.match(source, /archiveRange/)
 })
+
+test('home submission card hides duplicate top filter when flipped to list', () => {
+  const card = read('src/components/SubmissionCard.vue')
+  assert.match(card, /<div v-if="!flipped" class="top-seg" role="tablist" aria-label="投稿状态筛选">/)
+  assert.match(card, /<div class="top-seg back-seg" role="tablist" aria-label="列表状态筛选">/)
+})

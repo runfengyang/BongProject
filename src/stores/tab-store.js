@@ -2,7 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 
 const STORAGE_KEY = 'bongproject-open-tabs'
-const SECTIONS = new Set(['workbench', 'assets', 'detail', 'literature', 'notes', 'chat', 'tasks'])
+const SECTIONS = new Set(['workbench', 'assets', 'detail', 'literature', 'notes', 'chat', 'tasks', 'latex'])
 
 function loadTabs() {
   try {
