@@ -6,6 +6,7 @@ NOTES="${2:-}"
 
 if [ -z "$VERSION" ]; then
   echo '用法: npm run release -- 1.0.9 "本次更新说明"'
+  echo '如本机代理（Shadowrocket）导致大包上传断流，可加 PAUSE_SHADOWROCKET_VPN=1：仅在上传阶段短暂断开并在结束后自动重连。'
   exit 1
 fi
 
@@ -20,7 +21,6 @@ npm version "$VERSION" --no-git-tag-version
 npm run build:release:mac
 git add package.json package-lock.json
 git commit -m "chore: release v$VERSION"
-git push origin HEAD
 
 PUBLIC_ZIP="dist-electron/BongProject-${VERSION}-arm64-mac.zip"
 PERSONAL_ZIP="dist-electron/BongProject-${VERSION}-personal-arm64-mac.zip"
@@ -68,5 +68,49 @@ EOF
   fi
 } > "$NOTES_FILE"
 
-gh release create "v$VERSION" --repo "$REPO" --target main --title "BongProject v$VERSION" --notes-file "$NOTES_FILE" "$PUBLIC_ZIP" "$PERSONAL_ZIP"
-gh release view "v$VERSION" --repo "$REPO" --json tagName,isDraft,assets --jq '{tag: .tagName, draft: .isDraft, assets: [.assets[] | {name, size}]}'
+publish_remote() {
+  git push origin HEAD
+  gh release create "v$VERSION" --repo "$REPO" --target main --title "BongProject v$VERSION" --notes-file "$NOTES_FILE"
+  gh release upload "v$VERSION" --repo "$REPO" --clobber "$PUBLIC_ZIP" "$PERSONAL_ZIP"
+  python3 - "$REPO" "v$VERSION" "$PUBLIC_ZIP" "$PERSONAL_ZIP" <<'PY'
+import json, os, subprocess, sys
+repo, tag, *paths = sys.argv[1:]
+out = subprocess.check_output(['gh', 'release', 'view', tag, '--repo', repo, '--json', 'tagName,isDraft,assets'], text=True)
+info = json.loads(out)
+remote = {a['name']: a['size'] for a in info['assets']}
+for p in paths:
+    name = os.path.basename(p)
+    local_size = os.path.getsize(p)
+    assert remote.get(name) == local_size, f'远端资产大小不一致或缺失: {name} remote={remote.get(name)} local={local_size}'
+assert not info['isDraft'], 'release 仍是草稿'
+print(json.dumps({'tag': info['tagName'], 'assets': [{'name': n, 'size': s} for n, s in remote.items()]}, ensure_ascii=False))
+PY
+}
+
+if [ "${PAUSE_SHADOWROCKET_VPN:-0}" = "1" ] && command -v scutil >/dev/null 2>&1; then
+  VPN_ID="$(scutil --nc list 2>/dev/null | grep 'Shadowrocket' | grep -oE '[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}' | head -1)"
+  if [ -n "$VPN_ID" ]; then
+    restore_vpn() { scutil --nc start "$VPN_ID" >/dev/null 2>&1 || true; }
+    trap 'restore_vpn; rm -f "$NOTES_FILE"' EXIT INT TERM
+    echo "[release] 上传期间暂停 Shadowrocket VPN ($VPN_ID)，完成后自动重连"
+    scutil --nc stop "$VPN_ID"
+    for _ in $(seq 1 30); do
+      IFACE="$(route -n get github.com 2>/dev/null | awk '/interface:/{print $2}')"
+      [ -n "$IFACE" ] && [ "${IFACE#utun}" = "$IFACE" ] && break
+      sleep 0.5
+    done
+    dscacheutil -flushcache 2>/dev/null || true
+    publish_remote
+    restore_vpn
+    for _ in $(seq 1 30); do
+      [ "$(scutil --nc status "$VPN_ID" 2>/dev/null | head -1)" = 'Connected' ] && break
+      sleep 0.5
+    done
+    trap 'rm -f "$NOTES_FILE"' EXIT
+    echo "[release] VPN 已恢复: $(scutil --nc status "$VPN_ID" 2>/dev/null | head -1)"
+  else
+    publish_remote
+  fi
+else
+  publish_remote
+fi
