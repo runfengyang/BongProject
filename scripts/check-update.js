@@ -3,7 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { execFileSync } = require('node:child_process')
-const { installFromZip, isNewer, pickAsset, releasePayload } = require('../electron/services/update-service')
+const { installFromZip, isNewer, pickAsset, releasePayload, assetNameForVersion, tagFromReleaseUrl } = require('../electron/services/update-service')
 
 function makeSignedApp(dir, marker) {
   const appDir = path.join(dir, 'BongProject.app')
@@ -30,6 +30,11 @@ function hasQuarantine(target) {
 }
 
 function checkChannelSelection() {
+  assert.equal(assetNameForVersion('1.0.9', false), 'BongProject-1.0.9-arm64-mac.zip')
+  assert.equal(assetNameForVersion('1.0.9', true), 'BongProject-1.0.9-personal-arm64-mac.zip')
+  assert.equal(tagFromReleaseUrl('https://github.com/runfengyang/BongProject/releases/tag/v1.0.9'), 'v1.0.9')
+  assert.equal(tagFromReleaseUrl('https://github.com/runfengyang/BongProject/releases/tag/v1.0.9?foo=1'), 'v1.0.9')
+  assert.equal(tagFromReleaseUrl('https://github.com/runfengyang/BongProject/releases'), '')
   assert.equal(isNewer('1.0.10', '1.0.9'), true)
   assert.equal(isNewer('v1.0.9', '1.0.8'), true)
   assert.equal(isNewer('1.0.9', '1.0.9'), false)

@@ -18,36 +18,25 @@
 
 ## 下载与安装（macOS Apple Silicon）
 
-前往 [GitHub Releases](https://github.com/runfengyang/BongProject/releases) 下载最新版本。每个 Release 提供两个 zip：
+前往 [GitHub Releases](https://github.com/runfengyang/BongProject/releases) 下载 `BongProject-<版本>-arm64-mac.zip`（**公开版**）。公开版不启用 BongMaster 模块：便签、任务、提醒、日历全部使用应用内置的本地数据库；OpenCode AI 对话、LaTeX、文献库、Paper Watch、投稿进展、PDF 编辑、截图标注等其余功能完整。
 
-| 安装包 | 说明 |
-|---|---|
-| `BongProject-<版本>-arm64-mac.zip` | **公开版（普通用户选这个）**：不启用 BongMaster 模块；便签、任务、提醒、日历全部使用应用内置的本地数据库 |
-| `BongProject-<版本>-personal-arm64-mac.zip` | **个人完整版**：额外包含 BongMaster 模块（从 BongMaster 导入/同步项目、连接 BongMaster 数据库的便签/任务/日历） |
-
-除 **BongMaster 模块**外，两个版本的界面、OpenCode AI 内核、LaTeX、Paper Watch、投稿进展与在线更新功能完全一致。
+本仓库另有**个人完整版**（额外启用 BongMaster 模块：项目同步/导入、连接 BongMaster 数据库的便签/任务/日历）。除 **BongMaster 模块**外，个人版与公开版的功能完全一致。个人版不上传到 GitHub，由作者在本地构建后直接替换安装。
 
 ### 首次安装（重要：绕过 Gatekeeper「未验证开发者」提示）
 
 安装包使用自签名证书（`BongMaster Local`）签名，未经 Apple 公证。用浏览器下载 zip 后直接双击解压打开，macOS 可能拦截。下载后在「终端」执行一行命令即可干净解压并打开（`ditto` 解压不会给 `.app` 附加 quarantine 属性）：
 
-公开版：
-
 ```bash
 sudo ditto -x -k ~/Downloads/BongProject-<版本>-arm64-mac.zip /Applications && xattr -dr com.apple.quarantine /Applications/BongProject.app && open /Applications/BongProject.app
 ```
 
-个人完整版把命令里的 zip 文件名换成 `BongProject-<版本>-personal-arm64-mac.zip`。
-
 > 新电脑首次使用录屏、麦克风等系统权限时，macOS 会要求授权一次；只要应用路径（`/Applications/BongProject.app`）和签名证书不变，之后更新不会再重复要求授权。不要从 zip 里直接双击运行 `.app`（会进入 App Translocation 只读沙盒路径）。
 
-## 在线更新
+## 更新方式
 
-- **两个版本都默认开启 GitHub 在线更新**：启动后约 1.5–8 秒检查一次，之后每 30 分钟自动检查 [Releases](https://github.com/runfengyang/BongProject/releases) 最新版本。
-- 检测到新版本时，系统会推送一条原生通知（点击打开更新面板），同时窗口右上角出现「更新」胶囊。展开可查看更新说明，点「下载并更新」后自动下载、解压、`codesign` 签名校验、覆盖原路径并重启。
-- 两个通道严格隔离：个人完整版只下载 `*-personal-arm64-mac.zip`，公开版只下载非 personal 的 zip，不会把个人版刷成公开版（或反过来）。
-- 菜单栏「帮助 → 检查更新…」可手动检查；「帮助 → 从本地安装包更新…」（或更新面板底部「本地 zip 更新…」）也可选本地 zip 覆盖更新。
-- 更新全程在原应用路径完成并去除 quarantine，签名校验失败会自动回滚或拒绝安装，不会损坏现有应用。
+- **公开版（GitHub 在线更新）**：启动后约 1.5–8 秒检查一次，之后每 30 分钟自动检查 [Releases](https://github.com/runfengyang/BongProject/releases) 最新版本。检测到新版本时系统推送一条 macOS 原生通知（点击打开更新面板），同时窗口右上角出现「更新」胶囊。点「下载并更新」后自动下载、解压、`codesign` 签名校验、覆盖原路径并重启。若代理共享出口 IP 的 GitHub API 未认证额度用尽（返回 403），会自动切换到 Releases 网页跳转 + Atom Feed 通道检测与下载，更新不受影响。
+- **个人完整版（本地直接替换更新）**：作者发版时不把个人包上传线上，个人版也不做线上更新推送；更新时在源码目录运行 `npm run install:personal`（自动构建 personal zip、预检签名并直接替换 `/Applications/BongProject.app`、自动重启），或对已有 zip 运行 `npm run install:personal -- --zip <zip路径>`。
+- 两个版本都支持菜单栏「帮助 → 从本地安装包更新…」（或更新面板底部「本地 zip 更新…」）手动选 zip 覆盖更新。更新全程在原应用路径完成并去除 quarantine，签名校验失败会自动回滚或拒绝安装。
 
 ## 从源码开发
 
@@ -67,14 +56,17 @@ npm run dev:desktop  # 构建前端并用 Electron 启动
 # 本地个人完整版（macOS dir，启用 BongMaster 模块）
 npm run build
 
-# 同时构建公开版与个人完整版 zip（输出在 dist-electron/）
-npm run build:release:mac
+# 构建个人完整版 zip 并直接替换安装到 /Applications/BongProject.app（不上传线上）
+npm run install:personal
+# 已有个人 zip 时直接安装（可加 -- --app <目标.app>）
+npm run install:personal -- --zip dist-electron/BongProject-<版本>-personal-arm64-mac.zip
 
-# 只构建其中一个 zip
+# 构建 zip（公开版 / 个人版 / 两者）
 node scripts/build-release.mjs --variant=public
 node scripts/build-release.mjs --variant=personal
+npm run build:release:mac
 
-# 发布新版本到 GitHub Releases（要求工作区已提交干净）
+# 发布公开版到 GitHub Releases（只上传公开 zip；要求工作区已提交干净）
 npm run release -- 1.0.10 "本次更新说明"
 ```
 

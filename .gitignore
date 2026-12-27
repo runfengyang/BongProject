@@ -29,3 +29,6 @@ archive/
 prototypes/
 sketches/
 docs/mockups/
+
+__pycache__/
+*.pyc

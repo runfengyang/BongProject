@@ -72,6 +72,74 @@ const pickParts = (assets, personal = isPersonalBuild()) => (Array.isArray(asset
   .filter(asset => personal || !/personal/i.test(asset.name || ''))
   .sort((a, b) => String(a.name).localeCompare(String(b.name)))
 
+const LATEST_RELEASE_PAGE_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`
+const ATOM_RELEASES_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases.atom`
+
+const assetNameForVersion = (version, personal = isPersonalBuild()) => (
+  personal ? `BongProject-${version}-personal-arm64-mac.zip` : `BongProject-${version}-arm64-mac.zip`
+)
+
+const tagFromReleaseUrl = url => {
+  const m = String(url || '').match(/\/releases\/tag\/([^/?#]+)/)
+  return m ? decodeURIComponent(m[1]) : ''
+}
+
+const decodeBasicEntities = text => String(text || '')
+  .replace(/&amp;/g, '&')
+  .replace(/&lt;/g, '<')
+  .replace(/&gt;/g, '>')
+  .replace(/&quot;/g, '"')
+  .replace(/&#39;|&#x27;/g, "'")
+  .replace(/&nbsp;/g, ' ')
+
+// api.github.com 未认证限流（60 次/小时/IP，代理共享出口常被打满）时，改走不受 API 限流约束的网页跳转与 atom feed。
+const fetchLatestReleaseViaWeb = async () => {
+  let tag = ''
+  let releaseUrl = ''
+  try {
+    const response = await fetchWithTimeout(LATEST_RELEASE_PAGE_URL, { redirect: 'manual' })
+    const location = response.headers.get('location') || ''
+    const absolute = location.startsWith('/') ? `https://github.com${location}` : location
+    tag = tagFromReleaseUrl(absolute)
+    releaseUrl = tag ? `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/tag/${tag}` : ''
+  } catch { /* try follow redirect below */ }
+  if (!tag) {
+    const response = await fetchWithTimeout(LATEST_RELEASE_PAGE_URL)
+    tag = tagFromReleaseUrl(response.url)
+    releaseUrl = response.url
+  }
+  if (!tag) throw new Error('无法从 GitHub Releases 页面解析最新版本号')
+  const version = tag.replace(/^v/i, '')
+
+  let notes = ''
+  let publishedAt = ''
+  try {
+    const atom = await fetchWithTimeout(ATOM_RELEASES_URL, { headers: { Accept: 'application/atom+xml' } })
+    if (atom.ok) {
+      const xml = await atom.text()
+      for (const entry of xml.split('<entry>').slice(1)) {
+        const link = (entry.match(/<link[^>]*href="([^"]+)"/) || [])[1] || ''
+        if (tagFromReleaseUrl(link) !== tag) continue
+        const rawContent = (entry.match(/<content[^>]*>([\s\S]*?)<\/content>/) || [])[1] || ''
+        const html = decodeBasicEntities(rawContent)
+        notes = decodeBasicEntities(html.replace(/<[^>]+>/g, '\n').replace(/\n{3,}/g, '\n\n').trim())
+        publishedAt = (entry.match(/<updated>([^<]+)<\/updated>/) || [])[1] || ''
+        break
+      }
+    }
+  } catch { /* 更新说明可空，不影响版本检测与下载 */ }
+
+  const name = assetNameForVersion(version, isPersonalBuild())
+  const downloadUrl = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/${tag}/${name}`
+  return {
+    tag_name: tag,
+    html_url: releaseUrl || RELEASE_PAGE,
+    body: notes,
+    published_at: publishedAt,
+    assets: [{ id: 0, name, size: 0, url: downloadUrl, browser_download_url: downloadUrl }]
+  }
+}
+
 const currentAppVersion = () => {
   try { if (typeof app?.getVersion === 'function') return app.getVersion() } catch {}
   return require('../../package.json').version
@@ -117,6 +185,7 @@ const checkForUpdates = async (options = {}) => {
   const force = options === true || Boolean(options?.force)
   if (!force && lastCheck && Date.now() - lastCheck.at < 60 * 1000) return lastCheck.result
   const currentVersion = options.currentVersion || currentAppVersion()
+  let apiFailure = ''
   try {
     const response = await fetchWithTimeout(RELEASE_API, {
       headers: {
@@ -140,9 +209,21 @@ const checkForUpdates = async (options = {}) => {
       lastCheck = { at: Date.now(), result }
       return result
     }
-    if (!response.ok) throw new Error(`GitHub 返回 ${response.status}`)
-    const release = await response.json()
-    const result = releasePayload(release, currentVersion)
+    if (response.ok) {
+      const release = await response.json()
+      const result = releasePayload(release, currentVersion)
+      latestRelease = result
+      lastCheck = { at: Date.now(), result }
+      return result
+    }
+    apiFailure = `GitHub API 返回 ${response.status}`
+  } catch (error) {
+    apiFailure = error?.message || 'GitHub API 请求失败'
+  }
+
+  try {
+    const release = await fetchLatestReleaseViaWeb()
+    const result = { ...releasePayload(release, currentVersion), viaWebFallback: true }
     latestRelease = result
     lastCheck = { at: Date.now(), result }
     return result
@@ -157,7 +238,7 @@ const checkForUpdates = async (options = {}) => {
       parts: [],
       packaged: Boolean(app?.isPackaged),
       platform: process.platform,
-      error: error.message || '检查更新失败'
+      error: error.message || apiFailure || '检查更新失败'
     }
     lastCheck = { at: Date.now(), result }
     return result
@@ -344,7 +425,7 @@ const downloadAndInstall = async sender => {
       })
       stream.pipe(file)
       await finished(file)
-      const expected = Number(release.asset.size) || 0
+      const expected = Number(release.asset.size) || Number(response.headers.get('content-length')) || 0
       if (expected && (await fsp.stat(zipPath)).size !== expected) throw new Error('下载的安装包大小不一致，请重试')
     }
   } catch (error) {
@@ -413,5 +494,8 @@ module.exports = {
   isNewer,
   isPersonalBuild,
   pickAsset,
-  releasePayload
+  releasePayload,
+  assetNameForVersion,
+  tagFromReleaseUrl,
+  fetchLatestReleaseViaWeb
 }

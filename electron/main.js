@@ -1570,12 +1570,23 @@ function setupHandlers() {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) return
     navFloat?.closeMenu()
   })
-  receive('update:check', force => updateService.checkForUpdates({ force: Boolean(force) }))
+  // 公开版从 GitHub Releases 在线更新；个人完整版只在本地构建后直接替换安装（保留本地 zip 更新入口）。
+  receive('update:check', force => {
+    if (!opencodeOnlyMode()) {
+      return {
+        available: false, disabled: true, reason: 'personal-build',
+        currentVersion: app.getVersion(), latestVersion: '', releaseUrl: '', notes: '', asset: null, parts: [],
+        packaged: app.isPackaged, platform: process.platform
+      }
+    }
+    return updateService.checkForUpdates({ force: Boolean(force) })
+  })
   receive('update:version', () => app.getVersion())
   ipcMain.handle('update:download', event => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
       throw new Error('请求来源无效')
     }
+    if (!opencodeOnlyMode()) throw new Error('个人完整版通过本地直接替换更新，请使用「从本地安装包更新…」')
     return updateService.downloadAndInstall(event.sender)
   })
   receive('update:installLocal', () => installLocalZipFlow())
@@ -2807,7 +2818,7 @@ async function runBackgroundUpdateCheck() {
 }
 
 function startUpdateWatcher() {
-  if (!app.isPackaged || process.platform !== 'darwin') return
+  if (!app.isPackaged || process.platform !== 'darwin' || !opencodeOnlyMode()) return
   updateInitialTimer = setTimeout(() => { runBackgroundUpdateCheck().catch(() => {}) }, 8000)
   updateWatchTimer = setInterval(() => { runBackgroundUpdateCheck().catch(() => {}) }, 30 * 60 * 1000)
   updateInitialTimer.unref?.()

@@ -171,6 +171,12 @@ onUnmounted(() => {
         <template v-else>
           <div v-if="installError" class="update-state error">{{ installError }}</div>
           <div v-else-if="result?.error" class="update-state error">{{ result.error }}</div>
+          <div v-else-if="result?.reason === 'personal-build'" class="update-available">
+            <p class="update-hint" style="margin-top: 0">个人完整版在本地构建后直接替换安装更新（包含 BongMaster 模块），不参与线上推送。也可手动选择 zip 覆盖更新。</p>
+            <div class="update-actions">
+              <button type="button" class="update-primary" @click="installLocal">选择本地 zip 更新…</button>
+            </div>
+          </div>
           <div v-else-if="result?.reason === 'no-release'" class="update-state">还没有可用的 Release。</div>
           <div v-else-if="result?.available" class="update-available">
             <div class="update-version">
