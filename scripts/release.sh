@@ -21,7 +21,7 @@ REPO="${GH_REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner </dev/nul
 npm version "$VERSION" --no-git-tag-version
 npm run build:release:mac -- --variant=public
 git add package.json package-lock.json
-git commit -m "chore: release v$VERSION"
+git diff --cached --quiet || git commit -m "chore: release v$VERSION"
 
 PUBLIC_ZIP="dist-electron/BongProject-${VERSION}-arm64-mac.zip"
 if [ ! -s "$PUBLIC_ZIP" ]; then
