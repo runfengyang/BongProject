@@ -34,6 +34,7 @@ import ChatEmojiPicker from '../components/kimi/ChatEmojiPicker.vue'
 import { parseWechatEmoji, wechatEmojiSrc } from '../utils/wechat-emoji.mjs'
 import ChatTokenUsage from '../components/ChatTokenUsage.vue'
 import OpenCodeSettingsDialog from '../components/kimi/OpenCodeSettingsDialog.vue'
+import { lastAssistantContent } from '../utils/kimi-live-transcript.mjs'
 import CodexImportDialog from '../components/kimi/CodexImportDialog.vue'
 import 'katex/dist/katex.min.css'
 
@@ -1452,6 +1453,13 @@ async function copyConversation() {
   if (!markdown.trim()) return
   await copyText(markdown, 'conversation')
   if (copiedKey.value === 'conversation') showToast('整段对话已复制')
+}
+const lastReplyText = computed(() => lastAssistantContent(transcript.value))
+async function copyLastMessage() {
+  const text = lastReplyText.value
+  if (!text) return
+  await copyText(text, 'last-message')
+  if (copiedKey.value === 'last-message') showToast('最后一条消息已复制')
 }
 function openFileMenu(event, value) {
   const target = String(value || '')
@@ -3590,8 +3598,8 @@ watch(transcriptRef, (element, previous) => {
               </details>
             </template>
             <div v-if="transcript.length && !busyNow" class="bp-chat-copy-all">
-              <button type="button" class="bp-chat-copy-all-btn" :class="{ 'is-copied': copiedKey === 'conversation' }" :title="copiedKey === 'conversation' ? '已复制' : '复制整段对话'" :aria-label="copiedKey === 'conversation' ? '已复制整段对话' : '复制整段对话'" @click="copyConversation">
-                <svg v-if="copiedKey !== 'conversation'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"/></svg>
+              <button type="button" class="bp-chat-copy-all-btn" :class="{ 'is-copied': copiedKey === 'last-message' }" :disabled="!lastReplyText" :title="copiedKey === 'last-message' ? '已复制' : '复制最后一条消息'" :aria-label="copiedKey === 'last-message' ? '已复制' : '复制最后一条消息'" @click="copyLastMessage">
+                <svg v-if="copiedKey !== 'last-message'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3"/></svg>
                 <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="m5 12 4 4L19 6"/></svg>
               </button>
               <button v-if="selected && canChat" type="button" class="bp-chat-copy-all-btn" :disabled="busyNow" title="分叉这段对话" aria-label="分叉这段对话" @click="forkCurrent">

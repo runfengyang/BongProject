@@ -101,6 +101,15 @@ export function withdrawnUserText(turn) {
   return user ? String(user.content || '') : ''
 }
 
+export function lastAssistantContent(items = []) {
+  const list = Array.isArray(items) ? items : []
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const item = list[i]
+    if (item?.type === 'assistant' && String(item?.message?.content || '').trim()) return String(item.message.content).trim()
+  }
+  return ''
+}
+
 // 每轮转换结果按 turn 对象缓存：流式 delta 只改一个 turn 的 item，其余 turn 直接复用上次的
 // message 数组（引用稳定），避免每个 flush 重建 2000+ 个消息对象、也让下游 WeakMap 缓存命中。
 // 所有原地改动 turn/turn.items 的地方都必须调用 bumpTurn(turn) 使缓存失效。

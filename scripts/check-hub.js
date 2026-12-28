@@ -269,9 +269,13 @@ async function main() {
     svc.restoreCalendarEvents(allDel)
     assert.ok(svc.getCalendarData('2026-12-20', '2026-12-31').events.some(e => e.id === localEv.id), '整体删除后快照恢复保留原 id')
 
-    // 6. Mac sync graceful error + stats shape
+    // 6. Mac sync bridge validation/delegation + stats shape
     assert.deepEqual(svc.getMacSyncRecords(), [])
-    assert.throws(() => svc.pullCalendarFromMac(), /Mac 系统日历同步暂未/)
+    await assert.rejects(svc.pullCalendarFromMac(), /同步日期无效/)
+    svc.macCalendarService = { pullMonth: async payload => ({ calendar: '日程', calendars: [], events: [], payload }) }
+    const bridgedPull = await svc.pullCalendarFromMac({ startDate: '2026-12-01', endDate: '2026-12-31' })
+    assert.equal(bridgedPull.calendar, '日程')
+    assert.deepEqual(bridgedPull.payload, { startDate: '2026-12-01', endDate: '2026-12-31' })
     const stats = svc.getDailyTaskHistoryStats(today)
     for (const k of ['todayCompleted', 'weeklyDailyAverage', 'overdueCount', 'completionSampleCount']) assert.equal(typeof stats[k], 'number')
 

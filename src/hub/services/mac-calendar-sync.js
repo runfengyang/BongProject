@@ -2,7 +2,9 @@ import { planMacSync, macMarkerKey } from '@utils/calendar-mac-sync.js'
 
 const toUtcMs = value => {
   if (!value) return 0
-  const parsed = Date.parse(`${String(value).replace(' ', 'T')}Z`)
+  const text = String(value).trim()
+  const hasTz = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(text)
+  const parsed = Date.parse(hasTz ? text : `${text.replace(' ', 'T')}Z`)
   return Number.isFinite(parsed) ? parsed : 0
 }
 
