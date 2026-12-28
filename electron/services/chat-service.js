@@ -15,7 +15,8 @@ const CHAT_PARSER_VERSION = 11
 // OpenCode 增量同步断点格式版本：v2 修复了断点落在回合中间时丢消息的问题；
 // v3 只把已落定消息写入本地，旧版（≤ v2）断点一律作废并回退全量同步，顺带重写已重复追加的历史会话。
 // v4 写入真实压缩后上下文；v5 在 metadata 写入 itemId / stepId 供精确去重与按步骤穿插。
-const OPENCODE_SYNC_VERSION = 5
+// v6 将 chat_sessions.updated_at 固定为最后一条对话消息时间，kernel time.updated 改存 sync_meta.kernelUpdatedAt 做变更检测。
+const OPENCODE_SYNC_VERSION = 6
 const CHAT_TITLE = "COALESCE(NULLIF(custom_title, ''), title)"
 const MAX_TITLE_LENGTH = 200
 const MAX_SELECTED_SESSIONS = 500
@@ -995,11 +996,18 @@ class ChatService {
     const row = this.db.prepare('SELECT updated_at, parser_version, sync_meta FROM chat_sessions WHERE id = ?').get(id)
     if (!row) return true
     if (Number(row.parser_version || 0) !== CHAT_PARSER_VERSION) return true
-    if (Number(row.updated_at || 0) !== Number(updatedAt || 0)) return true
-    if (this.hasLegacyCompaction(id)) return true
     let meta = null
     try { meta = row.sync_meta ? JSON.parse(row.sync_meta) : null } catch { meta = null }
-    return Boolean(meta?.rawId && Number(meta.v || 0) !== OPENCODE_SYNC_VERSION)
+    // 新版断点（kernelUpdatedAt）单独记录 OpenCode time.updated 做远端变更检测；
+    // row.updated_at 是最后一条对话消息时间（activity_at），不与会被权限/模型/metadata 变更刷新的 time.updated 混比。
+    const storedKernelMs = Number(meta?.kernelUpdatedAt || 0)
+    if (storedKernelMs) {
+      if (storedKernelMs !== Number(updatedAt || 0)) return true
+    } else if (Number(row.updated_at || 0) !== Number(updatedAt || 0)) {
+      return true
+    }
+    if (this.hasLegacyCompaction(id)) return true
+    return Boolean(meta?.rawId && (Number(meta.v || 0) !== OPENCODE_SYNC_VERSION || !storedKernelMs))
   }
 
   // 旧同步路径（没有断点 / sync_meta 为空）写入的本地会话可能留着重复追加的消息：
@@ -1019,7 +1027,7 @@ class ChatService {
     if (!sourceId) return 0
     const id = `opencode:${sourceId}`
     const startedAt = Date.parse(String(session.created_at || '')) || Date.now()
-    const updatedAt = Date.parse(String(session.updated_at || '')) || startedAt
+    const updatedAt = Date.parse(String(session.activity_at || '')) || Date.parse(String(session.updated_at || '')) || startedAt
     const list = Array.isArray(messages) ? messages : []
     const usage = Array.isArray(usageRows) ? usageRows : []
     const isHub = session?.metadata?.bongproject?.hub || session?.isHub ? 1 : 0

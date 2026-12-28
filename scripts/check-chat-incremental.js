@@ -26,7 +26,7 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   // 1) 全量同步写入断点
   const fullMessages = [msg('user', '第一问', 1000), msg('assistant', '第一答', 2000), msg('assistant', '继续', 2500)]
   const fullUsage = [{ day: '2026-01-01', model: 'mock/m', input: 10, output: 5, cacheRead: 2, cacheWrite: 0 }]
-  chat.upsertOpenCodeSession(sessionRow(3000), fullMessages, fullUsage, { syncMeta: { v: 5, rawId: 'm3', rawTime: 3000, turnId: 't1', ordinal: 1 } })
+  chat.upsertOpenCodeSession(sessionRow(3000), fullMessages, fullUsage, { syncMeta: { v: 6, rawId: 'm3', rawTime: 3000, turnId: 't1', ordinal: 1, kernelUpdatedAt: 3000 } })
   const rowId = 'opencode:ses_inc_1'
   assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?').get(rowId).n, 3)
   let state = chat.openCodeSyncState('ses_inc_1')
@@ -37,7 +37,7 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   // 2) 增量追加：只插入新消息 + 累加 token_usage + 更新元数据
   chat.upsertOpenCodeSession(sessionRow(5000, { title: '增量会话（改名）' }), [msg('user', '第二问', 4000), msg('assistant', '第二答', 5000)], fullUsage, {
     append: true,
-    syncMeta: { v: 5, rawId: 'm5', rawTime: 5000, turnId: 't2', ordinal: 2 }
+    syncMeta: { v: 6, rawId: 'm5', rawTime: 5000, turnId: 't2', ordinal: 2, kernelUpdatedAt: 5000 }
   })
   const rows = db.db.prepare('SELECT seq, role, content FROM chat_messages WHERE session_id = ? ORDER BY seq').all(rowId)
   assert.deepEqual(rows.map(row => row.seq), [0, 1, 2, 3, 4], '追加消息 seq 连续')
@@ -54,7 +54,7 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   assert.equal(state.messageCount, 5)
 
   // 3) 增量只更新元数据（没有新消息）也能保存
-  chat.upsertOpenCodeSession(sessionRow(6000, { title: '再次改名' }), [], [], { append: true, syncMeta: { v: 5, rawId: 'm5', rawTime: 5000, turnId: 't2', ordinal: 2 } })
+  chat.upsertOpenCodeSession(sessionRow(6000, { title: '再次改名' }), [], [], { append: true, syncMeta: { v: 6, rawId: 'm5', rawTime: 5000, turnId: 't2', ordinal: 2, kernelUpdatedAt: 6000 } })
   assert.equal(db.db.prepare('SELECT title FROM chat_sessions WHERE id = ?').get(rowId).title, '再次改名')
   assert.equal(db.db.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?').get(rowId).n, 5)
   const legacyMetaRow = db.db.prepare('SELECT sync_meta FROM chat_sessions WHERE id = ?').get(rowId)
@@ -73,7 +73,7 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   assert.equal(chat.needsOpenCodeSync('ses_inc_1', 6000), true, 'v4 断点强制全量重写一次以补齐 itemId/stepId')
   assert.equal(chat.openCodeSyncState('ses_inc_1'), null, 'v4 断点不能继续增量')
   db.db.prepare('UPDATE chat_sessions SET sync_meta = ? WHERE id = ?').run(legacyMetaRow.sync_meta, rowId)
-  assert.equal(chat.openCodeSyncState('ses_inc_1').v, 5)
+  assert.equal(chat.openCodeSyncState('ses_inc_1').v, 6)
   // 3d) 没有断点但本地有消息（旧同步路径写入）：needsOpenCodeHeal 要求全量重写一次以修复重复/缺失
   db.db.prepare('UPDATE chat_sessions SET sync_meta = ? WHERE id = ?').run('', rowId)
   assert.equal(chat.openCodeSyncState('ses_inc_1'), null, '空断点不能增量')
@@ -97,7 +97,7 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
     { id: 'r3', type: 'idle', time: { created: 400 } }
   ]
   const metaFull = service.syncMetaFrom(rawDone, [{ turn_id: 'r1', ordinal: 1 }])
-  assert.equal(metaFull.v, 5)
+  assert.equal(metaFull.v, 6)
   assert.equal(metaFull.rawId, 'r3')
   assert.equal(metaFull.rawTime, 400)
   assert.equal(metaFull.turnId, 'r1')
@@ -147,10 +147,10 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   assert.equal(userMeta.turnId, 'm4')
   assert.equal(delta.syncMeta.rawId, 'm6')
   assert.equal(delta.syncMeta.ordinal, 2)
-  assert.equal(delta.syncMeta.v, 5)
+  assert.equal(delta.syncMeta.v, 6)
 
   // 8) 断点落在 user 消息上（回复还没开始或中途同步过）：后续 assistant 回复归入同一回合，不能丢
-  const afterUser = await service.getSessionDelta('ses_inc_1', { v: 5, rawId: 'm4', rawTime: 50, turnId: 'm4', ordinal: 2 })
+  const afterUser = await service.getSessionDelta('ses_inc_1', { v: 6, rawId: 'm4', rawTime: 50, turnId: 'm4', ordinal: 2 })
   assert.equal(afterUser.full, false)
   assert.deepEqual(afterUser.messages.map(m => m.role), ['assistant'], '断点在 user 消息后时，后续 assistant 回复必须写入增量')
   assert.equal(afterUser.messages[0].content, '第二答')
@@ -184,12 +184,12 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
     const list = ids.map(id => (id === 'm7' ? streamingMsg : server.get(id)))
     return { data: list, cursor: { next: pageIndex + 1 < tailPages.length ? String(pageIndex + 1) : '' } }
   }
-  const pending = await service.getSessionDelta('ses_inc_1', { v: 5, rawId: 'm3', rawTime: 40, turnId: 'm3', ordinal: 1 })
+  const pending = await service.getSessionDelta('ses_inc_1', { v: 6, rawId: 'm3', rawTime: 40, turnId: 'm3', ordinal: 1 })
   assert.equal(pending.full, false)
   assert.deepEqual(pending.messages.map(m => m.role), ['user', 'assistant'], '流式中的 assistant 不写入增量')
   assert.equal(pending.messages.some(m => m.content === '半截'), false, '未完成的半截内容不能落库')
   assert.equal(pending.syncMeta.rawId, 'm6', '断点只推进到最后一条已落定的消息')
-  chat.upsertOpenCodeSession({ ...sessionRow(8000), title: '流式增量' }, [msg('user', '旧问', 1000), msg('assistant', '旧答', 2000), msg('assistant', '旧继续', 2500)], [], { syncMeta: { v: 5, rawId: 'm3', rawTime: 40, turnId: 'm3', ordinal: 1 } })
+  chat.upsertOpenCodeSession({ ...sessionRow(8000), title: '流式增量' }, [msg('user', '旧问', 1000), msg('assistant', '旧答', 2000), msg('assistant', '旧继续', 2500)], [], { syncMeta: { v: 6, rawId: 'm3', rawTime: 40, turnId: 'm3', ordinal: 1, kernelUpdatedAt: 8000 } })
   chat.upsertOpenCodeSession(pending.session, pending.messages, pending.usage || [], { append: true, syncMeta: pending.syncMeta })
   streamingMsg = { id: 'm7', type: 'assistant', content: [{ type: 'text', text: '完整回答' }], time: { created: 90, completed: 95 } }
   const finished = await service.getSessionDelta('ses_inc_1', pending.syncMeta)
@@ -246,11 +246,11 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   assert.equal(pendingCompChat.metadata.tokensAfter, 3600)
   assert.equal(pendingCompChat.metadata.tokensAfterReal, false)
   const bfRow = { ...sessionRow(6000), id: 'ses_inc_comp_bf' }
-  chat.upsertOpenCodeSession(bfRow, [pendingCompChat], [], { syncMeta: { v: 5, rawId: 'c2', rawTime: 5000, turnId: 't1', ordinal: 1 } })
+  chat.upsertOpenCodeSession(bfRow, [pendingCompChat], [], { syncMeta: { v: 6, rawId: 'c2', rawTime: 5000, turnId: 't1', ordinal: 1, kernelUpdatedAt: 6000 } })
   const bfId = 'opencode:ses_inc_comp_bf'
   chat.upsertOpenCodeSession({ ...bfRow, updated_at: new Date(6000).toISOString() }, [{ role: 'assistant', content: '后续回复', createdAt: 5030, metadata: { turnId: 't1', ordinal: 1 } }], [], {
     append: true,
-    syncMeta: { v: 5, rawId: 'a2', rawTime: 5040, turnId: 't1', ordinal: 1 },
+    syncMeta: { v: 6, rawId: 'a2', rawTime: 5040, turnId: 't1', ordinal: 1, kernelUpdatedAt: 6000 },
     compactionCandidates: [{ at: 5028, tokens: 38933 }]
   })
   const bfRows = db.db.prepare('SELECT seq, metadata_json FROM chat_messages WHERE session_id = ? ORDER BY seq').all(bfId)
@@ -309,6 +309,51 @@ const msg = (role, content, createdAt) => ({ role, content, createdAt, metadata:
   assert.deepEqual(mergedTranscript.map(t => t.type), ['user', 'reasoning-group', 'assistant', 'activity', 'reasoning-group', 'activity'], '端到端：文本在本步工具卡之前，第二步工具不混入第一步')
   assert.equal(mergedTranscript[2].message.content, v5Text)
   assert.equal(mergedTranscript[3].items.length, 1)
+
+
+  // v6: kernel time.updated 被权限/模型/metadata 批量刷新时，侧栏对话时间与排序保持真实最后消息时间
+  const tSid = 'ses_time_v6'
+  const tMsgs = [
+    { id: 'tu1', type: 'user', text: '继续', time: { created: 5000 } },
+    { id: 'ta1', type: 'assistant', content: [{ type: 'text', text: '完成' }], time: { created: 6000, completed: 9000 } }
+  ]
+  assert.equal(service.lastActivityAtOf([{ type: 'user', time: { created: 100 } }, { type: 'idle', time: { created: 999 } }], 50), 100, 'idle 事件时间不参与对话时间计算')
+  let kernelUpdatedIso = new Date(999000).toISOString()
+  service.getSession = async id => ({ id, title: '时间测试', created_at: new Date(1000).toISOString(), updated_at: kernelUpdatedIso, model: 'mock/m' })
+  service.fetchMessages = async () => tMsgs
+  const fullT = await service.getSessionSync(tSid)
+  assert.equal(fullT.session.activity_at, new Date(9000).toISOString(), 'activity_at 取最后一条 assistant 完成时间而非 kernel time.updated')
+  assert.equal(fullT.syncMeta.kernelUpdatedAt, 999000)
+  assert.equal(fullT.syncMeta.activityAt, 9000)
+  assert.equal(fullT.syncMeta.v, 6)
+  chat.upsertOpenCodeSession(fullT.session, fullT.messages, fullT.usage || [], { syncMeta: fullT.syncMeta })
+  assert.equal(db.db.prepare('SELECT updated_at FROM chat_sessions WHERE id = ?').get('opencode:' + tSid).updated_at, 9000, 'chat_sessions.updated_at 写入最后消息时间')
+  assert.equal(chat.openCodeSyncState(tSid).activityAt, 9000)
+  assert.equal(chat.needsOpenCodeSync(tSid, 999000), false, 'row.updated_at(9000) 与 kernel time.updated(999000) 不同也不再误报需同步')
+
+  // 权限批量 PATCH 把 kernel time.updated 推到 999999，无新消息 -> 对话时间与排序不变，变更标记吸收
+  kernelUpdatedIso = new Date(999999).toISOString()
+  assert.equal(chat.needsOpenCodeSync(tSid, 999999), true, 'kernel time.updated 变化仍能触发一次同步')
+  const afterPerm = await service.getSessionSync(tSid)
+  chat.upsertOpenCodeSession(afterPerm.session, afterPerm.messages, afterPerm.usage || [], { syncMeta: afterPerm.syncMeta })
+  assert.equal(db.db.prepare('SELECT updated_at FROM chat_sessions WHERE id = ?').get('opencode:' + tSid).updated_at, 9000, '权限同步刷新 time.updated 后对话显示时间纹丝不动')
+  assert.equal(chat.needsOpenCodeSync(tSid, 999999), false, '同步后 kernelUpdatedAt 对齐，不再循环重同步')
+
+  // 新真实用户消息到达 -> 对话时间推进到新消息时间
+  tMsgs.push({ id: 'tu2', type: 'user', text: '再改下', time: { created: 12000 } })
+  kernelUpdatedIso = new Date(120500).toISOString()
+  const afterNewMsg = await service.getSessionSync(tSid)
+  chat.upsertOpenCodeSession(afterNewMsg.session, afterNewMsg.messages, afterNewMsg.usage || [], { syncMeta: afterNewMsg.syncMeta })
+  assert.equal(db.db.prepare('SELECT updated_at FROM chat_sessions WHERE id = ?').get('opencode:' + tSid).updated_at, 12000, '新对话消息到达后时间正常前进')
+
+  // 增量只有 idle 行（无新 user/assistant）时 activity_at 沿用断点 activityAt
+  const cpT = chat.openCodeSyncState(tSid)
+  service.fetchMessagesSince = async () => ({ full: false, messages: [{ id: 'tidle', type: 'idle', time: { created: 121000 } }] })
+  kernelUpdatedIso = new Date(121000).toISOString()
+  const emptyDelta = await service.getSessionDelta(tSid, cpT)
+  assert.equal(emptyDelta.session.activity_at, new Date(12000).toISOString(), '纯 idle 增量保持原对话时间')
+  assert.equal(emptyDelta.syncMeta.activityAt, 12000)
+  assert.equal(emptyDelta.syncMeta.kernelUpdatedAt, 121000)
 
   console.log('chat incremental sync check passed')
 })().catch(error => {

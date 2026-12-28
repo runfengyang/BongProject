@@ -2256,7 +2256,7 @@ function setupHandlers() {
     let rowId = ''
     try {
       const data = await opencodeKernel.getSessionSync(created.id)
-      chatService.upsertOpenCodeSession(data.session || created, data.messages || [], data.usage || [])
+      chatService.upsertOpenCodeSession(data.session || created, data.messages || [], data.usage || [], { syncMeta: data.syncMeta || null, compactionCandidates: data.compactionCandidates || [] })
       chatService.refreshProjectLinks()
       rowId = `opencode:${created.id}`
     } catch { /* 索引同步失败时前端仍会重试刷新 */ }

@@ -12,7 +12,8 @@ const REQUEST_TIMEOUT = 20000
 const UPLOAD_LIMIT = 200 * 1024 * 1024
 // 与 chat-service.js 的 OPENCODE_SYNC_VERSION 保持一致；v4 写入真实压缩后上下文 tokensAfterReal 并去重压缩卡片。
 // v5 在 metadata 写入 itemId / stepId，文本 created_at 对齐文本 part 起点，供按 itemId 精确去重与按步骤穿插。
-const OPENCODE_SYNC_VERSION = 5
+// v6 把对话活动时间 activityAt（最后一条 user/assistant 消息时间）与 kernel time.updated（存 sync_meta.kernelUpdatedAt）分开。
+const OPENCODE_SYNC_VERSION = 6
 // 全局技能清单瘦身（skill-listing.json 可关闭）：OpenCode 每个会话都会把已注册技能的
 // name+description 注入 system prompt，用户 ~/.agents/skills 等目录里的几百个通用技能约 3 万 tokens。
 // 把它们镜像到 profile/skill-index/，仅在 frontmatter 加 metadata.opencode/autoinvoke: false（不进自动清单，
@@ -3502,31 +3503,71 @@ class OpenCodeKernelService {
     return out
   }
 
+  // 最后一条真实对话消息时间：OpenCode 的 time.updated 会在改权限/模型/agent/metadata/title 时也刷新，
+  // 不能用来当对话时间。assistant 取完成时间（流式中退开始时间），user 取创建时间，忽略 idle/system。
+  lastActivityAtOf(messages = [], fallback = 0) {
+    let max = 0
+    for (const message of messages || []) {
+      if (!message || (message.type !== 'user' && message.type !== 'assistant')) continue
+      const stamp = message.type === 'assistant'
+        ? (Number(message.time?.completed) || Number(message.time?.created) || 0)
+        : (Number(message.time?.created) || 0)
+      if (stamp > max) max = stamp
+    }
+    return max || Number(fallback) || 0
+  }
+
   async getSessionDelta(sessionId, checkpoint) {
     const session = await this.getSession(sessionId)
+    const kernelUpdatedMs = Date.parse(String(session?.updated_at || '')) || 0
     const since = await this.fetchMessagesSince(sessionId, checkpoint)
     if (since.full) return { full: true }
+    const activityAt = this.lastActivityAtOf(since.messages, Number(checkpoint?.activityAt) || 0) || Date.parse(String(session?.created_at || '')) || Date.now()
+    const sessionOut = { ...session, activity_at: new Date(activityAt).toISOString() }
     const settled = settledSyncMessages(since.messages)
     const compactionCandidates = this.compactionCandidatesFrom(settled)
-    if (!settled.length) return { full: false, session, messages: [], usage: [], compactionCandidates, syncMeta: checkpoint }
+    if (!settled.length) {
+      return {
+        full: false,
+        session: sessionOut,
+        messages: [],
+        usage: [],
+        compactionCandidates,
+        syncMeta: checkpoint ? { ...checkpoint, kernelUpdatedAt: kernelUpdatedMs, activityAt } : checkpoint
+      }
+    }
     const turns = (await this.convertMessagesToTurns(settled, { sessionId, initialTurn: { turn_id: checkpoint.turnId, ordinal: checkpoint.ordinal } })) || []
+    const syncMeta = this.syncMetaFrom(settled, turns, checkpoint)
     return {
       full: false,
-      session,
+      session: sessionOut,
       messages: this.chatMessagesFromTurns(turns),
       usage: this.usageRowsFromMessages(settled, modelKey(session?.model)),
       compactionCandidates,
-      syncMeta: this.syncMetaFrom(settled, turns, checkpoint)
+      syncMeta: syncMeta ? { ...syncMeta, kernelUpdatedAt: kernelUpdatedMs, activityAt } : syncMeta
     }
   }
 
   async getSessionSync(sessionId) {
     const session = await this.getSession(sessionId)
-    const rawMessages = settledSyncMessages(await this.fetchMessages(sessionId))
+    const kernelUpdatedMs = Date.parse(String(session?.updated_at || '')) || 0
+    const fetched = await this.fetchMessages(sessionId)
+    const rawMessages = settledSyncMessages(fetched)
+    const activityAt = this.lastActivityAtOf(fetched, Date.parse(String(session?.created_at || '')) || Date.now())
+    const sessionOut = { ...session, activity_at: new Date(activityAt).toISOString() }
     const turns = (await this.convertMessagesToTurns(rawMessages, { sessionId })) || []
     const usage = this.usageRowsFromMessages(rawMessages, modelKey(session?.model))
     const messages = this.chatMessagesFromTurns(turns)
-    return { session, turns, messages, usage, compactionCandidates: this.compactionCandidatesFrom(rawMessages), messageCount: messages.length, syncMeta: this.syncMetaFrom(rawMessages, turns) }
+    const syncMeta = this.syncMetaFrom(rawMessages, turns)
+    return {
+      session: sessionOut,
+      turns,
+      messages,
+      usage,
+      compactionCandidates: this.compactionCandidatesFrom(rawMessages),
+      messageCount: messages.length,
+      syncMeta: syncMeta ? { ...syncMeta, kernelUpdatedAt: kernelUpdatedMs, activityAt } : syncMeta
+    }
   }
 
   /* ------------------------------------------------------------------ */
