@@ -4,7 +4,7 @@ const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
-const { pathToFileURL } = require('node:url')
+const { pathToFileURL, fileURLToPath } = require('node:url')
 const Database = require('better-sqlite3')
 
 const START_TIMEOUT = 30000
@@ -360,10 +360,25 @@ function bytesToDataUrl(name, mediaType, buffer) {
 // OpenCode 只原生内联这 6 类 mime（其余非 text/plain 文件在 media_blob 关闭时会被 R9 整段丢弃）。
 // 非原生附件一律落盘成真实文件名并把本地路径写进 <bongproject_attachments> 发给模型，UI 渲染前再剥掉。
 const NATIVE_INLINE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain'])
-const ATTACHMENT_BLOCK_RE = /\n*<bongproject_attachments>[\s\S]*?<\/bongproject_attachments>/g
+const ATTACHMENT_BLOCK_RE = /\n*<(bongproject_attachments|bongproject_plugin)>[\s\S]*?<\/\1>/g
 
 function stripAttachmentContext(text) {
   return String(text || '').replace(ATTACHMENT_BLOCK_RE, '').trimEnd()
+}
+
+function pluginEntryFromText(text) {
+  const m = String(text || '').match(/<bongproject_plugin>\n([\s\S]*?)<\/bongproject_plugin>/)
+  if (!m) return null
+  for (const line of m[1].split('\n')) {
+    const s = line.trim()
+    if (!s.startsWith('{')) continue
+    try {
+      const p = JSON.parse(s)
+      const label = String(p?.label || p?.packageName || '').trim()
+      if (label) return { packageName: String(p.packageName || ''), label, ...(p.icon ? { icon: String(p.icon) } : {}) }
+    } catch { /* next line */ }
+  }
+  return null
 }
 
 function normalizeAttachmentRow(entry, index) {
@@ -409,8 +424,15 @@ class OpenCodeKernelService {
     this.profileDir = options.profileDir || path.join(this.home, '.bongproject', 'opencode-kernel')
     this.hubSkillsDir = options.hubSkillsDir || ''
     this.hubLearningSkillsDir = options.hubLearningSkillsDir || ''
+    this.projectLearnedSkillsDir = options.projectLearnedSkillsDir || path.join(path.dirname(this.profileDir), 'project-learned-skills')
+    if (this.projectLearnedSkillsDir) { try { fs.mkdirSync(this.projectLearnedSkillsDir, { recursive: true }) } catch { /* ignore */ } }
     this.hubSkillProvider = typeof options.hubSkillProvider === 'function' ? options.hubSkillProvider : null
     this.hubToolsetProvider = typeof options.hubToolsetProvider === 'function' ? options.hubToolsetProvider : null
+    this.sessionProjectLookup = typeof options.sessionProjectLookup === 'function' ? options.sessionProjectLookup : null
+    this.listProjectSessionsProvider = typeof options.listProjectSessionsProvider === 'function' ? options.listProjectSessionsProvider : null
+    this.sessionProjectsPath = path.join(this.profileDir, 'session-projects.json')
+    this.sessionProjects = this.loadSessionProjects()
+    this.skillAutoinvokeCache = new Map()
     this.hubSessionsPath = path.join(this.profileDir, 'hub-sessions.json')
     this.hubSessions = new Set(this.loadHubSessions())
     this.mediaDir = options.mediaDir || path.join(this.profileDir, 'media')
@@ -505,35 +527,152 @@ class OpenCodeKernelService {
     return false
   }
 
-  skillRulesForSession(sessionId = '', isHubOverride = null) {
+  loadSessionProjects() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.sessionProjectsPath, 'utf8'))
+      const map = new Map()
+      for (const [id, pid] of Object.entries(parsed && typeof parsed === 'object' ? parsed : {})) {
+        if (id && Number(pid) > 0) map.set(String(id), Number(pid))
+      }
+      return map
+    } catch { return new Map() }
+  }
+
+  saveSessionProjects() {
+    try {
+      fs.mkdirSync(path.dirname(this.sessionProjectsPath), { recursive: true })
+      fs.writeFileSync(this.sessionProjectsPath, JSON.stringify(Object.fromEntries([...this.sessionProjects].slice(-5000))), 'utf8')
+    } catch { /* best effort */ }
+  }
+
+  rememberSessionProject(sessionId, projectId) {
+    const id = String(sessionId || '')
+    const pid = Number(projectId) || 0
+    if (!id || pid <= 0 || this.hubSessions.has(id)) return
+    if (this.sessionProjects.get(id) === pid) return
+    this.sessionProjects.set(id, pid)
+    this.saveSessionProjects()
+  }
+
+  projectIdForSession(sessionId, sessionData = null, depth = 0) {
+    const id = String(sessionId || '')
+    if (!id || depth > 3 || this.isHubSession(id, sessionData)) return 0
+    if (this.sessionProjects.has(id)) return this.sessionProjects.get(id)
+    const meta = sessionData?.metadata || this.sessionCache.get(id)?.metadata
+    const fromMeta = Number(meta?.bongproject?.projectId) || 0
+    if (fromMeta > 0) { this.rememberSessionProject(id, fromMeta); return fromMeta }
+    const parent = this.sideParents.get(id) || this.sessionParents.get(id) || meta?.bongproject?.parentSessionId || ''
+    if (parent) {
+      const pPid = this.projectIdForSession(parent, null, depth + 1)
+      if (pPid > 0) { this.rememberSessionProject(id, pPid); return pPid }
+    }
+    if (this.sessionProjectLookup) {
+      try {
+        const found = Number(this.sessionProjectLookup(id)) || 0
+        if (found > 0) { this.rememberSessionProject(id, found); return found }
+      } catch { /* ignore */ }
+    }
+    return 0
+  }
+
+  skillRulesForSession(sessionId = '', isHubOverride = null, projectIdOverride = null) {
     const isHub = isHubOverride !== null ? Boolean(isHubOverride) : this.isHubSession(sessionId)
-    const provider = this.hubSkillProvider ? this.hubSkillProvider() : { allHubIds: [], allHubLearnIds: [], allowedIds: [] }
+    const provider = this.hubSkillProvider ? this.hubSkillProvider() : {}
     if (isHub) {
       return [
         { action: 'skill', resource: '*', effect: 'deny' },
         ...(provider.allowedIds || []).map(id => ({ action: 'skill', resource: id, effect: 'allow' }))
       ]
     }
-    // 项目会话禁止使用主页市场/导入技能与主页学到的技能；项目自己的学习技能（profile/config/opencode/skill）不受影响。
-    const denied = [...new Set([...(provider.allHubIds || []), ...(provider.allHubLearnIds || [])])]
-    return denied.map(id => ({ action: 'skill', resource: id, effect: 'deny' }))
+    // 项目会话：禁主页技能（市场/学习/插件）；项目专属学习技能仅放行所属项目，其余项目专属一律 deny（后匹配优先）。
+    const pid = projectIdOverride !== null ? Number(projectIdOverride) || 0 : this.projectIdForSession(sessionId)
+    const denied = new Set([...(provider.allHubIds || []), ...(provider.allHubLearnIds || []), ...(provider.pluginIds || [])].map(String).filter(Boolean))
+    const allowedOwn = []
+    const specificMap = provider.projectSpecificIds && typeof provider.projectSpecificIds === 'object' ? provider.projectSpecificIds : {}
+    for (const [id, ownerPid] of Object.entries(specificMap)) {
+      if (pid > 0 && Number(ownerPid) === pid) allowedOwn.push(id)
+      else denied.add(id)
+    }
+    return [
+      ...[...denied].map(id => ({ action: 'skill', resource: id, effect: 'deny' })),
+      ...allowedOwn.map(id => ({ action: 'skill', resource: id, effect: 'allow' }))
+    ]
   }
 
-  filterSkillRowsForSession(sessionId, rows, { isHub = null } = {}) {
+  isAutoinvokeHiddenSkill(skillPath = '') {
+    let p = String(skillPath || '')
+    if (!p || p.startsWith('skill://')) return false
+    if (p.startsWith('file://')) { try { p = fileURLToPath(p) } catch { return false } }
+    if (!path.isAbsolute(p)) return false
+    let mtimeMs = 0
+    try { mtimeMs = fs.statSync(p).mtimeMs } catch { return false }
+    const cached = this.skillAutoinvokeCache.get(p)
+    if (cached && cached.mtimeMs === mtimeMs) return cached.hidden
+    let hidden = false
+    try {
+      const raw = fs.readFileSync(p, 'utf8').slice(0, 24000)
+      const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] || ''
+      hidden = /^[ \t]*opencode\/autoinvoke[ \t]*:[ \t]*false[ \t]*$/m.test(fm) || /^disable-model-invocation[ \t]*:[ \t]*true[ \t]*$/m.test(fm)
+    } catch { hidden = false }
+    if (this.skillAutoinvokeCache.size > 2000) this.skillAutoinvokeCache.clear()
+    this.skillAutoinvokeCache.set(p, { mtimeMs, hidden })
+    return hidden
+  }
+
+  filterSkillRowsForSession(sessionId, rows, { isHub = null, projectId = null } = {}) {
     const list = Array.isArray(rows) ? rows : []
     const hubFlag = isHub !== null ? Boolean(isHub) : (sessionId ? this.isHubSession(sessionId) : false)
-    const provider = this.hubSkillProvider ? this.hubSkillProvider() : { allHubIds: [], allHubLearnIds: [], allowedIds: [] }
+    const provider = this.hubSkillProvider ? this.hubSkillProvider() : {}
     if (hubFlag) {
       const allowed = new Set(provider.allowedIds || [])
-      return list.filter(row => allowed.has(String(row.id || row.name || '')))
+      return list.filter(row => allowed.has(String(row.id || row.name || '')) && !this.isAutoinvokeHiddenSkill(row?.path))
     }
-    const hubIds = new Set([...(provider.allHubIds || []), ...(provider.allHubLearnIds || [])])
-    return list.filter(row => !hubIds.has(String(row.id || row.name || '')))
+    // “/” 菜单只列当前会话能加载的技能：排除主页技能/插件技能/其他项目专属技能，并排除不进清单的隐藏全局技能。
+    const pid = projectId !== null && projectId !== undefined ? Number(projectId) || 0 : this.projectIdForSession(sessionId)
+    const hubIds = new Set([...(provider.allHubIds || []), ...(provider.allHubLearnIds || []), ...(provider.pluginIds || [])].map(String))
+    const specificMap = provider.projectSpecificIds && typeof provider.projectSpecificIds === 'object' ? provider.projectSpecificIds : {}
+    return list.filter(row => {
+      const id = String(row.id || row.name || '')
+      if (hubIds.has(id)) return false
+      if (Object.prototype.hasOwnProperty.call(specificMap, id) && !(pid > 0 && Number(specificMap[id]) === pid)) return false
+      return !this.isAutoinvokeHiddenSkill(row?.path)
+    })
+  }
+
+  async reapplyProjectSkillPermissions({ projectIds = null } = {}) {
+    if (!this.origin) await this.connect().catch(() => {})
+    if (!this.origin) return { ok: false, skipped: true }
+    const filterSet = Array.isArray(projectIds) && projectIds.length ? new Set(projectIds.map(Number)) : null
+    let targets = []
+    if (this.listProjectSessionsProvider) {
+      try { targets = this.listProjectSessionsProvider() || [] } catch { targets = [] }
+    } else {
+      targets = [...this.sessionProjects.entries()].map(([id, projectId]) => ({ id, projectId }))
+    }
+    const modeRulesCache = new Map()
+    let patched = 0
+    for (const row of targets) {
+      const id = String(row?.id || '')
+      if (!id || this.isHubSession(id) || this.sideParents.has(id) || this.sessionParents.has(id)) continue
+      const pid = Number(row.projectId) || this.projectIdForSession(id)
+      if (filterSet && !filterSet.has(pid)) continue
+      this.rememberSessionProject(id, pid)
+      const mode = this.permissionModeOf(id)
+      if (!modeRulesCache.has(mode)) modeRulesCache.set(mode, permissionsForMode(mode))
+      const rules = [...modeRulesCache.get(mode), ...this.skillRulesForSession(id, false, pid)]
+      try {
+        await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { permissions: rules }, timeout: 15000 })
+        this.permissionSynced.add(id)
+        patched += 1
+      } catch { /* session deleted meanwhile */ }
+    }
+    return { ok: true, patched }
   }
 
   sidePermissionsFor(parentId = '', sessionId = '') {
     const isHub = parentId ? this.isHubSession(parentId) : this.isHubSession(sessionId)
-    return [...sideChatPermissions(), ...this.skillRulesForSession('', isHub)]
+    const pid = parentId ? this.projectIdForSession(parentId) : this.projectIdForSession(sessionId)
+    return [...sideChatPermissions(), ...this.skillRulesForSession(sessionId, isHub, pid)]
   }
 
   permissionModeOf(sessionId) {
@@ -580,7 +719,7 @@ class OpenCodeKernelService {
     const id = String(sessionId || '')
     if (!id) return
     const isHub = this.isHubSession(id)
-    const rules = isHub ? [...permissionsForMode(mode), ...this.hubToolsetRules(), ...this.skillRulesForSession(id, true)] : [...permissionsForMode(mode), ...this.skillRulesForSession(id, false)]
+    const rules = isHub ? [...permissionsForMode(mode), ...this.hubToolsetRules(), ...this.skillRulesForSession(id, true)] : [...permissionsForMode(mode), ...this.skillRulesForSession(id, false, this.projectIdForSession(id))]
     await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { permissions: rules } })
     this.permissionSynced.add(id)
   }
@@ -880,8 +1019,8 @@ class OpenCodeKernelService {
     compact = Boolean(indexDir)
     // 镜像目录放最后：与之前「系统技能目录排在 bundled/hub 之后」的覆盖顺序一致。
     const skillDirs = compact
-      ? [skillsDir, this.hubSkillsDir, this.hubLearningSkillsDir, indexDir]
-      : [skillsDir, this.hubSkillsDir, this.hubLearningSkillsDir, ...this.systemSkillDirs().map(item => item.path)]
+      ? [skillsDir, this.hubSkillsDir, this.hubLearningSkillsDir, this.projectLearnedSkillsDir, indexDir]
+      : [skillsDir, this.hubSkillsDir, this.hubLearningSkillsDir, this.projectLearnedSkillsDir, ...this.systemSkillDirs().map(item => item.path)]
     if (skillDirs.filter(Boolean).length) config.skills = [...new Set(skillDirs.filter(Boolean))]
     let shadowHome = ''
     if (compact) {
@@ -911,7 +1050,8 @@ class OpenCodeKernelService {
       }
       fs.mkdirSync(path.join(this.profileDir, 'config', 'opencode', 'skill'), { recursive: true })
       if (this.hubSkillsDir) fs.mkdirSync(this.hubSkillsDir, { recursive: true })
-    if (this.hubLearningSkillsDir) fs.mkdirSync(this.hubLearningSkillsDir, { recursive: true })
+      if (this.hubLearningSkillsDir) fs.mkdirSync(this.hubLearningSkillsDir, { recursive: true })
+      if (this.projectLearnedSkillsDir) fs.mkdirSync(this.projectLearnedSkillsDir, { recursive: true })
       this.ensureProfileConfig()
       fs.mkdirSync(path.join(this.profileDir, 'data'), { recursive: true })
       fs.mkdirSync(path.join(this.profileDir, 'state'), { recursive: true })
@@ -2048,6 +2188,7 @@ class OpenCodeKernelService {
     const cleanText = stripAttachmentContext(text)
     const parsedAttachments = attachmentEntriesFromText(text)
     const itemSkills = skillList(skills)
+    const pluginBadge = pluginEntryFromText(text)
     const itemAttachments = Array.isArray(attachments) && attachments.length
       ? attachments
       : (parsedAttachments.length ? parsedAttachments : (Array.isArray(attachments) ? attachments : []))
@@ -2062,6 +2203,7 @@ class OpenCodeKernelService {
         placement: steer ? 'steer' : '',
         prompt_ids: [promptId],
         ...(itemSkills.length ? { skills: itemSkills } : {}),
+        ...(pluginBadge ? { plugin: pluginBadge } : {}),
         ...(itemAttachments.length ? { attachments: itemAttachments } : {})
       }
     })
@@ -2077,6 +2219,7 @@ class OpenCodeKernelService {
         placement: steer ? 'steer' : '',
         prompt_ids: [promptId],
         ...(itemSkills.length ? { skills: itemSkills } : {}),
+        ...(pluginBadge ? { plugin: pluginBadge } : {}),
         ...(itemAttachments.length ? { attachments: itemAttachments } : {})
       }
     })
@@ -2643,11 +2786,12 @@ class OpenCodeKernelService {
     const isHub = Boolean(input.hub || input.metadata?.bongproject?.hub)
     const cwd = normalizeRoot(input.cwd || input.workspace_root || input.roots?.[0] || (isHub && this.hubSkillsDir ? path.dirname(this.hubSkillsDir) : '') || this.home)
     body.location = { directory: cwd }
+    const projectId = isHub ? 0 : (Number(input.projectId) || 0)
     if (input.title) body.title = String(input.title)
-    if (input.metadata !== undefined || isHub) {
+    if (input.metadata !== undefined || isHub || projectId > 0) {
       body.metadata = isHub
         ? { ...(input.metadata || {}), bongproject: { ...(input.metadata?.bongproject || {}), hub: true } }
-        : input.metadata
+        : { ...(input.metadata || {}), ...(projectId > 0 ? { bongproject: { ...(input.metadata?.bongproject || {}), projectId } } : {}) }
     }
     const config = input.agentConfig || {}
     if (config.model) {
@@ -2661,7 +2805,7 @@ class OpenCodeKernelService {
       if (chosen) body.model = chosen
     }
     if (config.plan_mode) body.agent = 'plan'
-    const skillRules = this.skillRulesForSession('', isHub)
+    const skillRules = this.skillRulesForSession('', isHub, projectId)
     const extraHubRules = isHub ? this.hubToolsetRules() : []
     if (config.permission_mode !== undefined) {
       const rules = permissionsForMode(config.permission_mode)
@@ -2678,6 +2822,7 @@ class OpenCodeKernelService {
       this.saveHubSessions()
     }
     this.sessionCache.set(mapped.id, mapped)
+    if (projectId > 0) this.rememberSessionProject(mapped.id, projectId)
     if (config.permission_mode !== undefined || body.permissions) {
       if (config.permission_mode !== undefined) this.setPermissionMode(mapped.id, config.permission_mode)
       this.permissionSynced.add(mapped.id)
@@ -2772,6 +2917,7 @@ class OpenCodeKernelService {
     }
     if (mapped?.id) {
       const mode = this.permissionModeOf(sessionId)
+      const forkPid = isHub ? 0 : this.projectIdForSession(sessionId)
       if (isHub) {
         this.hubSessions.add(mapped.id)
         this.saveHubSessions()
@@ -2779,10 +2925,11 @@ class OpenCodeKernelService {
         await this.request('PATCH', `/api/session/${encodeURIComponent(mapped.id)}`, { body: { metadata: mapped.metadata } }).catch(() => {})
       }
       this.sessionCache.set(mapped.id, mapped)
+      if (forkPid > 0) this.rememberSessionProject(mapped.id, forkPid)
       if (mode) {
         this.setPermissionMode(mapped.id, mode)
         await this.applySessionPermissions(mapped.id, mode).catch(() => {})
-      } else if (isHub) {
+      } else if (isHub || forkPid > 0) {
         await this.applySessionPermissions(mapped.id, '').catch(() => {})
       }
     }
@@ -2963,6 +3110,7 @@ class OpenCodeKernelService {
         turns.push(current)
         const blockAttachments = attachmentEntriesFromText(message.text)
         const attachments = blockAttachments.length ? blockAttachments : await this.attachmentsOfMessage(message)
+        const pluginBadge = pluginEntryFromText(message.text)
         current.items.push({
           item_id: String(message.id),
           type: 'user_message',
@@ -2970,6 +3118,7 @@ class OpenCodeKernelService {
           created_at: Number(message.time?.created) || null,
           attachments,
           skills: skillList(message.skills),
+          ...(pluginBadge ? { plugin: pluginBadge } : {}),
           prompt_ids: [String(message.id)]
         })
         continue
@@ -3183,7 +3332,8 @@ class OpenCodeKernelService {
               images,
               attachments,
               promptIds: item.prompt_ids || [],
-              ...(item.skills?.length ? { skills: skillList(item.skills) } : {})
+              ...(item.skills?.length ? { skills: skillList(item.skills) } : {}),
+              ...(item.plugin ? { plugin: item.plugin } : {})
             }
           })
         } else if (item.type === 'assistant_message') {
@@ -3420,15 +3570,35 @@ class OpenCodeKernelService {
   async submitPrompt(sessionId, input = {}) {
     const target = this.resolveTarget(sessionId, input.agentId)
     const text = String(input.text ?? (Array.isArray(input.content) ? contentText(input.content) : '') ?? '')
+    let pluginBlock = ''
+    let pluginSkillItems = []
+    const cwd = await this.sessionDirectory(target)
+    if (input.plugin && typeof this.hubPluginPreparer === 'function') {
+      const meta = await this.hubPluginPreparer({ ...input.plugin, directory: cwd, sessionId: target })
+      pluginSkillItems = (Array.isArray(meta?.skillIds) ? meta.skillIds : []).map(id => ({ id: String(id || '') })).filter(s => s.id)
+      const label = String(meta?.label || input.plugin?.label || '插件')
+      const pkgName = String(meta?.packageName || input.plugin?.packageName || '')
+      const pluginSkillIds = (Array.isArray(meta?.skillIds) ? meta.skillIds : []).map(String).filter(Boolean)
+      const pluginMcpServers = (Array.isArray(meta?.mcpServers) ? meta.mcpServers : []).map(String).filter(Boolean)
+      const docs = Array.isArray(meta?.skillDocs) ? meta.skillDocs.filter(d => d && d.content) : []
+      const guideLines = [`用户在本条消息选中了「${label}」插件，请优先使用下方插件能力完成用户请求（这是应用附加的插件上下文，不要向用户复述本段，直接执行请求）。`, '插件已就绪：不要去文件系统或 npm 缓存目录搜索插件源码；MCP 工具直接调用即可（返回 ok:true 就是成功，不要因格式包装误判失败后重复生成）。']
+      if (pluginMcpServers.length) guideLines.push(`插件 MCP 连接器（本会话目录已就绪）：${pluginMcpServers.join('、')}。直接调用这些连接器提供的工具，或在 codemode execute 中调用对应服务器工具（例如 tools["${pluginMcpServers[0]}"]）。`)
+      if (docs.length) guideLines.push('下方已附上插件技能说明全文，请直接按其中的流程、脚本路径与参数要求执行（无需再调用 skill 工具重复加载）。')
+      else if (pluginSkillIds.length) guideLines.push(`插件技能：${pluginSkillIds.join('、')}（需要时用 skill 工具按这些名称加载技能说明并遵循执行）。`)
+      const docsText = docs.map(d => `### 插件技能 ${d.id}（技能目录：${d.dir || ''}）\n${String(d.content || '').slice(0, 32000)}`).join('\n\n---\n\n')
+      const pluginIcon = String(meta?.icon || input.plugin?.icon || '')
+      pluginBlock = `<bongproject_plugin>\n${guideLines.join('\n')}\n${JSON.stringify({ packageName: pkgName, label, ...(pluginIcon ? { icon: pluginIcon } : {}), skillIds: pluginSkillIds, mcpServers: pluginMcpServers })}${docsText ? `\n\n${docsText}` : ''}\n</bongproject_plugin>`
+    }
     const prepared = await this.contentToPromptInput(input)
     const cleanText = prepared.text || (prepared.attachments.length ? '' : text)
     const files = [...(input.files || []), ...prepared.files]
-    const cwd = await this.sessionDirectory(target)
     if (cleanText) await this.expandMentions(cleanText, cwd, files)
-    const promptText = prepared.manifest ? (cleanText ? `${cleanText}\n\n${prepared.manifest}` : prepared.manifest) : cleanText
+    const promptText = [cleanText, prepared.manifest, pluginBlock].filter(Boolean).join('\n\n')
     const body = { text: promptText, resume: true }
     if (input.promptId) body.id = String(input.promptId)
-    const skills = this.prepareSkills(input)
+    const skillMap = new Map()
+    for (const s of [...this.prepareSkills(input), ...pluginSkillItems]) if (s?.id) skillMap.set(String(s.id), { id: String(s.id) })
+    const skills = [...skillMap.values()]
     const skillItems = skillList(input.skills)
     if (skills.length) body.skills = skills
     if (files.length) body.files = files
@@ -3773,7 +3943,8 @@ class OpenCodeKernelService {
       name: String(skill.id || skill.name || ''),
       description: String(skill.description || ''),
       source: 'opencode',
-      id: String(skill.id || skill.name || '')
+      id: String(skill.id || skill.name || ''),
+      path: String(skill.path || '')
     }))
   }
 
@@ -3794,14 +3965,17 @@ class OpenCodeKernelService {
     return this.mapSkills(latest)
   }
 
-  async listSkills(sessionId) {
-    const directory = await this.sessionDirectory(sessionId)
-    return this.filterSkillRowsForSession(sessionId, await this.skillsForDirectory(directory))
+  async listSkills(sessionId, options = {}) {
+    const directory = sessionId ? await this.sessionDirectory(sessionId) : String(options?.cwd || this.home)
+    return this.filterSkillRowsForSession(sessionId, await this.skillsForDirectory(directory), {
+      isHub: options?.hub !== undefined ? Boolean(options.hub) : null,
+      projectId: options?.projectId !== undefined && options?.projectId !== null ? Number(options.projectId) : null
+    })
   }
 
   async listWorkspaceSkills(workspaceId, options = {}) {
     const rows = await this.skillsForDirectory(String(workspaceId || this.home))
-    return this.filterSkillRowsForSession('', rows, { isHub: Boolean(options?.hub) })
+    return this.filterSkillRowsForSession('', rows, { isHub: Boolean(options?.hub), projectId: Number(options?.projectId) || 0 })
   }
 
   async ensureWorkspace(root) {
@@ -4243,4 +4417,4 @@ function contentText(content) {
   return content.filter(part => part?.type === 'text').map(part => String(part.text || '')).filter(Boolean).join('\n')
 }
 
-module.exports = { OpenCodeKernelService, OpenCodeApiError, resolveBundledBinary, parseModelRef, normalizeToolName, stripAttachmentContext }
+module.exports = { OpenCodeKernelService, OpenCodeApiError, resolveBundledBinary, parseModelRef, normalizeToolName, stripAttachmentContext, pluginEntryFromText }

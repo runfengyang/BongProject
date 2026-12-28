@@ -166,6 +166,7 @@ function convertTurnMessages(turn, turnId, ordinal, isLastTurn, seqBase) {
           images,
           attachments,
           promptIds,
+          ...(item.plugin && (item.plugin.label || item.plugin.packageName) ? { plugin: item.plugin } : {}),
           steered: steered || undefined,
           steerPhase: steered ? (promptIds.length > 0 ? 'injected' : 'sending') : undefined,
           skills

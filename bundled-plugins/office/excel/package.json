@@ -1,0 +1,19 @@
+{
+  "name": "kimi-excel",
+  "displayName": "Excel",
+  "version": "0.2.24",
+  "description": "Excel 电子表格处理工具",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "opencode": {
+    "plugin": "./index.mjs"
+  },
+  "officeSkillId": "kimi-excel",
+  "officeEntryScript": "xlsx_tools.py",
+  "officeSkillInstructions": "本插件提供 Excel（.xlsx/.csv）电子表格处理能力。最终交付物必须是 .xlsx 文件（除非用户明确要 csv），交付前用技能自带脚本验证公式，不要凭空编造数据。",
+  "builtinOffice": true
+}

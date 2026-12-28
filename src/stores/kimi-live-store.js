@@ -125,7 +125,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
   const runningProjects = reactive({})
   const sessionProjectCache = reactive(new Map())
   const taskOutput = reactive({})
-  const draft = reactive({ active: false, hub: false, cwd: '', roots: [], projectId: null, title: '', model: '', thinking: '', permissionMode: '', planMode: false, swarmMode: false, owner: '' })
+  const draft = reactive({ active: false, hub: false, cwd: '', roots: [], boundFolder: '', projectId: null, title: '', model: '', thinking: '', permissionMode: '', planMode: false, swarmMode: false, owner: '' })
   const listeners = new Set()
 
   let timer = null
@@ -1080,9 +1080,9 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     const stillCurrent = () => kernelMode.value === mode && (target ? sessionId.value === target : workspaceId.value === workspace)
     try {
       let next = []
-      if (target) next = await api.skills(target)
-      else if (workspace) next = await api.workspaceSkills(workspace, { hub: hubDraft })
-      else if (mode === 'opencode') next = await api.skills('')
+      if (target) next = await api.skills(target, draft.active && draft.projectId ? { projectId: draft.projectId } : undefined)
+      else if (workspace) next = await api.workspaceSkills(workspace, { hub: hubDraft, projectId: draft.projectId || undefined })
+      else if (mode === 'opencode') next = await api.skills('', { projectId: draft.projectId || undefined, hub: hubDraft })
       if (!stillCurrent()) return skills.value
       skills.value = Array.isArray(next) ? next : []
     } catch {
@@ -1455,6 +1455,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     draft.hub = Boolean(options.hub)
     draft.cwd = String(options.cwd || options.roots?.[0] || '')
     draft.roots = Array.isArray(options.roots) ? options.roots : []
+    draft.boundFolder = String(options.boundFolder || '')
     draft.projectId = Number.isInteger(Number(options.projectId)) && Number(options.projectId) > 0 ? Number(options.projectId) : null
     draft.title = ''
     draft.model = options.model !== undefined ? String(options.model || '') : (defaultModels[kernelMode.value] || '')
@@ -1478,6 +1479,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     draft.hub = false
     draft.cwd = ''
     draft.roots = []
+    draft.boundFolder = ''
     draft.projectId = null
     draft.title = ''
     draft.owner = ''
@@ -1571,6 +1573,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       at: Date.now(),
       attachments: attachments.value.map(item => ({ name: item.name, kind: item.kind, fileId: item.fileId, mediaType: item.mediaType })),
       skills: pendingSkills,
+      plugin: input.plugin && typeof input.plugin === 'object' ? { packageName: String(input.plugin.packageName || ''), label: String(input.plugin.label || input.plugin.packageName || '插件'), ...(input.plugin.icon ? { icon: String(input.plugin.icon) } : {}) } : null,
       steer: Boolean(input.steer),
       steerPhase: input.steer ? 'sending' : '',
       status: 'submitting'
@@ -1590,11 +1593,12 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       mergeSessionStatus({ id: target, activity: 'turn' })
       beforeKeys = collectUserMessageKeys(state.turns)
       const profileOverride = promptProfileOverride(target)
+      const pluginPayload = input.plugin && typeof input.plugin === 'object' ? { plugin: input.plugin } : {}
       const result = skillName
         ? await api.activateSkill(target, { name: skillName, args: input.skill?.args || '', attachments: content.filter(part => part.type !== 'text') })
         : input.steer && !created
-          ? await api.steerPrompt(target, { content, skills: skillsPayload, ...profileOverride })
-          : await api.submitPrompt(target, { content, skills: skillsPayload, promptId, ...profileOverride })
+          ? await api.steerPrompt(target, { content, skills: skillsPayload, ...profileOverride, ...pluginPayload })
+          : await api.submitPrompt(target, { content, skills: skillsPayload, promptId, ...profileOverride, ...pluginPayload })
       pendingItem.promptId = result?.prompt_id || promptId
       if (pendingItem.steer) pendingItem.steerPhase = 'accepted'
       pendingItem.status = result?.status === 'queued' ? 'queued' : 'submitted'

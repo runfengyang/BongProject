@@ -1,6 +1,9 @@
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
+const { execFile } = require('node:child_process')
+const { fileURLToPath } = require('node:url')
 const { parseFrontmatter } = require('./learning-service')
 
 const SKILLS_CATALOG_URL = 'https://nousresearch.github.io/hermes-agent/docs/api/skills.json'
@@ -9,6 +12,7 @@ const MARKET_TTL_MS = 10 * 60_000
 const MAX_SKILL_FILES = 60
 const MAX_FILE_BYTES = 8 * 1024 * 1024
 const BUILTIN_MCP = new Set(['bongproject', 'magic-scraper'])
+const PLUGIN_ICON_PRESETS = new Set(['pdf', 'excel', 'word', 'ppt', 'outlook', 'wps', 'generic'])
 const SKILL_SLUG = /^[a-z0-9][a-z0-9._-]*$/
 
 // OpenCode 2.6.7 内置工具真实 action：shell / edit / write / read / glob / grep / webfetch / websearch / subagent / question（其余走 skill 权限规则）。
@@ -127,6 +131,41 @@ function pluginBaseName(spec) {
   return at > 0 ? value.slice(0, at) : value
 }
 
+function localPluginDirFromSpec(spec) {
+  const raw = String(spec || '').trim().replace(/^-/, '')
+  try {
+    if (raw.startsWith('file://')) {
+      const p = fileURLToPath(raw)
+      return fs.existsSync(p) && fs.statSync(p).isFile() ? path.dirname(p) : p
+    }
+    if (path.isAbsolute(raw)) {
+      return fs.existsSync(raw) && fs.statSync(raw).isFile() ? path.dirname(raw) : raw
+    }
+  } catch { /* ignore */ }
+  return ''
+}
+
+function pluginBaseFor(spec, dir, pkg) {
+  const raw = String(spec || '').trim().replace(/^-/, '')
+  if (path.isAbsolute(raw) || raw.startsWith('file://')) {
+    const name = String(pkg?.name || '').trim()
+    if (name) return name
+    const localDir = dir || localPluginDirFromSpec(raw)
+    if (localDir) return path.basename(localDir)
+    return path.basename(raw).replace(/\.(mjs|cjs|js|ts)$/, '')
+  }
+  return pluginBaseName(spec)
+}
+
+function matchesPluginEntry(entrySpec, base, rawSpec) {
+  const clean = pluginEntryPackage(entrySpec).replace(/^-/, '')
+  if (!clean) return false
+  if (rawSpec && (clean === rawSpec || entrySpec === rawSpec)) return true
+  if (pluginBaseName(entrySpec) === base) return true
+  if (path.isAbsolute(clean) || clean.startsWith('file://')) return pluginBaseFor(entrySpec, '', {}) === base
+  return false
+}
+
 function mcpConfigFromRow(cfg = {}) {
   const type = cfg.type === 'remote' || cfg.url ? 'remote' : 'local'
   if (type === 'remote') {
@@ -188,6 +227,7 @@ class HubCapabilitiesService {
   constructor(options = {}) {
     this.kernel = options.kernel
     this.learningService = options.learningService || null
+    this.tokenUsageProvider = typeof options.tokenUsage === 'function' ? options.tokenUsage : null
     this.userData = options.userData
     this.home = options.home || process.env.HOME || '/'
     this.rootDir = path.join(this.userData, 'hub-ai')
@@ -202,6 +242,10 @@ class HubCapabilitiesService {
     this.githubMetaCache = new Map()
     this.githubTreeCache = new Map()
     this.browseCatalogCache = null
+    this.mcpConnectInflight = new Map()
+    this.mountedMcpSpecCache = new Map()
+    this.pluginReloadState = { timer: null, running: false, waiters: [], lastIssuedAt: 0 }
+    this.officeEnvDidInstall = false
     this.ensureDirs()
   }
 
@@ -217,10 +261,12 @@ class HubCapabilitiesService {
         disabled: Array.isArray(parsed.disabled) ? parsed.disabled.map(String) : [],
         sources: parsed.sources && typeof parsed.sources === 'object' ? parsed.sources : {},
         toolsets: parsed.toolsets && typeof parsed.toolsets === 'object' ? parsed.toolsets : {},
-        hubBuiltinMcp: parsed.hubBuiltinMcp && typeof parsed.hubBuiltinMcp === 'object' ? parsed.hubBuiltinMcp : {}
+        hubBuiltinMcp: parsed.hubBuiltinMcp && typeof parsed.hubBuiltinMcp === 'object' ? parsed.hubBuiltinMcp : {},
+        pluginSkillIds: Array.isArray(parsed.pluginSkillIds) ? parsed.pluginSkillIds.map(String) : [],
+        pluginIcons: parsed.pluginIcons && typeof parsed.pluginIcons === 'object' && !Array.isArray(parsed.pluginIcons) ? { ...parsed.pluginIcons } : {}
       }
     } catch {
-      return { disabled: [], sources: {}, toolsets: {}, hubBuiltinMcp: {} }
+      return { disabled: [], sources: {}, toolsets: {}, hubBuiltinMcp: {}, pluginSkillIds: [], pluginIcons: {} }
     }
   }
 
@@ -358,8 +404,21 @@ class HubCapabilitiesService {
     const enabledHubIds = allHubIds.filter(id => !disabled.has(id))
     const enabledLearnIds = allHubLearnIds.filter(id => !disabled.has(`learn:${id}`))
     const bundled = this.scanSkillIdsFast(this.kernel?.bundledSkillsDir?.())
-    const allowedIds = [...new Set([...enabledHubIds, ...enabledLearnIds, ...bundled, 'opencode', 'report'])]
-    return { allHubIds, allHubLearnIds, allowedIds }
+    // 插件通过 ctx.skill 注册的技能不在本地 skill 文件夹里，必须放进 hub 白名单，否则会被 skill:* deny 拦死。
+    const pluginIds = Array.isArray(this.state.pluginSkillIds) ? this.state.pluginSkillIds.map(String).filter(Boolean) : []
+    const allowedIds = [...new Set([...enabledHubIds, ...enabledLearnIds, ...bundled, ...pluginIds, 'opencode', 'report'])]
+    const projectSpecificIds = {}
+    const specificRoot = this.learningService?.projectSkillsRoot || ''
+    if (specificRoot) {
+      try {
+        for (const entry of fs.readdirSync(specificRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+          const m = entry.name.match(/^proj(\d+)--.+$/)
+          if (m) projectSpecificIds[entry.name] = Number(m[1])
+        }
+      } catch { /* root not created yet */ }
+    }
+    return { allHubIds, allHubLearnIds, allowedIds, pluginIds, projectSpecificIds }
   }
 
   listSkills() {
@@ -399,8 +458,8 @@ class HubCapabilitiesService {
   }
 
   async refreshSkillRuntime() {
-    if (!this.kernel) return
-    await this.kernel.request('POST', '/api/location/reload', { timeout: 120000 }).catch(() => {})
+    // 技能文件由 OpenCode 文件监听自动重扫；开关/增删只需刷新大总管会话 skill 权限，绝不 location/reload（会重启全部 MCP）。
+    if (this.kernel?.reapplyHubToolsetPermissions) await this.kernel.reapplyHubToolsetPermissions().catch(() => {})
   }
 
   async setSkillEnabled(id, enabled, kind = 'hub') {
@@ -1029,6 +1088,258 @@ class HubCapabilitiesService {
 
   /* ------------------------------ Plugins ------------------------------ */
 
+  npmCacheRoot() {
+    return path.join(this.kernel?.profileDir || path.join(this.userData, 'opencode-kernel'), 'cache', 'opencode', 'npm')
+  }
+
+  // OpenCode 用 Arborist ignoreScripts:true 装 npm 插件，包最终落在 cache/opencode/npm/<spec>@latest/<ts>/node_modules/<pkg>。
+  locatePluginPackageDir(base) {
+    const target = String(base || '').trim()
+    if (!target) return ''
+    const npmRoot = this.npmCacheRoot()
+    const candidates = []
+    const visitPkgDir = pkgDir => {
+      try {
+        const file = path.join(pkgDir, 'package.json')
+        if (!fs.existsSync(file)) return
+        const pkg = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (pkg?.name === target) candidates.push({ dir: pkgDir, mtime: fs.statSync(file).mtimeMs })
+      } catch { /* ignore */ }
+    }
+    const scan = (dir, depth) => {
+      if (depth > 3) return
+      let names = []
+      try { names = fs.readdirSync(dir) } catch { return }
+      for (const name of names) {
+        if (name.startsWith('.')) continue
+        const full = path.join(dir, name)
+        let st = null
+        try { st = fs.statSync(full) } catch { continue }
+        if (!st.isDirectory()) continue
+        if (name === 'node_modules') {
+          let pkgs = []
+          try { pkgs = fs.readdirSync(full) } catch { pkgs = [] }
+          for (const pn of pkgs) {
+            if (pn.startsWith('.')) continue
+            if (pn.startsWith('@')) {
+              try { for (const sn of fs.readdirSync(path.join(full, pn))) visitPkgDir(path.join(full, pn, sn)) } catch { /* ignore */ }
+            } else visitPkgDir(path.join(full, pn))
+          }
+          continue
+        }
+        scan(full, depth + 1)
+      }
+    }
+    scan(npmRoot, 0)
+    candidates.sort((a, b) => b.mtime - a.mtime)
+    return candidates[0]?.dir || ''
+  }
+
+  packageDirForSpec(spec) {
+    const s = String(spec || '').trim()
+    if (!s) return ''
+    if (s.startsWith('file://')) {
+      try {
+        const p = fileURLToPath(s)
+        if (!fs.existsSync(p)) return ''
+        return fs.statSync(p).isDirectory() ? p : path.dirname(p)
+      } catch { return '' }
+    }
+    if (path.isAbsolute(s)) {
+      try { return fs.statSync(s).isDirectory() ? s : path.dirname(s) } catch { return '' }
+    }
+    return this.locatePluginPackageDir(pluginBaseName(s))
+  }
+
+  readPackageJson(dir) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'))
+      return pkg && typeof pkg === 'object' ? pkg : {}
+    } catch { return {} }
+  }
+
+  pluginCodeMeta(dir, pkg) {
+    let entryRel = ''
+    const opencodePlugin = typeof pkg?.opencode?.plugin === 'string' ? pkg.opencode.plugin : ''
+    if (opencodePlugin) entryRel = opencodePlugin
+    else if (typeof pkg?.exports === 'string') entryRel = pkg.exports
+    else if (pkg?.exports && typeof pkg.exports['.'] === 'string') entryRel = pkg.exports['.']
+    if (!entryRel) entryRel = fs.existsSync(path.join(dir, 'index.ts')) ? 'index.ts' : (fs.existsSync(path.join(dir, 'index.mjs')) ? 'index.mjs' : 'index.js')
+    const entryPath = path.resolve(dir, entryRel)
+    if (!entryPath.startsWith(`${path.resolve(dir)}${path.sep}`) || !fs.existsSync(entryPath)) return { entryPath: '', mcpNames: [] }
+    let text = ''
+    try { if (fs.statSync(entryPath).size < 512 * 1024) text = fs.readFileSync(entryPath, 'utf8') } catch { /* ignore */ }
+    const mcpNames = []
+    const re = /\.set\(\s*["']([^"']+)["']\s*,\s*\{\s*type:\s*["'](?:local|remote)["']/g
+    let m = null
+    while ((m = re.exec(text)) !== null) if (m[1] && !mcpNames.includes(m[1])) mcpNames.push(m[1])
+    return { entryPath, mcpNames }
+  }
+
+  postinstallScriptInfo(pkg) {
+    const scripts = pkg?.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {}
+    if (scripts.postinstall) return { scriptName: 'postinstall', script: String(scripts.postinstall) }
+    if (scripts.install) return { scriptName: 'install', script: String(scripts.install) }
+    return { scriptName: '', script: '' }
+  }
+
+  postinstallMarkerPath(dir) { return path.join(dir, '.bongproject-postinstall.json') }
+
+  readPostinstallStatus(dir, pkg) {
+    if (!dir) return { required: false, ran: false, ok: true, error: '' }
+    const { scriptName, script } = this.postinstallScriptInfo(pkg)
+    if (!script) return { required: false, ran: false, ok: true, error: '' }
+    try {
+      const marker = JSON.parse(fs.readFileSync(this.postinstallMarkerPath(dir), 'utf8'))
+      if (marker && marker.version === String(pkg?.version || '') && marker.script === script) {
+        return { required: true, ran: true, ok: Boolean(marker.ok), error: marker.error || '', cached: true }
+      }
+    } catch { /* not run yet */ }
+    return { required: true, ran: false, ok: false, error: '', cached: false, scriptName }
+  }
+
+  augmentedPath() {
+    return [process.env.PATH || '', '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin', path.join(os.homedir(), '.cargo', 'bin')].filter(Boolean).join(path.delimiter)
+  }
+
+  findExecutable(name) {
+    for (const dir of this.augmentedPath().split(path.delimiter).filter(Boolean)) {
+      const candidate = path.join(dir, name)
+      try { fs.accessSync(candidate, fs.constants.X_OK); return candidate } catch { /* next */ }
+    }
+    return ''
+  }
+
+  runProcess(file, args, options = {}) {
+    return new Promise(resolve => {
+      execFile(file, args, { windowsHide: true, maxBuffer: 8 * 1024 * 1024, ...options }, (error, stdout, stderr) => {
+        const code = error ? (Number.isInteger(error.code) ? error.code : 1) : 0
+        resolve({ code, message: error ? String(error.message || error) : '', stdout: String(stdout || ''), stderr: String(stderr || '') })
+      })
+    })
+  }
+
+  async runPostinstallForPackage(dir, pkg, { force = false } = {}) {
+    const status = this.readPostinstallStatus(dir, pkg)
+    if (!status.required) return status
+    if (!force && status.ran && status.cached) return status
+    const { scriptName, script } = this.postinstallScriptInfo(pkg)
+    const env = { ...process.env, PATH: this.augmentedPath(), npm_config_ignore_scripts: 'false' }
+    const trimmed = String(script || '').trim()
+    let result
+    if (/^node\s+/.test(trimmed)) {
+      const tokens = (trimmed.slice(4).match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []).map(t => t.replace(/^(["'])([\s\S]*)\1$/, '$2'))
+      result = await this.runProcess(process.execPath, tokens, { cwd: dir, env: { ...env, ELECTRON_RUN_AS_NODE: '1' }, timeout: 180000 })
+    } else {
+      const npmBin = this.findExecutable('npm')
+      if (npmBin) result = await this.runProcess(npmBin, ['run', scriptName, '--ignore-scripts=false'], { cwd: dir, env, timeout: 180000 })
+      else result = await this.runProcess('/bin/sh', ['-c', script], { cwd: dir, env, timeout: 180000 })
+    }
+    const out = `${result.stdout}\n${result.stderr}`.trim()
+    const silentFailure = /download failed|extraction failed/i.test(out)
+    const ok = result.code === 0 && !silentFailure
+    let error = ''
+    if (!ok) {
+      if (/download failed.*\(404\)|download failed.*404/i.test(out)) error = '上游二进制下载返回 404（Release 不存在或已被作者删除）'
+      else {
+        const lines = out.split('\n').map(l => l.trim()).filter(l => l && !/^\$ /.test(l))
+        const interesting = lines.filter(l => /error|failed|ERR!|not authorized|denied|404/i.test(l))
+        error = (interesting.slice(-2).join(' · ') || lines.slice(-2).join(' · ') || result.message || `脚本退出码 ${result.code}`).slice(0, 260)
+      }
+    }
+    try {
+      fs.writeFileSync(this.postinstallMarkerPath(dir), `${JSON.stringify({ version: String(pkg?.version || ''), script, ok, error, output: out.slice(-800), at: new Date().toISOString() }, null, 2)}\n`, 'utf8')
+    } catch { /* marker best effort */ }
+    return { required: true, ran: true, ok, error, cached: false }
+  }
+
+  enabledPluginPackages() {
+    const config = this.readHubConfig()
+    const rawEntries = Array.isArray(config.plugins) ? config.plugins : []
+    return rawEntries.map(entry => {
+      const spec = pluginEntryPackage(entry)
+      const disabled = spec.startsWith('-')
+      const cleanSpec = disabled ? spec.slice(1) : spec
+      const dir = this.packageDirForSpec(cleanSpec)
+      const pkg = dir ? this.readPackageJson(dir) : {}
+      const base = pluginBaseFor(spec, dir, pkg)
+      return { entry, spec: cleanSpec, base, disabled, dir, pkg }
+    }).filter(row => row.base)
+  }
+
+  async liveMcpStatusMap(locationDir = this.workspaceDir) {
+    try {
+      const rows = await this.kernel.apiData('GET', '/api/mcp', { query: { 'location[directory]': locationDir }, timeout: 12000 })
+      const list = Array.isArray(rows) ? rows : (Array.isArray(rows?.servers) ? rows.servers : (Array.isArray(rows?.data) ? rows.data : []))
+      const map = new Map()
+      for (const item of list || []) {
+        const name = String(item?.name || item?.server || item?.id || item?.key || '')
+        if (!name) continue
+        const st = item.status ?? item.state
+        const status = typeof st === 'string' ? st : String(st?.status || st?.type || '')
+        const error = st && typeof st === 'object' ? String(st.error || '') : String(item.error || '')
+        map.set(name, { status, error })
+      }
+      return map
+    } catch {
+      const failed = new Map()
+      failed.failed = true
+      return failed
+    }
+  }
+
+  declaredMcpNamesFor(row, runtimeId) {
+    const codeNames = row?.dir ? this.pluginCodeMeta(row.dir, row.pkg).mcpNames : []
+    const baseShort = String(row?.base || '').replace(/-opencode$/, '')
+    const names = [...codeNames, runtimeId, row?.base, baseShort].map(s => String(s || '').trim()).filter(Boolean)
+    return [...new Set(names)]
+  }
+
+  async refreshPluginSkillIds() {
+    if (!this.kernel?.apiData) return []
+    const rows = await this.kernel.apiData('GET', '/api/skill', { query: { 'location[directory]': this.workspaceDir }, timeout: 15000 }).catch(() => null)
+    const list = Array.isArray(rows) ? rows : (Array.isArray(rows?.data) ? rows.data : null)
+    if (!list) return Array.isArray(this.state.pluginSkillIds) ? this.state.pluginSkillIds : []
+    const dirs = this.enabledPluginPackages().filter(r => !r.disabled && r.dir).map(r => path.resolve(r.dir))
+    const ids = []
+    for (const row of list) {
+      let p = String(row?.path || '')
+      if (p.startsWith('file://')) { try { p = fileURLToPath(p) } catch { /* ignore */ } }
+      const isPluginSkill = dirs.some(d => p === d || p.startsWith(`${d}${path.sep}`)) || (!p.startsWith('skill://') && (p.includes(`${path.sep}cache${path.sep}opencode${path.sep}npm${path.sep}`) || p.includes(`${path.sep}.cache${path.sep}opencode${path.sep}`)))
+      if (isPluginSkill && row?.id) {
+        const id = String(row.id)
+        if (!ids.includes(id)) ids.push(id)
+      }
+    }
+    if (list.length) {
+      const prev = JSON.stringify(this.state.pluginSkillIds || [])
+      if (prev !== JSON.stringify(ids)) {
+        this.state.pluginSkillIds = ids
+        this.saveState()
+      }
+    }
+    return ids
+  }
+
+  // 实测 OpenCode：对已 connected 或正在握手的 MCP 调 /connect 会杀掉进程重开；仅处理 failed/未注册，并做单飞去重。
+  async connectPluginMcps(names = [], locationDir = this.workspaceDir) {
+    const uniq = [...new Set(names.map(String).filter(Boolean))]
+    if (!uniq.length) return
+    const map = await this.liveMcpStatusMap(locationDir)
+    if (map.failed) return
+    await Promise.all(uniq.map(name => {
+      const status = map.get(name)?.status || ''
+      if (map.has(name) && !['failed', 'disabled'].includes(status)) return null
+      const key = `${locationDir}::${name}`
+      if (this.mcpConnectInflight.has(key)) return this.mcpConnectInflight.get(key)
+      const task = this.kernel.request('POST', `/api/experimental/mcp/${encodeURIComponent(name)}/connect`, { query: { 'location[directory]': locationDir }, timeout: 30000 })
+        .catch(() => {})
+        .finally(() => { this.mcpConnectInflight.delete(key) })
+      this.mcpConnectInflight.set(key, task)
+      return task
+    }))
+  }
+
   async pluginsOverview() {
     // 插件只写在大总管专属工作目录的 opencode.json（location = workspaceDir），项目目录不会加载。
     const config = this.readHubConfig()
@@ -1038,54 +1349,127 @@ class HubCapabilitiesService {
       const rows = await this.kernel.apiData('GET', '/api/plugin', { query: { 'location[directory]': this.workspaceDir }, timeout: 10000 })
       live = Array.isArray(rows) ? rows : []
     } catch { live = [] }
+    const mcpMap = await this.liveMcpStatusMap()
 
-    const findLive = base => live.find(item => {
-      const target = String(item?.source?.target || item?.id || '')
+    const findLive = (base, cleanSpec) => live.find(item => {
+      const target = String(item?.source?.target || item?.source?.path || item?.id || '')
+      if (cleanSpec && (target === cleanSpec || item?.source?.path === cleanSpec)) return true
       return target === base || pluginBaseName(target) === base
     })
+
+    const buildRow = ({ entry, spec, base, disabled, dir, pkg, runtime }) => {
+      const meta = dir ? this.pluginCodeMeta(dir, pkg) : { mcpNames: [] }
+      const postinstall = disabled ? { required: false, ran: false, ok: true, error: '' } : this.readPostinstallStatus(dir, pkg)
+      const runtimeId = runtime?.id || base
+      const codeNames = meta.mcpNames
+      const candidates = [...new Set([...codeNames, base.replace(/-opencode$/, ''), runtimeId, base])].filter(Boolean)
+      const matchedNames = candidates.filter(name => mcpMap.has(name))
+      const mcpServers = (matchedNames.length ? matchedNames : (codeNames.length ? codeNames : [])).map(name => ({
+        name,
+        status: mcpMap.get(name)?.status || (mcpMap.failed ? 'unknown' : 'pending'),
+        error: mcpMap.get(name)?.error || ''
+      }))
+      const mcpFailed = mcpServers.some(s => s.status === 'failed')
+      const mcpNotConnected = mcpServers.some(s => !['connected', 'disabled', 'unknown'].includes(s.status))
+      const runtimeStatus = runtime ? (runtime.state?.status || 'active') : ''
+      const postOk = !postinstall.required || postinstall.ok
+      const ready = !disabled && postOk && runtimeStatus !== 'failed' && !mcpFailed && !mcpNotConnected && Boolean(runtime || !entries.length)
+      const description = String(pkg.description || '').trim()
+      const shortDescription = description.split(/\s+[—-]\s+|[:：]|\(/)[0].trim().slice(0, 36)
+      const statusError = (runtime?.state?.status === 'failed' && runtime.state?.error)
+        || (postinstall.required && !postinstall.ok ? (postinstall.error || '插件安装脚本尚未成功执行') : '')
+        || mcpServers.find(s => s.status === 'failed')?.error
+        || mcpServers.find(s => s.status && !['connected', 'disabled', 'unknown'].includes(s.status))?.status
+        || ''
+      return {
+        id: runtimeId,
+        label: String(pkg.displayName || (runtime?.id && !String(runtime.id).includes('/') ? runtime.id : base.replace(/-opencode$/, ''))),
+        packageName: base,
+        spec,
+        description,
+        shortDescription,
+        builtinOffice: Boolean(pkg.builtinOffice),
+        icon: String(this.state.pluginIcons?.[base] || ''),
+        options: typeof entry === 'object' && entry?.options ? entry.options : undefined,
+        disabled,
+        ready,
+        statusError,
+        postinstall,
+        mcpServers,
+        runtime: runtime ? {
+          type: runtime.source?.type || 'package',
+          version: runtime.source?.version || String(pkg.version || ''),
+          status: runtime.state?.status || 'active',
+          error: runtime.state?.error || '',
+          features: runtime.features || {}
+        } : null
+      }
+    }
 
     const byBase = new Map()
     for (const entry of entries) {
       const spec = pluginEntryPackage(entry)
       if (!spec) continue
       const isDisabled = spec.startsWith('-')
-      const base = pluginBaseName(spec)
-      const runtime = isDisabled ? null : findLive(base)
-      byBase.set(base, {
-        id: runtime?.id || base,
-        packageName: base,
-        spec,
-        options: typeof entry === 'object' && entry?.options ? entry.options : undefined,
-        disabled: isDisabled,
-        runtime: runtime ? {
-          type: runtime.source?.type || 'package',
-          version: runtime.source?.version || '',
-          status: runtime.state?.status || 'active',
-          error: runtime.state?.error || '',
-          features: runtime.features || {}
-        } : null
-      })
+      const cleanSpec = isDisabled ? spec.slice(1) : spec
+      const dir = this.packageDirForSpec(cleanSpec)
+      const pkg = dir ? this.readPackageJson(dir) : {}
+      const base = pluginBaseFor(spec, dir, pkg)
+      const runtime = isDisabled ? null : findLive(base, cleanSpec)
+      byBase.set(base, buildRow({ entry, spec: cleanSpec, base, disabled: isDisabled, dir, pkg, runtime }))
     }
     const plugins = [...byBase.values()]
     for (const runtime of live) {
       if (runtime?.source?.type !== 'package') continue
       const base = pluginBaseName(String(runtime.source?.target || runtime.id || ''))
       if (plugins.some(p => p.packageName === base || p.id === runtime.id)) continue
-      plugins.push({
-        id: runtime.id || base,
-        packageName: base,
-        spec: runtime.source?.target || base,
-        disabled: false,
-        runtime: {
-          type: 'package',
-          version: runtime.source?.version || '',
-          status: runtime.state?.status || 'active',
-          error: runtime.state?.error || '',
-          features: runtime.features || {}
-        }
-      })
+      const dir = this.locatePluginPackageDir(base)
+      plugins.push(buildRow({ entry: runtime.source?.target || base, spec: runtime.source?.target || base, base, disabled: false, dir, pkg: dir ? this.readPackageJson(dir) : {}, runtime }))
     }
     return { plugins, rawCount: entries.length }
+  }
+
+  async setPluginIcon(input = {}) {
+    const query = String(input.packageName || input.package || input.spec || input.name || '').trim()
+    if (!query) throw new Error('缺少插件名称或包名（可先用 hub_plugin_list 查询）')
+    const ov = await this.pluginsOverview()
+    const qBase = pluginBaseName(query)
+    const item = ov.plugins.find(p => p.packageName === query || p.id === query || p.label === query)
+      || (qBase ? ov.plugins.find(p => p.packageName === qBase) : null)
+    if (!item) throw new Error(`没有找到插件「${query}」，请先用 hub_plugin_list 确认插件包名`)
+    const raw = String(input.icon ?? '').trim()
+    const base = item.packageName
+    if (!this.state.pluginIcons || typeof this.state.pluginIcons !== 'object') this.state.pluginIcons = {}
+    if (!raw) {
+      delete this.state.pluginIcons[base]
+      this.saveState()
+      return { ok: true, packageName: base, label: item.label, icon: '', plugin: { ...item, icon: '' } }
+    }
+    const lower = raw.toLowerCase()
+    let value = ''
+    if (PLUGIN_ICON_PRESETS.has(lower)) {
+      value = lower
+    } else if (raw.startsWith('data:image/')) {
+      if (!/^data:image\/(png|jpeg|jpg|svg\+xml|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(raw)) throw new Error('图标 data URL 格式无效（支持 png/jpg/svg/webp/gif base64）')
+      if (raw.length > 700000) throw new Error('图标图片过大（请控制在 512KB 以内）')
+      value = raw
+    } else if (raw.startsWith('/') || raw.startsWith('file://')) {
+      const p = raw.startsWith('file://') ? fileURLToPath(raw) : raw
+      if (!fs.existsSync(p) || !fs.statSync(p).isFile()) throw new Error(`图标文件不存在：${p}`)
+      const ext = path.extname(p).toLowerCase()
+      const mimeMap = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.svg': 'image/svg+xml', '.webp': 'image/webp', '.gif': 'image/gif' }
+      if (!mimeMap[ext]) throw new Error('图标图片只支持 png / jpg / svg / webp / gif')
+      const buf = fs.readFileSync(p)
+      if (buf.length > 512 * 1024) throw new Error('图标图片过大（请控制在 512KB 以内）')
+      value = `data:${mimeMap[ext]};base64,${buf.toString('base64')}`
+    } else if ([...raw].length <= 8 && !/\s{2,}/.test(raw)) {
+      value = raw
+    } else {
+      throw new Error('图标格式不支持：可传预设 key（pdf/excel/word/ppt/outlook/wps/generic）、一个 emoji、本地图片绝对路径（png/jpg/svg/webp/gif）或空字符串恢复默认')
+    }
+    this.state.pluginIcons[base] = value
+    this.saveState()
+    return { ok: true, packageName: base, label: item.label, icon: value, plugin: { ...item, icon: value } }
   }
 
   async pluginsMarket({ query = '', refresh = false } = {}) {
@@ -1149,46 +1533,386 @@ class HubCapabilitiesService {
   }
 
   async refreshPluginsRuntime() {
-    await this.kernel.request('POST', '/api/location/reload', { timeout: 120000 }).catch(() => {})
+    return new Promise(resolve => {
+      const st = this.pluginReloadState
+      st.waiters.push(resolve)
+      if (st.timer || st.running) return
+      this.schedulePluginReloadPump()
+    })
+  }
+
+  schedulePluginReloadPump() {
+    const st = this.pluginReloadState
+    if (st.timer || st.running) return
+    const delay = Math.max(300, 2500 - (Date.now() - st.lastIssuedAt))
+    st.timer = setTimeout(() => {
+      st.timer = null
+      this.runPluginReloadPump().catch(() => {})
+    }, delay)
+  }
+
+  // /api/location/reload 无目录参数（重载全部已启动目录），且异步返回后才后台拆建并清空运行时 PUT 的 MCP。
+  // 合并并发与短时间重复请求、运行期间新到请求只补一次尾随重载，避免连环重载把 MCP 反复杀掉重开。
+  async runPluginReloadPump() {
+    const st = this.pluginReloadState
+    if (st.running) return
+    st.running = true
+    try {
+      while (st.waiters.length) {
+        const batch = st.waiters.splice(0)
+        st.lastIssuedAt = Date.now()
+        this.mountedMcpSpecCache.clear()
+        await this.kernel.request('POST', '/api/location/reload', { timeout: 120000 }).catch(() => {})
+        await new Promise(r => setTimeout(r, 1200))
+        for (const resolve of batch) {
+          try { resolve() } catch { /* ignore */ }
+        }
+        if (st.waiters.length) {
+          const wait = Math.max(0, 2500 - (Date.now() - st.lastIssuedAt))
+          if (wait) await new Promise(r => setTimeout(r, wait))
+        }
+      }
+    } finally {
+      st.running = false
+      if (st.waiters.length) this.schedulePluginReloadPump()
+    }
   }
 
   async installPlugin(specInput) {
     const spec = String(typeof specInput === 'object' ? specInput?.package || specInput?.name || '' : specInput || '').trim()
     if (!spec || /\s/.test(spec)) throw new Error('无效的插件包名')
-    const base = pluginBaseName(spec)
+    const dir0 = this.packageDirForSpec(spec)
+    const base = pluginBaseFor(spec, dir0, dir0 ? this.readPackageJson(dir0) : {})
     await this.mutatePluginConfig(list => {
-      const filtered = list.filter(item => pluginBaseName(pluginEntryPackage(item)) !== base)
+      const filtered = list.filter(item => !matchesPluginEntry(pluginEntryPackage(item), base, spec))
       filtered.push(spec)
       return filtered
     })
-    const deadline = Date.now() + 35000
-    let last = null
+    // OpenCode 下载 npm 包时不跑 postinstall；等包落盘到缓存后由我们补跑，再 reload 并重连插件 MCP。
+    const deadline = Date.now() + 45000
+    let postRan = false
     while (Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 1800))
-      last = await this.pluginsOverview().catch(() => null)
-      const hit = last?.plugins?.find(p => p.packageName === base && p.runtime)
-      if (hit) {
+      const dir = this.packageDirForSpec(spec)
+      if (dir && !postRan) {
+        const pkg = this.readPackageJson(dir)
+        await this.runPostinstallForPackage(dir, pkg, { force: true })
+        postRan = true
+        await this.refreshPluginsRuntime()
+        await this.refreshPluginSkillIds().catch(() => [])
+        const ovNow = await this.pluginsOverview().catch(() => ({ plugins: [] }))
+        const cur = ovNow.plugins.find(p => p.packageName === base || p.spec === spec)
+        if (cur) await this.connectPluginMcps(cur.mcpServers.filter(s => s.status !== 'connected').map(s => s.name))
+      }
+      await new Promise(resolve => setTimeout(resolve, postRan ? 1500 : 1200))
+      const last = await this.pluginsOverview().catch(() => null)
+      const hit = last?.plugins?.find(p => (p.packageName === base || p.spec === spec) && p.runtime)
+      // dir 存在时必须确保 postinstall 已跑；无 dir（如本地路径插件/单测 mock）则 runtime 加载即完成。
+      if (hit && (!dir || postRan)) {
         if (hit.runtime.status === 'failed' && hit.runtime.error) throw new Error(`插件加载失败：${hit.runtime.error}`)
-        return { ok: true, plugin: hit }
+        return { ok: true, plugin: hit, warning: !hit.ready && hit.statusError ? hit.statusError : '' }
       }
     }
-    return { ok: true, pending: true, message: `「${base}」已写入 OpenCode 插件配置，内核正在后台安装（首次下载 npm 包可能需要约 1 分钟，稍后点「刷新」查看状态）。` }
+    return { ok: true, pending: true, message: `「${base}」已写入插件配置，内核仍在下载 npm 包，完成后点「重试」即可。` }
+  }
+
+  async repairPlugin(input = {}) {
+    const raw = String(input.packageName || input.package || input.spec || input.name || '').trim()
+    const dirInit = this.packageDirForSpec(raw)
+    const base = pluginBaseFor(raw, dirInit, dirInit ? this.readPackageJson(dirInit) : {})
+    if (!base) throw new Error('缺少插件包名')
+    let dir = this.packageDirForSpec(raw)
+    if (!dir) {
+      await this.refreshPluginsRuntime()
+      const deadline = Date.now() + 25000
+      while (!dir && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 1500))
+        dir = this.packageDirForSpec(raw)
+      }
+    }
+    let post = { required: false, ran: false, ok: true, error: '' }
+    if (dir) {
+      const pkg = this.readPackageJson(dir)
+      const prevPost = this.readPostinstallStatus(dir, pkg)
+      post = await this.runPostinstallForPackage(dir, pkg, { force: true })
+      const ovBefore = await this.pluginsOverview().catch(() => ({ plugins: [] }))
+      const beforeRow = ovBefore.plugins.find(p => p.packageName === base)
+      const runtimeBad = !beforeRow?.runtime || beforeRow.runtime.status === 'failed'
+      const postNewlyFixed = Boolean(post.required && post.ok && !prevPost.ok)
+      if (runtimeBad || postNewlyFixed) await this.refreshPluginsRuntime()
+      await this.refreshPluginSkillIds().catch(() => [])
+      const ov = await this.pluginsOverview().catch(() => ({ plugins: [] }))
+      const cur = ov.plugins.find(p => p.packageName === base)
+      const names = cur ? cur.mcpServers.map(s => s.name) : this.declaredMcpNamesFor({ dir, base }, base)
+      await this.connectPluginMcps(names)
+      await new Promise(r => setTimeout(r, 1000))
+    }
+    const ov = await this.pluginsOverview().catch(() => ({ plugins: [] }))
+    const plugin = ov.plugins.find(p => p.packageName === base || p.spec === raw) || null
+    return { ok: Boolean(plugin?.ready ?? post.ok), plugin, postinstall: post }
+  }
+
+  pluginMcpSpecsForDir(dir, pkg) {
+    const out = {}
+    const manifest = pkg?.bongMcp && typeof pkg.bongMcp === 'object' ? pkg.bongMcp : null
+    if (manifest) {
+      const slides = [path.join(this.officePluginsRoot(), 'bin', 'kimi-slides'), '/Applications/Kimi.app/Contents/Resources/resources/kimi-slides'].find(p => p && fs.existsSync(p)) || ''
+      const outlookNode = this.outlookNodeBinary()
+      const outlookEntry = this.outlookServerEntry()
+      const subVars = str => String(str)
+        .replaceAll('{venvPython}', this.officePythonBin())
+        .replaceAll('{pluginDir}', dir)
+        .replaceAll('{slidesBin}', slides)
+        .replaceAll('{outlookNode}', outlookNode)
+        .replaceAll('{outlookEntry}', outlookEntry)
+        .replaceAll('{userData}', this.userData)
+      for (const [name, cfg] of Object.entries(manifest)) {
+        if (!cfg || typeof cfg !== 'object') continue
+        if (cfg.type === 'remote' && cfg.url) {
+          out[name] = { type: 'remote', url: String(cfg.url), enabled: true, ...(cfg.headers ? { headers: cfg.headers } : {}) }
+          continue
+        }
+        let rawArgs = Array.isArray(cfg.commandTemplate) ? cfg.commandTemplate.map(String) : (Array.isArray(cfg.command) ? cfg.command.map(String) : [])
+        if (!slides) {
+          const next = []
+          for (let i = 0; i < rawArgs.length; i++) {
+            if (rawArgs[i] === '--slides-bin') { i += 1; continue }
+            next.push(rawArgs[i])
+          }
+          rawArgs = next
+        }
+        const command = rawArgs.map(subVars)
+        if (!command.length) continue
+        const environment = {}
+        if (cfg.environment && typeof cfg.environment === 'object') {
+          for (const [k, v] of Object.entries(cfg.environment)) environment[k] = subVars(v)
+        }
+        if (command[0] === process.execPath) environment.ELECTRON_RUN_AS_NODE = '1'
+        out[name] = {
+          type: 'local',
+          command,
+          enabled: true,
+          ...(Object.keys(environment).length ? { environment } : {})
+        }
+      }
+    }
+    if (!Object.keys(out).length) {
+      try {
+        const entryPath = this.pluginCodeMeta(dir, pkg).entryPath
+        const text = entryPath ? fs.readFileSync(entryPath, 'utf8') : ''
+        const re = /\.set\(\s*["']([^"']+)["']\s*,\s*\{\s*type:\s*["']local["']\s*,\s*command:\s*(\[[^\]]*\])/g
+        let m = null
+        while ((m = re.exec(text)) !== null) {
+          try {
+            const arr = JSON.parse(m[2])
+            if (Array.isArray(arr) && arr.every(x => typeof x === 'string') && arr.length) out[m[1]] = { type: 'local', command: arr, enabled: true }
+          } catch { /* non-literal command skipped */ }
+        }
+      } catch { /* ignore */ }
+    }
+    return out
+  }
+
+  pluginSkillDocsForDir(dir) {
+    const found = []
+    const walk = (cur, depth) => {
+      if (depth > 5 || found.length >= 4) return
+      let entries = []
+      try { entries = fs.readdirSync(cur, { withFileTypes: true }) } catch { return }
+      for (const e of entries) {
+        if (found.length >= 4) break
+        if (['node_modules', '.venv', '.git', '__pycache__'].includes(e.name) || e.name.startsWith('.')) continue
+        const p = path.join(cur, e.name)
+        if (e.isDirectory()) walk(p, depth + 1)
+        else if (e.isFile() && e.name === 'SKILL.md') found.push(p)
+      }
+    }
+    walk(dir, 0)
+    return found.map(file => {
+      try {
+        const sdir = path.dirname(file)
+        return { id: path.basename(sdir), dir: sdir, content: String(fs.readFileSync(file, 'utf8')).slice(0, 32000) }
+      } catch { return null }
+    }).filter(Boolean)
+  }
+
+  async mountPluginMcpsAt(targetDir, specs = {}) {
+    const names = Object.keys(specs)
+    if (!names.length) return []
+    const map0 = await this.liveMcpStatusMap(targetDir)
+    for (const name of names) {
+      const specJson = JSON.stringify(specs[name])
+      const cacheKey = `${targetDir}::${name}`
+      // 已 connected 且配置未变（且期间没发生 location/reload 清掉运行时挂载）时直接复用，绝不重复 PUT/重连。
+      if (!map0.failed && map0.get(name)?.status === 'connected' && this.mountedMcpSpecCache.get(cacheKey) === specJson) continue
+      await this.kernel.request('PUT', `/api/experimental/mcp/${encodeURIComponent(name)}`, {
+        query: { 'location[directory]': targetDir },
+        body: { config: specs[name] },
+        timeout: 20000
+      })
+      this.mountedMcpSpecCache.set(cacheKey, specJson)
+    }
+    // PUT 会自动发起连接；轮询等待 connected，只对明确 failed 的重试补 /connect（最多 3 次）。
+    const deadline = Date.now() + 20000
+    let failedRetries = 0
+    while (true) {
+      const map = await this.liveMcpStatusMap(targetDir)
+      const pendingNames = names.filter(n => map.get(n)?.status !== 'connected')
+      if (!pendingNames.length) return names
+      const failedNames = pendingNames.filter(n => map.get(n)?.status === 'failed')
+      if (failedNames.length && failedRetries < 3) {
+        failedRetries += 1
+        await this.connectPluginMcps(failedNames, targetDir)
+      }
+      if (Date.now() >= deadline || (failedRetries >= 3 && pendingNames.every(n => map.get(n)?.status === 'failed'))) {
+        const lastErr = pendingNames.map(n => `${n}: ${map.get(n)?.error || map.get(n)?.status || '未连接'}`).join('；')
+        throw new Error(`插件 MCP 在项目会话目录挂载失败（${lastErr}）`)
+      }
+      await new Promise(r => setTimeout(r, 700))
+    }
+  }
+
+  // 发送带插件胶囊的消息前调用：确保 postinstall 已跑、插件模块加载正常、插件 MCP 已连接，并返回插件 skill id 与技能正文。
+  async preparePluginForPrompt(input = {}) {
+    const rawInput = String(input.packageName || input.package || input.name || '').trim()
+    const dirInit = this.packageDirForSpec(rawInput)
+    let base = pluginBaseFor(rawInput, dirInit, dirInit ? this.readPackageJson(dirInit) : {})
+    if (!base) throw new Error('缺少要调用的插件名称')
+    const ov0 = await this.pluginsOverview().catch(() => ({ plugins: [] }))
+    let item = ov0.plugins.find(p => p.packageName === base || p.spec === rawInput)
+    if (item) base = item.packageName
+    if (item?.disabled) throw new Error(`插件「${item.label || base}」已停用，请先在「技能与工具」里开启`)
+
+    const pkgRow = this.enabledPluginPackages().find(r => r.base === base)
+    let dir = pkgRow?.dir || this.packageDirForSpec(item?.spec || base)
+    if (!dir) {
+      await this.refreshPluginsRuntime()
+      const deadline = Date.now() + 20000
+      while (!dir && Date.now() < deadline) {
+        await new Promise(r => setTimeout(r, 1200))
+        dir = this.packageDirForSpec(item?.spec || base)
+      }
+    }
+    if (!dir) throw new Error(`插件「${base}」包尚未下载完成，请稍后再试`)
+    const pkg = this.readPackageJson(dir)
+    let post = this.readPostinstallStatus(dir, pkg)
+    let postChanged = false
+    if (post.required && (!post.ran || !post.ok)) {
+      post = await this.runPostinstallForPackage(dir, pkg, { force: true })
+      postChanged = true
+    }
+    const label = item?.label || base.replace(/-opencode$/, '')
+    if (post.required && !post.ok) throw new Error(`插件「${label}」安装脚本未完成：${post.error || '未知错误'}`)
+    if (postChanged) {
+      await this.refreshPluginsRuntime()
+      await this.refreshPluginSkillIds().catch(() => [])
+      await new Promise(r => setTimeout(r, 1500))
+    }
+
+    const ov = await this.pluginsOverview().catch(() => ({ plugins: [] }))
+    item = ov.plugins.find(p => p.packageName === base) || item
+    if (item?.runtime?.status === 'failed') throw new Error(`插件「${label}」加载失败：${item.runtime.error || item.statusError || '未知错误'}`)
+
+    const targetDir = input.directory ? path.resolve(String(input.directory)) : this.workspaceDir
+    const isHubLoc = path.resolve(targetDir) === path.resolve(this.workspaceDir)
+
+    const mcpMap0 = await this.liveMcpStatusMap()
+    let targetMcpNames = item?.mcpServers?.length
+      ? item.mcpServers.map(s => s.name)
+      : this.declaredMcpNamesFor({ dir, base }, item?.id || base).filter(name => mcpMap0.has(name))
+
+    let mcpOk = true
+    let mcpErr = ''
+    if (!isHubLoc) {
+      // 项目会话：插件仍只在 hub location 作为模块加载，但把它声明的 MCP 通过运行时接口挂到会话所在目录，并把技能正文内联进 prompt。
+      const specs = this.pluginMcpSpecsForDir(dir, pkg)
+      targetMcpNames = await this.mountPluginMcpsAt(targetDir, specs)
+    } else if (targetMcpNames.length) {
+      const deadline = Date.now() + 15000
+      let failedRetries = 0
+      while (true) {
+        const map = await this.liveMcpStatusMap()
+        const pendingNames = targetMcpNames.filter(n => map.get(n)?.status !== 'connected')
+        if (!pendingNames.length) { mcpOk = true; mcpErr = ''; break }
+        const failedNames = pendingNames.filter(n => map.get(n)?.status === 'failed')
+        if (failedNames.length && failedRetries < 3) {
+          failedRetries += 1
+          await this.connectPluginMcps(failedNames)
+        }
+        if (Date.now() >= deadline || (failedRetries >= 3 && pendingNames.every(n => map.get(n)?.status === 'failed'))) {
+          mcpOk = false
+          mcpErr = pendingNames.map(n => `${n}: ${map.get(n)?.error || map.get(n)?.status || '未连接'}`).join('；')
+          break
+        }
+        await new Promise(r => setTimeout(r, 600))
+      }
+    }
+    if (!mcpOk) throw new Error(`插件「${label}」的 MCP 连接器未就绪（${mcpErr}）`)
+
+    await this.refreshPluginSkillIds().catch(() => [])
+    let skillIds = []
+    if (isHubLoc) {
+      try {
+        const rows = await this.kernel.apiData('GET', '/api/skill', { query: { 'location[directory]': this.workspaceDir }, timeout: 10000 })
+        const list = Array.isArray(rows) ? rows : (rows?.data || [])
+        const absDir = path.resolve(dir)
+        skillIds = list.filter(s => {
+          let p = String(s?.path || '')
+          if (p.startsWith('file://')) { try { p = fileURLToPath(p) } catch { /* ignore */ } }
+          const id = String(s?.id || '')
+          return p === absDir || p.startsWith(`${absDir}${path.sep}`) || (id && id === base)
+        }).map(s => String(s.id || '')).filter(Boolean)
+      } catch { skillIds = [] }
+    }
+
+    const skillDocs = this.pluginSkillDocsForDir(dir)
+    return { packageName: base, label, icon: item?.icon || '', skillIds, mcpServers: targetMcpNames, skillDocs }
+  }
+
+  async repairPluginsOnStartup() {
+    const rows = this.enabledPluginPackages().filter(r => !r.disabled && r.dir)
+    let ranAny = false
+    for (const row of rows) {
+      const st = this.readPostinstallStatus(row.dir, row.pkg)
+      if (st.required && !st.ran) {
+        await this.runPostinstallForPackage(row.dir, row.pkg, { force: false }).catch(() => null)
+        ranAny = true
+      }
+    }
+    if (ranAny) {
+      await this.refreshPluginsRuntime()
+      await new Promise(r => setTimeout(r, 2000))
+      const map = await this.liveMcpStatusMap()
+      const toConnect = []
+      for (const row of rows) {
+        for (const name of this.declaredMcpNamesFor(row, row.base)) {
+          if (map.get(name) && map.get(name).status !== 'connected') toConnect.push(name)
+        }
+      }
+      await this.connectPluginMcps(toConnect)
+    }
+    await this.refreshPluginSkillIds().catch(() => [])
+    return { ranAny }
   }
 
   async removePlugin(specInput) {
-    const base = pluginBaseName(typeof specInput === 'object' ? specInput?.packageName || specInput?.spec : specInput)
+    const rawSpec = String(typeof specInput === 'object' ? specInput?.packageName || specInput?.spec : specInput || '').trim()
+    const base = pluginBaseFor(rawSpec, this.packageDirForSpec(rawSpec), {})
     if (!base) throw new Error('缺少插件包名')
-    await this.mutatePluginConfig(list => list.filter(item => pluginBaseName(pluginEntryPackage(item)) !== base))
+    await this.mutatePluginConfig(list => list.filter(item => !matchesPluginEntry(pluginEntryPackage(item), base, rawSpec)))
     return { ok: true }
   }
 
   async setPluginEnabled(input) {
-    const base = pluginBaseName(input?.packageName || input?.spec || input?.package)
+    const rawSpec = String(input?.packageName || input?.spec || input?.package || '').trim()
+    const dirInit = this.packageDirForSpec(rawSpec)
+    const base = pluginBaseFor(rawSpec, dirInit, dirInit ? this.readPackageJson(dirInit) : {})
     if (!base) throw new Error('缺少插件包名')
     const enabled = Boolean(input?.enabled)
     await this.mutatePluginConfig(list => {
-      const filtered = list.filter(item => pluginBaseName(pluginEntryPackage(item)) !== base)
-      filtered.push(enabled ? base : `-${base}`)
+      const existing = list.find(item => matchesPluginEntry(pluginEntryPackage(item), base, rawSpec))
+      const cleanSpec = existing ? pluginEntryPackage(existing).replace(/^-/, '') : rawSpec
+      const filtered = list.filter(item => !matchesPluginEntry(pluginEntryPackage(item), base, rawSpec))
+      filtered.push(enabled ? cleanSpec : `-${cleanSpec}`)
       return filtered
     })
     return { ok: true }
@@ -1209,21 +1933,24 @@ class HubCapabilitiesService {
       live = Array.isArray(rows) ? rows : (Array.isArray(rows?.servers) ? rows.servers : [])
     } catch { live = [] }
 
-    const buildServer = (name, raw, builtin) => {
+    const buildServer = (name, raw, builtin, managedBy = '') => {
       const normalized = mcpConfigFromRow(raw)
-      const enabled = builtin ? this.state.hubBuiltinMcp[name] !== false : normalized.enabled
       const match = live.find(item => String(item?.name || item?.server || item?.id || item?.key || '') === name)
       let status = ''
+      let error = ''
       if (match) {
         const st = match.status ?? match.state
-        status = typeof st === 'string' ? st : String(st?.type || st?.status || '')
+        status = typeof st === 'string' ? st : String(st?.status || st?.type || '')
+        error = st && typeof st === 'object' ? String(st.error || '') : String(match.error || '')
       }
+      const enabled = builtin ? this.state.hubBuiltinMcp[name] !== false : (managedBy === 'plugin' ? status !== 'disabled' : normalized.enabled)
       return {
         name,
         ...normalized,
         enabled,
         builtin,
-        runtime: match ? { status, tools: Number(match.tools?.length || match.toolCount || match.toolsCount || 0) } : null
+        managedBy,
+        runtime: match ? { status, error, tools: Number(match.tools?.length || match.toolCount || match.toolsCount || 0) } : null
       }
     }
 
@@ -1232,6 +1959,12 @@ class HubCapabilitiesService {
     for (const name of BUILTIN_MCP) {
       if (servers.some(s => s.name === name)) continue
       if (globalMcp[name] && typeof globalMcp[name] === 'object') servers.push(buildServer(name, globalMcp[name], true))
+    }
+    // 插件通过 ctx.mcp 动态注册的 MCP（如 officekit）不在 opencode.json 的 mcp 字段里，也要在连接器页可见并显示真实状态/错误。
+    for (const item of live) {
+      const name = String(item?.name || item?.server || item?.id || item?.key || '')
+      if (!name || servers.some(s => s.name === name)) continue
+      servers.push(buildServer(name, {}, false, 'plugin'))
     }
     return { servers }
   }
@@ -1257,7 +1990,15 @@ class HubCapabilitiesService {
     const map = this.hubMcpEntries()
     map.set(name, cfg)
     this.writeHubMcpEntries(map)
-    await this.refreshSkillRuntime()
+    // 只在大总管 location 做运行时挂载/启停，不 location/reload（避免重启其他目录和插件的 MCP）。
+    const { disabled, ...restCfg } = cfg
+    const scope = { 'location[directory]': this.workspaceDir }
+    await this.kernel.request('PUT', `/api/experimental/mcp/${encodeURIComponent(name)}`, {
+      query: scope,
+      body: { config: { ...restCfg, enabled: !disabled } },
+      timeout: 30000
+    }).catch(() => {})
+    if (disabled) await this.kernel.request('POST', `/api/experimental/mcp/${encodeURIComponent(name)}/disconnect`, { query: scope, timeout: 30000 }).catch(() => {})
     return this.mcpsOverview()
   }
 
@@ -1265,10 +2006,12 @@ class HubCapabilitiesService {
     const name = String(nameInput || '').trim()
     if (BUILTIN_MCP.has(name)) throw new Error('该连接器由 BongProject 自动管理，不可删除（开关仅影响大总管）')
     const map = this.hubMcpEntries()
-    if (!map.has(name)) return this.mcpsOverview()
+    if (!map.has(name)) throw new Error('该连接器由插件提供，请在「插件」页停用或卸载对应插件')
     map.delete(name)
     this.writeHubMcpEntries(map)
-    await this.refreshSkillRuntime()
+    const scope = { 'location[directory]': this.workspaceDir }
+    await this.kernel.request('POST', `/api/experimental/mcp/${encodeURIComponent(name)}/disconnect`, { query: scope, timeout: 30000 }).catch(() => {})
+    await this.kernel.request('DELETE', `/api/experimental/mcp/${encodeURIComponent(name)}`, { query: scope, timeout: 30000 }).catch(() => {})
     return this.mcpsOverview()
   }
 
@@ -1284,10 +2027,15 @@ class HubCapabilitiesService {
     }
     const map = this.hubMcpEntries()
     const current = map.get(name)
-    if (!current) throw new Error(`未找到连接器 ${name}`)
+    if (!current) {
+      if (enabled) await this.connectPluginMcps([name])
+      else await this.kernel.request('POST', `/api/experimental/mcp/${encodeURIComponent(name)}/disconnect`, { query: { 'location[directory]': this.workspaceDir }, timeout: 60000 }).catch(() => {})
+      return this.mcpsOverview()
+    }
     map.set(name, { ...current, disabled: !enabled })
     this.writeHubMcpEntries(map)
-    await this.refreshSkillRuntime()
+    if (enabled) await this.connectPluginMcps([name])
+    else await this.kernel.request('POST', `/api/experimental/mcp/${encodeURIComponent(name)}/disconnect`, { query: { 'location[directory]': this.workspaceDir }, timeout: 30000 }).catch(() => {})
     return this.mcpsOverview()
   }
 
@@ -1326,6 +2074,602 @@ class HubCapabilitiesService {
     this.saveState()
     await this.kernel.reapplyHubToolsetPermissions?.()
     return this.toolsetsOverview()
+  }
+
+  openOpenCodeDb() {
+    const file = path.join(this.userData, 'opencode-kernel', 'data', 'opencode', 'opencode.db')
+    if (!fs.existsSync(file)) return null
+    try {
+      const Database = require('better-sqlite3')
+      return new Database(file, { readonly: true, fileMustExist: true })
+    } catch { return null }
+  }
+
+  localDayKey(ms) {
+    const d = new Date(Number(ms) || Date.now())
+    const p = n => String(n).padStart(2, '0')
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+  }
+
+  hubSessionsInfo(ocDb) {
+    const map = new Map()
+    if (!ocDb) return map
+    let rows = []
+    try { rows = ocDb.prepare('SELECT id, title, directory, time_created, time_updated, metadata FROM session_v2 WHERE parent_id IS NULL').all() } catch { return map }
+    let knownIds = new Set()
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(this.userData, 'opencode-kernel', 'hub-sessions.json'), 'utf8'))
+      knownIds = new Set(Array.isArray(raw) ? raw.map(String) : Object.keys(raw || {}))
+    } catch { /* optional file */ }
+    const workspaceDir = path.resolve(this.workspaceDir)
+    for (const row of rows) {
+      let isHub = row.directory && path.resolve(String(row.directory)) === workspaceDir
+      if (!isHub && knownIds.has(String(row.id))) isHub = true
+      if (!isHub && row.metadata) {
+        try { isHub = JSON.parse(row.metadata)?.bongproject?.hub === true } catch { /* ignore */ }
+      }
+      if (isHub) map.set(String(row.id), { id: String(row.id), title: String(row.title || '未命名对话'), directory: String(row.directory || this.workspaceDir), created: Number(row.time_created) || 0, updated: Number(row.time_updated) || 0 })
+    }
+    return map
+  }
+
+  querySessionChunks(rowsIds, fn) {
+    const out = []
+    for (let i = 0; i < rowsIds.length; i += 400) {
+      const chunk = rowsIds.slice(i, i + 400)
+      const q = chunk.map(() => '?').join(',')
+      out.push(...fn(chunk, q))
+    }
+    return out
+  }
+
+  // 资料库：整理主页 AI 各会话里的「产物」（AI edit/write 产出的本地文件）和「上传的文件」（用户附件）。
+  libraryHiddenFile() { return path.join(this.rootDir, 'library-hidden.json') }
+
+  libraryHiddenSet() {
+    try {
+      const arr = JSON.parse(fs.readFileSync(this.libraryHiddenFile(), 'utf8'))
+      return new Set(Array.isArray(arr) ? arr.map(String) : [])
+    } catch { return new Set() }
+  }
+
+  librarySetHidden(input = {}) {
+    const paths = Array.isArray(input.paths) ? input.paths.map(String).filter(p => p.startsWith('/')) : []
+    const hidden = input.hidden !== false
+    const set = this.libraryHiddenSet()
+    for (const p of paths) {
+      if (hidden) set.add(p)
+      else set.delete(p)
+    }
+    const file = this.libraryHiddenFile()
+    const tmp = `${file}.tmp`
+    fs.writeFileSync(tmp, `${JSON.stringify([...set], null, 2)}\n`, 'utf8')
+    fs.renameSync(tmp, file)
+    return { ok: true, hiddenCount: set.size, updated: paths.length }
+  }
+
+  libraryDeleteFile(filePath) {
+    const p = path.resolve(String(filePath || ''))
+    if (!p || p === '/' || p.split(path.sep).length < 3) throw new Error('无效的文件路径')
+    if (!fs.existsSync(p) || !fs.statSync(p).isFile()) throw new Error('文件不存在或不是普通文件')
+    fs.rmSync(p, { force: false })
+    this.librarySetHidden({ paths: [p], hidden: true })
+    return { ok: true, deleted: p }
+  }
+
+  ensureHubToolsMcpConfig(entry) {
+    if (!entry || !Array.isArray(entry.command) || !entry.command.length) return false
+    const config = this.readHubConfig()
+    const mcp = config.mcp && typeof config.mcp === 'object' && !Array.isArray(config.mcp) ? { ...config.mcp } : {}
+    const servers = mcp.servers && typeof mcp.servers === 'object' ? { ...mcp.servers } : {}
+    const prev = servers['hub-tools'] && typeof servers['hub-tools'] === 'object' ? servers['hub-tools'] : {}
+    const next = {
+      type: 'local',
+      command: entry.command.map(String),
+      enabled: true,
+      ...(prev.disabled === true ? { disabled: true } : {}),
+      environment: { ...(entry.environment || {}) }
+    }
+    if (JSON.stringify(prev) === JSON.stringify(next)) return false
+    servers['hub-tools'] = next
+    mcp.servers = servers
+    config.mcp = mcp
+    this.writeHubConfig(config)
+    return true
+  }
+
+  officePluginsRoot() {
+    return path.join(this.userData, 'hub-ai', 'office-plugins')
+  }
+
+  officeVenvDir() {
+    return path.join(this.userData, 'office-plugins-venv')
+  }
+
+  officePythonBin() {
+    return path.join(this.officeVenvDir(), 'bin', 'python')
+  }
+
+  ensureBuiltinOfficePlugins(options = {}) {
+    const sourceDir = String(options.sourceDir || '').trim()
+    const targetRoot = this.officePluginsRoot()
+    if (!sourceDir || !fs.existsSync(sourceDir)) return { ok: false, skipped: true, plugins: [] }
+    fs.mkdirSync(targetRoot, { recursive: true })
+    fs.mkdirSync(path.join(targetRoot, 'bin'), { recursive: true })
+
+    const pluginDirs = []
+    for (const sub of fs.readdirSync(sourceDir)) {
+      const src = path.join(sourceDir, sub)
+      if (!fs.statSync(src).isDirectory()) continue
+      let pkg = null
+      try { pkg = JSON.parse(fs.readFileSync(path.join(src, 'package.json'), 'utf8')) } catch { continue }
+      if (!pkg?.name) continue
+      const dst = path.join(targetRoot, pkg.name)
+      this.copyOfficePluginTree(src, dst)
+      try {
+        const specs = this.pluginMcpSpecsForDir(dst, pkg)
+        fs.writeFileSync(path.join(dst, '.runtime-mcp.json'), JSON.stringify(specs, null, 2))
+      } catch { /* optional */ }
+      pluginDirs.push(dst)
+    }
+
+    // kimi-slides 本地预览二进制（不随公开仓库分发，若用户本机装有 Kimi.app 则复制一份到隔离插件目录）
+    const slidesTarget = path.join(targetRoot, 'bin', 'kimi-slides')
+    const slidesSource = '/Applications/Kimi.app/Contents/Resources/resources/kimi-slides'
+    try {
+      if (fs.existsSync(slidesSource)) {
+        const needCopy = !fs.existsSync(slidesTarget) || fs.statSync(slidesTarget).size !== fs.statSync(slidesSource).size
+        if (needCopy) {
+          const tmp = `${slidesTarget}.tmp-${process.pid}`
+          fs.copyFileSync(slidesSource, tmp)
+          fs.chmodSync(tmp, 0o755)
+          fs.renameSync(tmp, slidesTarget)
+        } else {
+          fs.chmodSync(slidesTarget, 0o755)
+        }
+      }
+    } catch { /* preview optional */ }
+
+    // 写进大总管专属 workspace/opencode.json 的 plugins（本地绝对路径插件），尊重用户已有的禁用（-路径）条目。
+    const config = this.readHubConfig()
+    const list = Array.isArray(config.plugins) ? config.plugins.map(String) : []
+    const known = new Set(list.map(item => String(item || '').replace(/^-/, '')))
+    const nextList = [...list]
+    let changed = false
+    for (const dir of pluginDirs.sort()) {
+      if (!known.has(dir)) { nextList.push(dir); known.add(dir); changed = true }
+    }
+    if (changed || JSON.stringify(config.plugins || []) !== JSON.stringify(nextList)) {
+      config.plugins = nextList
+      this.writeHubConfig(config)
+      changed = true
+    }
+
+    this.officeEnvPromise = Promise.all([this.ensureOfficePythonEnv(), this.ensureOutlookRuntime(), this.ensureKdocsCli()]).then(([venvOk, outlookOk, kdocsOk]) => {
+      this.officeRuntimeStatus = { venvOk, outlookOk, kdocsOk }
+      return Boolean(venvOk && outlookOk && kdocsOk)
+    })
+    this.officeEnvPromise.then(async ready => {
+      try {
+        const didInstall = Boolean(this.officeEnvDidInstall)
+        this.officeEnvDidInstall = false
+        if (this.kernel?.origin) {
+          // 只有本次真的新装了运行时依赖才 reload；插件 ctx.mcp 在目录启动时会自动连接，不再手动 /connect 重杀一遍。
+          if (didInstall) await this.refreshPluginsRuntime()
+          await this.refreshPluginSkillIds().catch(() => [])
+          await this.kernel.reapplyHubToolsetPermissions?.().catch(() => {})
+        }
+        options.onReady?.(ready)
+      } catch { /* best effort */ }
+    }).catch(() => {})
+
+    return { ok: true, changed, dir: targetRoot, plugins: pluginDirs.sort(), slidesBin: fs.existsSync(slidesTarget) ? slidesTarget : '' }
+  }
+
+  copyOfficePluginTree(src, dst) {
+    fs.mkdirSync(dst, { recursive: true })
+    for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+      if (entry.name === '__pycache__' || entry.name === '.venv' || entry.name.endsWith('.pyc') || entry.name.startsWith('.DS_Store')) continue
+      const s = path.join(src, entry.name)
+      const d = path.join(dst, entry.name)
+      if (entry.isDirectory()) this.copyOfficePluginTree(s, d)
+      else if (entry.isFile()) {
+        const st = fs.statSync(s)
+        let copy = true
+        try { const dt = fs.statSync(d); if (dt.size === st.size && Math.abs(dt.mtimeMs - st.mtimeMs) < 1500) copy = false } catch { /* copy */ }
+        if (copy) {
+          fs.copyFileSync(s, d)
+          try { fs.utimesSync(d, st.atime, st.mtime) } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+
+  async ensureOfficePythonEnv() {
+    const py = this.officePythonBin()
+    if (!fs.existsSync(py)) fs.mkdirSync(this.officeVenvDir(), { recursive: true })
+    const checkCode = 'import pptx, docx, openpyxl, reportlab, pypdf, pdfplumber'
+    if (fs.existsSync(py)) {
+      const ok = await this.runProcess(py, ['-c', checkCode], { timeout: 20000 })
+      if (ok.code === 0) return true
+    }
+    const uvHome = path.join(os.homedir(), '.local', 'bin', 'uv')
+    const uv = (fs.existsSync(uvHome) ? uvHome : '') || this.findExecutable('uv')
+    if (!uv) return false
+    const env = { ...process.env, PATH: [path.dirname(uv), process.env.PATH || '', '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin'].join(path.delimiter) }
+    const venv = await this.runProcess(uv, ['venv', this.officeVenvDir(), '--python', '3.12'], { timeout: 120000, env })
+    if (venv.code !== 0) return false
+    const pkgs = [
+      'python-docx', 'lxml', 'openpyxl', 'pandas', 'xlsxwriter', 'reportlab', 'markdown2', 'pygments',
+      'pypdf', 'pdfplumber', 'pikepdf', 'python-pptx', 'pillow', 'matplotlib'
+    ]
+    for (const indexUrl of ['https://pypi.tuna.tsinghua.edu.cn/simple', 'https://pypi.org/simple']) {
+      const install = await this.runProcess(uv, ['pip', 'install', '--python', py, '--index-url', indexUrl, ...pkgs], { timeout: 300000, env })
+      if (install.code === 0) {
+        this.officeEnvDidInstall = true
+        return true
+      }
+    }
+    return false
+  }
+
+  outlookNodeBinary() {
+    for (const p of [path.join(os.homedir(), '.local', 'bin', 'node'), '/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node']) {
+      if (p && fs.existsSync(p)) return p
+    }
+    const found = this.findExecutable('node')
+    return found || process.execPath
+  }
+
+  outlookRuntimeDir() {
+    return path.join(this.userData, 'outlook-mcp-runtime')
+  }
+
+  outlookServerEntry() {
+    return path.join(this.outlookRuntimeDir(), 'node_modules', '@softeria', 'ms-365-mcp-server', 'dist', 'index.js')
+  }
+
+  async ensureOutlookRuntime() {
+    const entry = this.outlookServerEntry()
+    fs.mkdirSync(path.join(this.userData, 'outlook-mcp', 'logs'), { recursive: true })
+    if (fs.existsSync(entry)) return true
+    const homeNpm = path.join(os.homedir(), '.local', 'bin', 'npm')
+    const npmBin = [homeNpm, '/opt/homebrew/bin/npm', '/usr/local/bin/npm'].find(p => fs.existsSync(p)) || this.findExecutable('npm')
+    if (!npmBin) return false
+    fs.mkdirSync(this.outlookRuntimeDir(), { recursive: true })
+    const env = { ...process.env, PATH: [path.dirname(npmBin), path.join(os.homedir(), '.local', 'bin'), process.env.PATH || '', '/usr/local/bin', '/opt/homebrew/bin', '/usr/bin'].join(path.delimiter) }
+    const res = await this.runProcess(npmBin, ['install', '--prefix', this.outlookRuntimeDir(), '@softeria/ms-365-mcp-server@0.208.1', '--no-audit', '--no-fund', '--ignore-scripts'], { timeout: 240000, env })
+    const ok = res.code === 0 && fs.existsSync(entry)
+    if (ok) this.officeEnvDidInstall = true
+    return ok
+  }
+
+  async ensureKdocsCli() {
+    const target = path.join(this.userData, 'kdocs-cli', 'bin', 'kdocs-cli')
+    if (fs.existsSync(target)) return true
+    const setupScript = path.join(this.officePluginsRoot(), 'kdocs', 'skills', 'kdocs', 'scripts', 'setup.sh')
+    if (!fs.existsSync(setupScript)) return false
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    const env = { ...process.env, KDOCS_CLI_DIR: path.dirname(target), PATH: `${process.env.PATH || ''}:/usr/bin:/bin` }
+    const res = await this.runProcess('bash', [setupScript], { timeout: 120000, env })
+    const ok = res.code === 0 && fs.existsSync(target)
+    if (ok) this.officeEnvDidInstall = true
+    return ok
+  }
+
+  libraryItems(options = {}) {
+    const kindFilter = ['artifact', 'upload'].includes(options.kind) ? options.kind : 'all'
+    const needle = String(options.query || '').trim().toLowerCase()
+    const offset = Math.max(0, Number(options.offset) || 0)
+    const limit = Math.min(120, Math.max(1, Number(options.limit) || 60))
+    const uploads = new Map()
+    const artifacts = new Map()
+    const internalDirs = [
+      path.join(this.userData, 'opencode-kernel'),
+      path.join(this.userData, 'hub-ai', 'learned'),
+      path.join(this.userData, 'hub-ai', 'skills'),
+      path.join(this.userData, 'opencode-media'),
+      path.join(this.userData, 'learning')
+    ].map(d => `${path.resolve(d)}${path.sep}`)
+    const isExternalPath = p => {
+      const abs = path.resolve(p)
+      return !internalDirs.some(d => abs.startsWith(d)) && !path.basename(abs).startsWith('.')
+    }
+    const pushEntry = (map, item) => {
+      if (!item?.path || !path.isAbsolute(item.path)) return
+      const prev = map.get(item.path)
+      if (!prev || item.ts >= prev.ts) map.set(item.path, { ...item, ts: Math.max(item.ts || 0, prev?.ts || 0) })
+    }
+
+    const ocDb = this.openOpenCodeDb()
+    try {
+      if (ocDb) {
+        const sessionsMap = this.hubSessionsInfo(ocDb)
+        const ids = [...sessionsMap.keys()]
+        if (ids.length) {
+          const userRows = this.querySessionChunks(ids, (chunk, q) => {
+            try { return ocDb.prepare(`SELECT session_id, time_created, data FROM session_message WHERE type = 'user' AND session_id IN (${q}) ORDER BY time_created ASC`).all(...chunk) } catch { return [] }
+          })
+          for (const row of userRows) {
+            let d = null
+            try { d = JSON.parse(row.data) } catch { continue }
+            if (!d) continue
+            const sInfo = sessionsMap.get(String(row.session_id))
+            const ts = Number(row.time_created) || Date.now()
+            const blockNames = new Set()
+            const text = String(d.text || '')
+            const m = text.match(/<bongproject_attachments>([\s\S]*?)<\/bongproject_attachments>/)
+            if (m) {
+              for (const line of m[1].split('\n')) {
+                const v = line.trim()
+                if (!v.startsWith('{')) continue
+                try {
+                  const obj = JSON.parse(v)
+                  const p = String(obj.path || '')
+                  if (obj.name) blockNames.add(String(obj.name))
+                  if (p && fs.existsSync(p)) pushEntry(uploads, { kind: 'upload', name: String(obj.name || path.basename(p)), path: p, ts, sessionId: row.session_id, sessionTitle: sInfo?.title || '' })
+                } catch { /* skip malformed line */ }
+              }
+            }
+            // 兼容修复前把 base64 直接存进 OpenCode message.files 的旧附件：落盘到 opencode-media/library 供打开预览。
+            for (const f of Array.isArray(d.files) ? d.files : []) {
+              const name = String(f?.name || f?.filename || '附件')
+              if (blockNames.has(name)) continue
+              let rawB64 = typeof f.data === 'string' ? f.data : ''
+              if (!rawB64 && typeof f.uri === 'string' && f.uri.startsWith('data:')) rawB64 = f.uri.slice(f.uri.indexOf(',') + 1)
+              if (!rawB64 || rawB64.length > 110 * 1024 * 1024) continue
+              try {
+                const buf = Buffer.from(rawB64, 'base64')
+                if (!buf.length || buf.length > 80 * 1024 * 1024) continue
+                const sha = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16)
+                const safeName = name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 160) || 'attachment'
+                const targetDir = path.join(this.userData, 'opencode-media', 'library', sha)
+                const target = path.join(targetDir, safeName)
+                if (!fs.existsSync(target)) {
+                  fs.mkdirSync(targetDir, { recursive: true })
+                  fs.writeFileSync(target, buf)
+                }
+                pushEntry(uploads, { kind: 'upload', name, path: target, ts, sessionId: row.session_id, sessionTitle: sInfo?.title || '' })
+              } catch { /* skip unreadable file blob */ }
+            }
+          }
+
+          const toolRows = this.querySessionChunks(ids, (chunk, q) => {
+            try { return ocDb.prepare(`SELECT session_id, time_created, data FROM session_part WHERE type = 'tool' AND session_id IN (${q})`).all(...chunk) } catch { return [] }
+          })
+          const fileTools = new Set(['edit', 'write', 'multiedit', 'patch', 'apply_patch'])
+          for (const row of toolRows) {
+            let d = null
+            try { d = JSON.parse(row.data) } catch { continue }
+            if (!d || !fileTools.has(String(d.tool || d.name || '').toLowerCase())) continue
+            const st = d.state || {}
+            if (st.status && st.status !== 'completed') continue
+            const rawP = st.input?.path || st.input?.file_path || st.input?.filePath || ''
+            if (!rawP) continue
+            const sessionDir = sessionsMap.get(String(row.session_id))?.directory || this.workspaceDir
+            const p = path.resolve(sessionDir, String(rawP))
+            if (!isExternalPath(p) || !fs.existsSync(p)) continue
+            const sInfo = sessionsMap.get(String(row.session_id))
+            pushEntry(artifacts, { kind: 'artifact', name: path.basename(p), path: p, ts: Number(row.time_created) || 0, sessionId: row.session_id, sessionTitle: sInfo?.title || '' })
+          }
+        }
+      }
+    } finally {
+      try { ocDb?.close() } catch { /* ignore */ }
+    }
+
+    // 工作目录根下直接生成的常规文件也归入产物。
+    try {
+      for (const name of fs.readdirSync(this.workspaceDir)) {
+        if (name.startsWith('.') || name === 'opencode.json') continue
+        const p = path.join(this.workspaceDir, name)
+        const st = fs.statSync(p)
+        if (st.isFile() && isExternalPath(p)) pushEntry(artifacts, { kind: 'artifact', name, path: p, ts: st.mtimeMs, sessionId: '', sessionTitle: '' })
+      }
+    } catch { /* ignore */ }
+
+    const finalize = map => {
+      const out = []
+      for (const item of map.values()) {
+        try {
+          const st = fs.statSync(item.path)
+          if (!st.isFile() || st.size <= 0) continue
+          const ext = path.extname(item.name).replace(/^\./, '').toUpperCase() || 'FILE'
+          out.push({ ...item, size: st.size, mtimeMs: Math.max(Number(item.ts) || 0, st.mtimeMs || 0), ext })
+        } catch { /* file deleted meanwhile */ }
+      }
+      out.sort((a, b) => b.mtimeMs - a.mtimeMs)
+      return out
+    }
+    const artifactList = finalize(artifacts)
+    const uploadList = finalize(uploads)
+    const hiddenSet = this.libraryHiddenSet()
+    const all = [...artifactList, ...uploadList].sort((a, b) => b.mtimeMs - a.mtimeMs).filter(item => !hiddenSet.has(item.path))
+    const matches = item => {
+      if (kindFilter !== 'all' && item.kind !== kindFilter) return false
+      if (!needle) return true
+      return `${item.name} ${item.path} ${item.sessionTitle}`.toLowerCase().includes(needle)
+    }
+    const filtered = all.filter(matches)
+    const slice = filtered.slice(offset, offset + limit).map(item => {
+      const isImg = ['PNG', 'JPG', 'JPEG', 'GIF', 'WEBP'].includes(item.ext)
+      let imageDataUrl = ''
+      if (isImg && item.size <= 1.2 * 1024 * 1024) {
+        try {
+          const mime = item.ext === 'PNG' ? 'image/png' : item.ext === 'GIF' ? 'image/gif' : item.ext === 'WEBP' ? 'image/webp' : 'image/jpeg'
+          imageDataUrl = `data:${mime};base64,${fs.readFileSync(item.path).toString('base64')}`
+        } catch { imageDataUrl = '' }
+      }
+      return { ...item, imageDataUrl }
+    })
+    return {
+      items: slice,
+      total: filtered.length,
+      counts: { all: all.length, artifact: artifactList.length, upload: uploadList.length }
+    }
+  }
+
+  // 「我的 AI」：陪伴统计、亲密度/成长度日历热力图数据、成长日志（learned skills + 复盘）、hub Token 用量。
+  aiProfile() {
+    const ocDb = this.openOpenCodeDb()
+    let userRows = []
+    let sessionsMap = new Map()
+    try {
+      if (ocDb) {
+        sessionsMap = this.hubSessionsInfo(ocDb)
+        const ids = [...sessionsMap.keys()]
+        if (ids.length) {
+          userRows = this.querySessionChunks(ids, (chunk, q) => {
+            try { return ocDb.prepare(`SELECT session_id, time_created FROM session_message WHERE type = 'user' AND session_id IN (${q})`).all(...chunk) } catch { return [] }
+          })
+        }
+      }
+    } finally {
+      try { ocDb?.close() } catch { /* ignore */ }
+    }
+
+    const userByDay = new Map()
+    let minUserTs = 0
+    for (const row of userRows) {
+      const ms = Number(row.time_created) || 0
+      if (ms <= 0) continue
+      const day = this.localDayKey(ms)
+      userByDay.set(day, (userByDay.get(day) || 0) + 1)
+      if (!minUserTs || ms < minUserTs) minUserTs = ms
+    }
+    const now = new Date()
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+    const firstDate = minUserTs ? new Date(minUserTs) : todayStart
+    const firstStart = new Date(firstDate.getFullYear(), firstDate.getMonth(), firstDate.getDate())
+    const daysTogether = Math.max(1, Math.round((todayStart.getTime() - firstStart.getTime()) / 86400000) + 1)
+
+    let streak = 0
+    const cursor = new Date(todayStart)
+    if (!userByDay.get(this.localDayKey(cursor.getTime()))) cursor.setDate(cursor.getDate() - 1)
+    while (userByDay.get(this.localDayKey(cursor.getTime()))) {
+      streak += 1
+      cursor.setDate(cursor.getDate() - 1)
+    }
+
+    // 53 周 × 7 天网格（从周日起始到今日）。
+    const heatStart = new Date(todayStart)
+    heatStart.setDate(heatStart.getDate() - (53 * 7 - 1))
+    heatStart.setDate(heatStart.getDate() - heatStart.getDay())
+
+    const root = this.learningService?.hubSkillsDir || path.join(this.userData, 'hub-ai', 'learned', 'skill')
+    const learnedSkills = []
+    try {
+      for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue
+        const file = path.join(root, entry.name, 'SKILL.md')
+        try {
+          const raw = fs.readFileSync(file, 'utf8')
+          const meta = parseFrontmatter(raw)
+          const st = fs.statSync(file)
+          const updatedAt = Number(st.mtimeMs) || 0
+          const createdAt = (Number(st.birthtimeMs) > 0 && Number(st.birthtimeMs) <= updatedAt + 1000) ? Number(st.birthtimeMs) : updatedAt
+          learnedSkills.push({ dir: entry.name, name: String(meta.name || entry.name), description: String(meta.description || ''), createdAt, updatedAt })
+        } catch { /* unreadable skill */ }
+      }
+    } catch { /* no learned dir yet */ }
+
+    const hubIds = new Set([...sessionsMap.keys()])
+    const reviews = (this.learningService?.state?.reviews || [])
+      .map(r => ({ ts: Date.parse(r.at || '') || 0, ok: r.ok !== false, summary: String(r.summary || ''), hub: r.hub === true || hubIds.has(String(r.sessionId || '')) }))
+      .filter(r => r.ts > 0 && r.hub)
+
+    const growthByDay = new Map()
+    const addGrowth = ms => { const day = this.localDayKey(ms); growthByDay.set(day, (growthByDay.get(day) || 0) + 1) }
+    for (const s of learnedSkills) {
+      addGrowth(s.createdAt)
+      if (s.updatedAt - s.createdAt > 60_000) addGrowth(s.updatedAt)
+    }
+    for (const r of reviews) addGrowth(r.ts)
+
+    const heatmaps = []
+    let maxI = 0
+    let maxG = 0
+    const rawHeat = []
+    for (let t = heatStart.getTime(); t <= todayStart.getTime(); t += 86400_000) {
+      const day = this.localDayKey(t)
+      const i = userByDay.get(day) || 0
+      const g = growthByDay.get(day) || 0
+      maxI = Math.max(maxI, i)
+      maxG = Math.max(maxG, g)
+      rawHeat.push({ date: day, intimacy: i, growth: g })
+    }
+    const levelOf = (v, max) => {
+      if (!v || !max) return 0
+      const r = v / max
+      return r >= 0.75 ? 4 : r >= 0.5 ? 3 : r >= 0.25 ? 2 : 1
+    }
+    for (const d of rawHeat) heatmaps.push({ ...d, intimacyLevel: levelOf(d.intimacy, maxI), growthLevel: levelOf(d.growth, maxG) })
+
+    const events = []
+    for (const s of learnedSkills) {
+      events.push({ ts: s.createdAt, kind: 'skill-new', name: s.name, description: s.description, title: `学会新技能「${s.name}」` })
+      if (s.updatedAt - s.createdAt > 60_000) events.push({ ts: s.updatedAt, kind: 'skill-update', name: s.name, description: s.description, title: `打磨技能「${s.name}」` })
+    }
+    for (const r of reviews) events.push({ ts: r.ts, kind: 'review', name: '', description: r.summary, title: r.ok ? '完成一次自我复盘' : '一次自我复盘未完成', summary: r.summary })
+    events.sort((a, b) => b.ts - a.ts)
+
+    const groupMap = new Map()
+    const dayLabel = day => {
+      const [y, m, d] = day.split('-').map(Number)
+      return `${y}年${m}月${d}日`
+    }
+    for (const e of events) {
+      const day = this.localDayKey(e.ts)
+      if (!groupMap.has(day)) groupMap.set(day, { date: day, label: dayLabel(day), items: [] })
+      groupMap.get(day).items.push(e)
+    }
+    const journal = [...groupMap.values()].sort((a, b) => b.date.localeCompare(a.date)).map(g => {
+      const newSkills = g.items.filter(i => i.kind === 'skill-new')
+      const updSkills = g.items.filter(i => i.kind === 'skill-update')
+      const revs = g.items.filter(i => i.kind === 'review')
+      const parts = []
+      if (newSkills.length) {
+        const names = newSkills.map(i => `「${i.name}」`).join('、')
+        const desc = newSkills[0]?.description ? `，比如${newSkills[0].description.replace(/[。；;]+$/, '')}` : ''
+        parts.push(`这一天我学会了 ${newSkills.length} 项新技能：${names}${desc}。`)
+      }
+      if (updSkills.length) parts.push(`还更新打磨了 ${updSkills.map(i => `「${i.name}」`).join('、')} 的使用经验。`)
+      if (revs.length) {
+        const snippet = String(revs[0].summary || '').replace(/\s+/g, ' ').slice(0, 140)
+        parts.push(`另外完成了 ${revs.length} 次对话复盘${snippet ? `，记录：${snippet}${revs[0].summary.length > 140 ? '…' : ''}` : ''}。`)
+      }
+      return { date: g.date, label: g.label, summaryText: parts.join('') || '这一天记录了使用过程中的点滴经验。', skills: g.items.filter(i => i.kind !== 'review').map(i => ({ name: i.name, description: i.description, kind: i.kind, title: i.title })), reviews: revs.map(r => r.summary).filter(Boolean) }
+    })
+
+    const learningInfo = this.learningService?.info?.({ hub: true }) || { enabled: true }
+    const originTs = learnedSkills.length ? Math.min(...learnedSkills.map(s => s.createdAt)) : (minUserTs || Date.now())
+    const learningEnabled = Boolean(learningInfo.enabled)
+    const timeline = [
+      { id: 'ongoing', label: learningEnabled ? '持续自我学习…' : '自我学习已暂停', sub: '' },
+      ...journal.map(g => ({ id: g.date, label: g.label, sub: '' })),
+      { id: 'origin', label: '开启自我学习', sub: dayLabel(this.localDayKey(originTs)) }
+    ]
+
+    let tokenUsage = null
+    try { tokenUsage = this.tokenUsageProvider ? this.tokenUsageProvider(0) : null } catch { tokenUsage = null }
+
+    return {
+      stats: {
+        daysTogether,
+        totalChats: userRows.length,
+        sessionCount: sessionsMap.size,
+        streak,
+        learnedCount: learnedSkills.length,
+        reviewCount: reviews.length
+      },
+      learningEnabled,
+      heatmaps,
+      journal,
+      timeline,
+      defaultSelectedId: journal[0]?.date || 'ongoing',
+      recentSkills: learnedSkills.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8).map(s => ({ name: s.name, description: s.description })),
+      tokenUsage
+    }
   }
 
   overview() {

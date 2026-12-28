@@ -190,3 +190,12 @@ License: MIT
 - `vuedraggable` (MIT) and `sortablejs` (MIT) — drag-and-drop lists/boards/habit sorting.
 - `tyme4ts` (MIT) — lunar calendar / solar terms / almanac helpers.
 - `@fortawesome/fontawesome-free` (CC BY 4.0 icons / MIT code, Font Awesome 6.4.0) — locally bundled line icons (`fas`/`far`) replacing BongMaster's CDN stylesheet.
+
+## Bundled Office plugins (PPT / Word / Excel / PDF)
+
+The app bundles local document skill packages and scripts under `bundled-plugins/office/`:
+- `kimi-word`, `kimi-excel`, `kimi-pdf` skills and Python scripts, and the `pptx-surgical` scripts plus slide design reference documents used by the local PPT plugin — originated from Moonshot AI's Kimi desktop local skills (`Copyright (c) Moonshot AI`; each package's own `LICENSE.txt` / license terms are kept alongside the files). Included for local offline document processing inside BongProject; platform-specific Kimi cloud delivery steps are bypassed at runtime.
+- The local PPT plugin also resolves `kimi-slides` (local preview/screenshot utility) from the user's own `/Applications/Kimi.app` installation at runtime when present, copying it into the user's local data directory (`<userData>/hub-ai/office-plugins/bin/`); this binary is not committed to this public repository.
+- Their runtime Python packages (`python-docx`, `python-pptx`, `openpyxl`, `pandas`, `xlsxwriter`, `reportlab`, `pypdf`, `pdfplumber`, `pikepdf`, `markdown2`, `pygments`, `pillow`, `matplotlib`, `lxml`) keep their respective open-source licenses and are installed into `<userData>/office-plugins-venv` via `uv` on first run.
+
+- `kdocs` skill (MIT, Kingsoft Office / 金山办公) and `outlook` skill guidance (MIT, Moonshot AI) are bundled under `bundled-plugins/office/` for local WPS Cloud Docs and Outlook integration. `kdocs-cli` is installed at runtime from the official WPS CDN via the bundled SHA256-verified `setup.sh` into `<userData>/kdocs-cli`. The Outlook MCP runtime uses `@softeria/ms-365-mcp-server` (MIT, Softeria, https://github.com/Softeria/ms-365-mcp-server) installed into `<userData>/outlook-mcp-runtime` on first run (not committed to this repository). Official Outlook/WPS icon artwork comes from the plugin manifest `iconUrl` assets for offline display.

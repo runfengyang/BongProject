@@ -2,9 +2,9 @@
 import { computed, onActivated, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { categoryCheckState, categoryLabel, skillCategoryGrouping, sourceDisplayLabel } from '../../utils/skills-category-groups.mjs'
 import { useSlidingThumb } from '../composables/useSlidingThumb.js'
+import PluginGlyph from '../../components/kimi/PluginGlyph.vue'
+import { pluginGlyphKind } from '../../utils/plugin-glyph.mjs'
 
-const emit = defineEmits(['close'])
-function goBack() { emit('close') }
 const api = window.electronAPI
 const hubTools = api.hubTools
 
@@ -395,10 +395,29 @@ async function installPluginSpec(spec) {
   if (!clean) return
   const result = await runBusy(`plugin-install:${clean}`, () => hubTools.installPlugin(clean))
   if (result?.ok) {
-    toast(result.pending ? result.message : `插件「${clean}」已安装并加载`, 'success', 5200)
+    if (result.warning) toast(`插件包已安装，但未就绪：${result.warning}`, 'info', 8000)
+    else toast(result.pending ? result.message : `插件「${clean}」已安装并加载`, 'success', 5200)
     manualPluginSpec.value = ''
     await loadOverview()
   }
+}
+async function repairPluginNow(p) {
+  const result = await runBusy(`plugin-repair:${p.packageName}`, () => hubTools.repairPlugin({ packageName: p.packageName }))
+  await loadOverview()
+  if (result?.ok) toast(`「${p.packageName}」已就绪`, 'success')
+  else if (result) toast(result.postinstall?.error || result.plugin?.statusError || '插件仍未就绪', 'error', 7000)
+}
+
+function selectMode(id) {
+  mode.value = id
+  if (id === 'plugins') scopeView.value = 'installed'
+}
+
+function openSection(modeId, scopeId) {
+  if (MODES.some(item => item.id === modeId)) mode.value = modeId
+  if (scopeId === 'market' || scopeId === 'installed') scopeView.value = scopeId
+  else if (modeId === 'plugins') scopeView.value = 'installed'
+  loadOverview().catch(() => {})
 }
 async function removePlugin(p) {
   const result = await runBusy(`plugin-remove:${p.packageName}`, () => hubTools.removePlugin(p.packageName))
@@ -503,14 +522,20 @@ function onKeydown(event) {
   }
 }
 
+let unsubscribeHubToolsChange = null
 onMounted(() => {
   document.addEventListener('keydown', onKeydown)
+  unsubscribeHubToolsChange = api.hub?.onChanged?.(payload => {
+    if (payload?.scope === 'hub-tools') loadOverview().catch(() => {})
+  }) || null
   loadOverview()
   loadSkillsCatalog(false)
 })
 onActivated(() => { loadOverview() })
-defineExpose({ refreshOverview: loadOverview })
+defineExpose({ refreshOverview: loadOverview, openSection })
 onBeforeUnmount(() => {
+  unsubscribeHubToolsChange?.()
+  unsubscribeHubToolsChange = null
   document.removeEventListener('keydown', onKeydown)
   clearTimeout(noticeTimer)
   clearTimeout(pluginSearchTimer)
@@ -526,27 +551,16 @@ function formatCount(n) {
     <!-- Top bar: title + sliding tabs + actions -->
     <header class="cap-topbar">
       <div class="cap-top-left">
-        <button type="button" class="cap-icon-pill" title="返回" aria-label="返回" @click="goBack">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
-        </button>
         <div class="cap-title-block">
           <h1>技能与工具</h1>
           </div>
         <nav ref="modeTabsRef" class="cap-mode-tabs" aria-label="技能与工具分类">
           <span class="cap-mode-thumb" :style="modeThumbStyle" aria-hidden="true"></span>
-          <button v-for="tab in MODES" :key="tab.id" type="button" :class="{ on: mode === tab.id }" @click="mode = tab.id">
+          <button v-for="tab in MODES" :key="tab.id" type="button" :class="{ on: mode === tab.id }" @click="selectMode(tab.id)">
             <span>{{ tab.label }}</span>
             <em v-if="modeCount[tab.id] !== ''" class="num">{{ modeCount[tab.id] }}</em>
           </button>
         </nav>
-      </div>
-      <div class="cap-top-actions">
-        <button v-if="mode === 'skills'" type="button" class="cap-btn ghost" :disabled="isBusy('hermes-sync')" @click="syncHermes">
-          {{ isBusy('hermes-sync') ? '同步中…' : '同步 Hermes 技能' }}
-        </button>
-        <button type="button" class="cap-icon-pill" title="刷新当前列表" aria-label="刷新当前列表" @click="mode === 'plugins' ? (loadOverview(), loadPluginsMarket({ refresh: true, queryText: scopeView === 'market' ? query : '' })) : mode === 'skills' ? (loadOverview(), scopeView === 'market' && loadSkillsCatalog(true)) : loadOverview()">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.2 5.5M20 4v7h-7"/></svg>
-        </button>
       </div>
     </header>
 
@@ -902,18 +916,24 @@ function formatCount(n) {
       <div v-else class="cap-grid cols-2">
         <article v-for="p in filteredInstalledPlugins" :key="p.packageName" class="cap-card installed">
           <div class="cap-card-top">
-            <span class="cap-tag">{{ p.runtime ? (p.runtime.status === 'active' ? '运行中' : p.runtime.status) : (p.disabled ? '已禁用' : '已写入配置') }}</span>
+            <span class="cap-tag" :class="{ 'tag-ok': p.ready && !p.disabled, 'tag-warn': !p.ready && !p.disabled }">{{ p.disabled ? '已禁用' : (p.ready ? '运行中' : (p.runtime ? '未就绪' : '已写入配置')) }}</span>
             <label class="cap-toggle">
               <input type="checkbox" :checked="!p.disabled" :disabled="isBusy(`plugin-toggle:${p.packageName}`)" @change="togglePlugin(p)" />
               <span class="cap-toggle-track"></span>
             </label>
           </div>
-          <h4 class="mono">{{ p.packageName }}</h4>
-          <p v-if="p.runtime?.error" class="cap-error-text">{{ p.runtime.error }}</p>
+          <div class="cap-plugin-title-row"><PluginGlyph :icon="p.icon || ''" :kind="pluginGlyphKind(p.packageName || p.label)" :size="28" /><h4 class="mono" :title="p.packageName">{{ p.label || p.packageName }}</h4></div>
+          <p v-if="p.shortDescription" class="cap-desc">{{ p.shortDescription }}</p>
+          <p v-if="!p.disabled && p.statusError" class="cap-error-text" :title="p.statusError">{{ p.statusError }}</p>
+          <p v-else-if="!p.disabled && p.runtime?.error" class="cap-error-text">{{ p.runtime.error }}</p>
           <p v-if="p.runtime?.version" class="cap-desc">v{{ p.runtime.version }}</p>
           <div class="cap-card-meta">
-            <span class="cap-mono">{{ p.spec }}</span>
-            <button type="button" class="cap-text-btn ember" :disabled="isBusy(`plugin-remove:${p.packageName}`)" @click="removePlugin(p)">卸载</button>
+            <span v-if="p.builtinOffice" class="cap-mono">内置办公插件</span>
+            <span v-else class="cap-mono" :title="p.spec">{{ p.spec }}</span>
+            <div class="cap-inline-actions">
+              <button v-if="!p.disabled" type="button" class="cap-text-btn" :disabled="isBusy(`plugin-repair:${p.packageName}`)" @click="repairPluginNow(p)">{{ isBusy(`plugin-repair:${p.packageName}`) ? '修复中…' : '重试' }}</button>
+              <button v-if="!p.builtinOffice" type="button" class="cap-text-btn ember" :disabled="isBusy(`plugin-remove:${p.packageName}`)" @click="removePlugin(p)">卸载</button>
+            </div>
           </div>
         </article>
       </div>
@@ -923,19 +943,21 @@ function formatCount(n) {
     <div v-if="mode === 'connectors'" class="cap-grid cols-3">
       <article v-for="server in filteredMcps" :key="server.name" class="cap-card installed">
         <div class="cap-card-top">
-          <span class="cap-tag">{{ server.builtin ? '应用内置' : (server.type === 'remote' ? '远程 MCP' : '本地 MCP') }}</span>
+          <span class="cap-tag" :class="{ 'tag-info': server.managedBy === 'plugin' }">{{ server.managedBy === 'plugin' ? '插件提供' : (server.builtin ? '应用内置' : (server.type === 'remote' ? '远程 MCP' : '本地 MCP')) }}</span>
           <label class="cap-toggle" :title="server.builtin ? (server.enabled ? '对大总管停用（不影响项目 AI）' : '为大总管启用') : (server.enabled ? '停用（仅大总管）' : '启用（仅大总管）')">
             <input type="checkbox" :checked="server.enabled" :disabled="isBusy(`mcp-toggle:${server.name}`)" @change="toggleMcpServer(server)" />
             <span class="cap-toggle-track"></span>
           </label>
         </div>
         <h4>{{ server.name }}</h4>
-        <p class="cap-mono cap-ellipsis" :title="server.type === 'remote' ? server.url : (server.command || []).join(' ')">{{ server.type === 'remote' ? server.url : (server.command || []).join(' ') }}</p>
+        <p v-if="server.managedBy === 'plugin' && !(server.command || []).length" class="cap-mono">由插件注册</p>
+        <p v-else class="cap-mono cap-ellipsis" :title="server.type === 'remote' ? server.url : (server.command || []).join(' ')">{{ server.type === 'remote' ? server.url : (server.command || []).join(' ') }}</p>
+        <p v-if="server.runtime?.error" class="cap-error-text" :title="server.runtime.error">{{ server.runtime.error }}</p>
         <div class="cap-card-meta">
-          <span class="cap-state-label"><i class="cap-dot" :class="server.enabled ? 'ok' : 'gold'"></i>{{ !server.enabled ? '已停用' : (server.runtime?.status || '已配置') }}</span>
+          <span class="cap-state-label"><i class="cap-dot" :class="!server.enabled ? 'gold' : (server.runtime?.status === 'failed' ? 'bad' : (server.runtime?.status === 'connected' ? 'ok' : 'info'))"></i>{{ !server.enabled ? '已停用' : (server.runtime?.status || '已配置') }}</span>
           <div class="cap-inline-actions">
             <button v-if="server.enabled" type="button" class="cap-text-btn" :disabled="isBusy(`mcp-conn:${server.name}`)" @click="connectMcpNow(server)">连接</button>
-            <button v-if="!server.builtin" type="button" class="cap-text-btn ember" :disabled="isBusy(`mcp-del:${server.name}`)" @click="removeMcpServer(server)">删除</button>
+            <button v-if="!server.builtin && server.managedBy !== 'plugin'" type="button" class="cap-text-btn ember" :disabled="isBusy(`mcp-del:${server.name}`)" @click="removeMcpServer(server)">删除</button>
           </div>
         </div>
       </article>
@@ -1082,6 +1104,7 @@ function formatCount(n) {
 .cap-dot.ok { background: var(--ok); }
 .cap-dot.info { background: var(--info); }
 .cap-dot.gold { background: var(--gold); }
+.cap-dot.bad { background: var(--bm-accent-red, #b42318); }
 
 /* Control card */
 .cap-control-card { display: flex; flex-direction: column; gap: 12px; padding: 12px 16px; border-radius: var(--r-card); background: var(--bg); border: 1px solid var(--edge); box-shadow: 0 1px 2px rgba(23,24,26,.02); }
@@ -1193,6 +1216,7 @@ function formatCount(n) {
 .cap-tag { display: inline-flex; align-items: center; max-width: 100%; padding: 4px 8px; border-radius: 6px; background: var(--surface); color: var(--ink-4); font-size: 10px; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cap-card.installed .cap-tag { background: var(--surface-2); }
 .cap-tag.tag-ok { background: var(--ok-soft); color: var(--ok); }
+.cap-tag.tag-warn { background: color-mix(in srgb, var(--gold) 14%, transparent); color: var(--gold); }
 .cap-tag.tag-info { background: var(--info-soft); color: var(--info); }
 .cap-plus-btn { display: grid; place-items: center; width: 25px; height: 25px; flex: none; border-radius: 50%; border: 1px solid var(--edge); background: var(--surface); color: var(--ink); font-size: 15px; line-height: 1; transition: background 160ms ease, color 160ms ease, transform 200ms cubic-bezier(.34,1.56,.64,1); }
 .cap-card:hover .cap-plus-btn { background: var(--bm-primary); color: #ffffff; border-color: var(--bm-primary); }
@@ -1285,4 +1309,9 @@ textarea.cap-input { height: auto; padding: 8px 12px; resize: vertical; }
 @media (prefers-reduced-motion: reduce) {
   .cap-page *, .cap-page *::before, .cap-page *::after { animation: none !important; transition: none !important; }
 }
+</style>
+
+<style scoped>
+.cap-plugin-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.cap-plugin-title-row h4 { margin: 0; }
 </style>

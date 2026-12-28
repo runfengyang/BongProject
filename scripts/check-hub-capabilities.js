@@ -47,8 +47,11 @@ async function main() {
       hubSkillsDir: hubLearningDir,
       info() { return { enabled: true, todayCount: 0, reviewing: false } }
     }
+    let fakeMcpRows = []
+    let fakeSkillRows = []
     const fakeKernel = {
       home,
+      profileDir: path.join(tmp, 'oc-profile'),
       bundledSkillsDir: () => { const b = path.join(tmp, 'bundled'); fs.mkdirSync(path.join(b, 'bongproject'), { recursive: true }); fs.writeFileSync(path.join(b, 'bongproject', 'SKILL.md'), '---\nname: bongproject\ndescription: b\n---\n'); return b },
       skillSources: () => ({ user: learningDir }),
       readConfigFile: () => JSON.parse(JSON.stringify(config)),
@@ -56,6 +59,8 @@ async function main() {
       request: async () => ({}),
       apiData: async (method, route, opts = {}) => {
         const dir = opts.query?.['location[directory]']
+        if (route === '/api/mcp') return fakeMcpRows
+        if (route === '/api/skill') return fakeSkillRows
         if (route === '/api/plugin') {
           const hubCfgPath = path.join(userData, 'hub-ai', 'workspace', 'opencode.json')
           const hubCfg = fs.existsSync(hubCfgPath) ? JSON.parse(fs.readFileSync(hubCfgPath, 'utf8')) : {}
@@ -184,6 +189,85 @@ async function main() {
     await svc.removePlugin('opencode-demo-plugin')
     assert.ok(!(readHubCfg().plugins || []).some(e => (typeof e === 'string' ? e : e.package).includes('opencode-demo-plugin')))
     assert.equal(config.plugins, undefined)
+
+    // 5b. Plugin postinstall bridge (OpenCode ignores postinstall) + plugin skill allowlist + plugin MCP failure visibility
+    const mkCachedPkg = (base, version, postScriptBody, pkgExtra = {}, files = {}) => {
+      const dir = path.join(fakeKernel.profileDir, 'cache', 'opencode', 'npm', `${base}@latest`, '100001', 'node_modules', base)
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: base, version, description: `${base} 描述`, scripts: postScriptBody ? { postinstall: postScriptBody } : {}, ...pkgExtra }, null, 2), 'utf8')
+      for (const [rel, content] of Object.entries(files)) {
+        const full = path.join(dir, rel)
+        fs.mkdirSync(path.dirname(full), { recursive: true })
+        fs.writeFileSync(full, content, 'utf8')
+      }
+      return dir
+    }
+
+    const goodPkgDir = mkCachedPkg('post-fixture-opencode', '1.2.3', 'node postinstall.mjs', {}, {
+      'index.ts': 'export default { async setup(ctx) { await ctx.mcp.transform(ed => { ed.set("fixture-mcp", { type: "local", command: ["bin"] }) }) } }',
+      'postinstall.mjs': 'import fs from "node:fs"; fs.mkdirSync("bin", { recursive: true }); fs.writeFileSync("bin/built-flag.txt", "ready");',
+      'skill/SKILL.md': '---\ndescription: fixture skill\n---\n'
+    })
+    // Pretend plugin module loaded but MCP failed before postinstall ran
+    fakeMcpRows = [{ name: 'fixture-mcp', status: { status: 'failed', error: 'NotFound: ChildProcess.spawn (fixture-bin)' } }]
+    fakeSkillRows = [
+      { id: 'fixture-plugin-skill', name: 'Fixture Skill', path: path.join(goodPkgDir, 'skill', 'SKILL.md') },
+      { id: 'project-only-skill', name: 'Project Skill', path: '/some/project/.opencode/skill/project-only-skill/SKILL.md' }
+    ]
+    const installGood = await svc.installPlugin('post-fixture-opencode')
+    assert.ok(installGood.ok, 'installPlugin should complete for cached fixture')
+    assert.ok(fs.existsSync(path.join(goodPkgDir, 'bin', 'built-flag.txt')), 'postinstall script actually executed and produced binary marker file')
+    const skillIds = await svc.refreshPluginSkillIds()
+    assert.ok(skillIds.includes('fixture-plugin-skill') && !skillIds.includes('project-only-skill'), 'plugin skill ids collected from plugin path only')
+    assert.ok(svc.skillRuleSets().allowedIds.includes('fixture-plugin-skill'), 'plugin skill included in hub allowedIds')
+    const ocPermKernel = new OpenCodeKernelService({ profileDir: path.join(tmp, 'perm-kernel'), hubSkillProvider: () => svc.skillRuleSets() })
+    const hubSkillRules = ocPermKernel.skillRulesForSession('', true)
+    assert.deepEqual(hubSkillRules[0], { action: 'skill', resource: '*', effect: 'deny' })
+    assert.ok(hubSkillRules.some(r => r.action === 'skill' && r.resource === 'fixture-plugin-skill' && r.effect === 'allow'), 'hub session permission explicitly allows plugin skill after wildcard deny')
+    assert.ok(ocPermKernel.filterSkillRowsForSession('', [{ id: 'fixture-plugin-skill' }, { id: 'proj-skill-x' }], { isHub: true }).some(r => r.id === 'fixture-plugin-skill'), 'hub skill list filter keeps plugin skill')
+
+    let ovFixture = (await svc.pluginsOverview()).plugins.find(p => p.packageName === 'post-fixture-opencode')
+    assert.ok(ovFixture.postinstall.ok === true, 'postinstall status reported ok')
+    assert.equal(ovFixture.mcpServers.length, 1)
+    assert.equal(ovFixture.mcpServers[0].status, 'failed')
+    assert.equal(ovFixture.ready, false, 'plugin not ready while its MCP fails')
+    assert.ok(ovFixture.statusError.includes('NotFound'), 'plugin statusError surfaces MCP failure reason')
+
+    // Connected MCP -> plugin becomes ready and preparePluginForPrompt succeeds
+    fakeMcpRows = [{ name: 'fixture-mcp', status: { status: 'connected' } }]
+    fakeMcpRows = [{ name: 'fixture-mcp', status: { status: 'connected' } }]
+    fakeMcpRows.length = 0
+    // mcp.connect on fake kernel.request returns {} and live map controlled by fakeMcpRows; set connected:
+    fakeMcpRows.push({ name: 'fixture-mcp', status: { status: 'connected' } })
+    ovFixture = (await svc.pluginsOverview()).plugins.find(p => p.packageName === 'post-fixture-opencode')
+    assert.equal(ovFixture.ready, true, `plugin ready once postinstall ok & MCP connected: ${JSON.stringify(ovFixture)}`)
+    const prepared = await svc.preparePluginForPrompt({ packageName: 'post-fixture-opencode' })
+    assert.deepEqual(prepared.skillIds, ['fixture-plugin-skill'], 'preparePluginForPrompt returns plugin skill ids for native injection')
+
+    // Silent failure postinstall (exit 0 but prints download failed 404) must be marked failed & cached, and repair/ensure throws clear error
+    const badPkgDir = mkCachedPkg('bad-fixture-opencode', '0.1.2', 'node bad.mjs', {}, {
+      'bad.mjs': 'console.log("bad: download failed (404); falling back to PATH lookup")'
+    })
+    await svc.installPlugin('bad-fixture-opencode')
+    const badOv = (await svc.pluginsOverview()).plugins.find(p => p.packageName === 'bad-fixture-opencode')
+    assert.equal(badOv.postinstall.ok, false, 'exit-0 download-failed postinstall marked not ok')
+    assert.ok(/404/.test(badOv.postinstall.error), 'postinstall error explains HTTP 404')
+    assert.equal(badOv.ready, false)
+    const cachedBad = await svc.runPostinstallForPackage(badPkgDir, svc.readPackageJson(badPkgDir), { force: false })
+    assert.equal(cachedBad.cached, true, 'failed postinstall not re-run on every non-force check')
+    await assert.rejects(svc.preparePluginForPrompt({ packageName: 'bad-fixture-opencode' }), /404|安装脚本未完成/, 'sending with broken plugin fails fast with real reason instead of letting model guess')
+    const repairedBad = await svc.repairPlugin({ packageName: 'post-fixture-opencode' })
+    assert.equal(repairedBad.ok, true, 'repairPlugin on healthy fixture returns ok')
+    await svc.removePlugin('bad-fixture-opencode')
+    await svc.removePlugin('post-fixture-opencode')
+
+    // Plugin MCP servers also appear in connectors overview with failure reason
+    fakeMcpRows = [{ name: 'plugin-only-mcp', status: { status: 'failed', error: 'boom-not-found' } }]
+    const mcpsWithPlugin = await svc.mcpsOverview()
+    const pluginMcpRow = mcpsWithPlugin.servers.find(s => s.name === 'plugin-only-mcp')
+    assert.ok(pluginMcpRow && pluginMcpRow.managedBy === 'plugin', 'plugin-registered MCP appears in connectors list')
+    assert.equal(pluginMcpRow.runtime.error, 'boom-not-found', 'MCP status error string surfaced in connectors overview')
+    fakeMcpRows = []
 
     // 6. Toolset permission rules & MCP connectors → hub session rules / hub workspace config only, never global
     let reapplyCount = 0
@@ -347,6 +431,92 @@ async function main() {
       assert.ok(!fs.existsSync(path.join(learnDir, 'learned-use-skill')), 'tombstone keeps deleted learned skill absent')
       svcL.importHermesSkills()
       assert.ok(!fs.existsSync(path.join(svcL.skillsDir, 'learned-use-skill')), 'deleted learned skill does not reappear in normal hub skills either')
+    }
+
+    // 11. MCP stability & no-reload invariants (regression: MCP kept restarting & plugin list stuck)
+    {
+      const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.js'), 'utf8')
+      const startIdx = mainSrc.indexOf('mcpServer: {')
+      const mcpBlock = mainSrc.slice(startIdx, mainSrc.indexOf('onEvent: (sessionId, frame)', startIdx))
+      assert.ok(startIdx > 0 && mcpBlock.includes("path.join(app.getAppPath(), 'mcp', 'server.js')"), 'mcpServer always launches mcp/server.js directly')
+      assert.ok(!mcpBlock.includes('--mcp-server'), 'mcpServer never uses --mcp-server re-spawn wrapper (parent exits 0 immediately -> crash loop)')
+      assert.ok(!mcpBlock.includes('app.isPackaged ? { ELECTRON_RUN_AS_NODE'), 'ELECTRON_RUN_AS_NODE=1 set in dev too')
+
+      let mcpRows11 = [
+        { name: 'mcp-connected', status: 'connected' },
+        { name: 'mcp-failed', status: 'failed' },
+        { name: 'mcp-connecting', status: 'connecting' }
+      ]
+      let mcpApiFails = false
+      const calls11 = []
+      let hubPermReapplies = 0
+      const kernel11 = {
+        profileDir: path.join(tmp, 'k11-profile'),
+        readConfigFile: () => ({}),
+        request: async (method, url, opts = {}) => {
+          calls11.push({ method, url, opts })
+          if (method === 'POST' && url.endsWith('/connect')) await new Promise(r => setTimeout(r, 40))
+          return {}
+        },
+        apiData: async (method, url) => {
+          if (url === '/api/mcp') {
+            if (mcpApiFails) throw new Error('mcp endpoint unavailable')
+            return mcpRows11
+          }
+          return []
+        },
+        reapplyHubToolsetPermissions: async () => { hubPermReapplies += 1; return { ok: true } }
+      }
+      const svc11 = new HubCapabilitiesService({ kernel: kernel11, learningService: fakeLearning, userData: path.join(tmp, 'u11'), home })
+
+      await Promise.all([
+        svc11.connectPluginMcps(['mcp-connected', 'mcp-failed', 'mcp-connecting']),
+        svc11.connectPluginMcps(['mcp-failed'])
+      ])
+      const connectUrls = calls11.filter(c => c.method === 'POST' && c.url.endsWith('/connect')).map(c => c.url)
+      assert.equal(connectUrls.length, 1, `only failed MCP gets one deduped /connect; got ${JSON.stringify(connectUrls)}`)
+      assert.ok(connectUrls[0].includes('mcp-failed'))
+
+      calls11.length = 0
+      mcpApiFails = true
+      await svc11.connectPluginMcps(['mcp-failed'])
+      assert.equal(calls11.filter(c => c.url.endsWith('/connect')).length, 0, 'never blind-connect when MCP status query failed')
+      mcpApiFails = false
+
+      calls11.length = 0
+      await Promise.all([svc11.refreshPluginsRuntime(), svc11.refreshPluginsRuntime(), svc11.refreshPluginsRuntime()])
+      assert.equal(calls11.filter(c => c.url === '/api/location/reload').length, 1, 'concurrent plugin reloads coalesce into one location/reload')
+
+      calls11.length = 0
+      hubPermReapplies = 0
+      await svc11.setSkillEnabled('linked-skill', false, 'hub')
+      await svc11.setSkillEnabled('linked-skill', true, 'hub')
+      assert.equal(calls11.filter(c => c.url === '/api/location/reload').length, 0, 'skill enable toggle never triggers global location/reload')
+      assert.ok(hubPermReapplies >= 1, 'skill enable toggle reapplies hub session skill permissions')
+
+      calls11.length = 0
+      await svc11.saveMcp({ name: 'scoped-mcp', type: 'local', command: 'echo hi' })
+      await svc11.toggleMcp({ name: 'scoped-mcp', enabled: false })
+      await svc11.toggleMcp({ name: 'scoped-mcp', enabled: true })
+      await svc11.removeMcp('scoped-mcp')
+      assert.equal(calls11.filter(c => c.url === '/api/location/reload').length, 0, 'MCP connector CRUD never triggers global location/reload')
+      const mcpWrites11 = calls11.filter(c => c.url.startsWith('/api/experimental/mcp/'))
+      assert.ok(mcpWrites11.length > 0, 'MCP connector CRUD applies live via runtime MCP API')
+      for (const c of mcpWrites11) {
+        assert.equal(c.opts?.query?.['location[directory]'], svc11.workspaceDir, `MCP runtime call scoped to hub workspace: ${c.url}`)
+      }
+
+      calls11.length = 0
+      mcpRows11 = [{ name: 'p-mcp', status: 'connected' }]
+      const spec11 = { 'p-mcp': { type: 'local', command: ['node', 'p.js'], enabled: true } }
+      const projDir11 = path.join(tmp, 'proj-mnt')
+      fs.mkdirSync(projDir11, { recursive: true })
+      await svc11.mountPluginMcpsAt(projDir11, spec11)
+      const putsAfterFirst = calls11.filter(c => c.method === 'PUT').length
+      calls11.length = 0
+      await svc11.mountPluginMcpsAt(projDir11, spec11)
+      assert.equal(putsAfterFirst, 1, 'first mount PUTs spec once')
+      assert.equal(calls11.length, 0, `repeat mount of connected identical MCP makes zero runtime writes (got ${JSON.stringify(calls11.map(c => c.method + ' ' + c.url))})`)
     }
 
     assert.equal(slugifySkillName('Hello World!'), 'hello-world')

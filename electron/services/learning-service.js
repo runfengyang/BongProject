@@ -61,6 +61,77 @@ function parseFrontmatter(raw) {
   return meta
 }
 
+function yamlUnquote(value) {
+  const t = String(value ?? '').trim()
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) return t.slice(1, -1)
+  return t
+}
+
+function readScopeMetadata(raw) {
+  const { frontmatter, hasFrontmatter } = splitFrontmatter(raw)
+  const out = {}
+  if (!hasFrontmatter) return out
+  let inMeta = false
+  for (const line of frontmatter.split('\n')) {
+    if (/^metadata:[ \t]*$/.test(line)) { inMeta = true; continue }
+    if (inMeta) {
+      if (!line.trim()) continue
+      if (!/^[ \t]+/.test(line)) { inMeta = false; continue }
+      const m = line.match(/^[ \t]+([A-Za-z0-9._/-]+)[ \t]*:[ \t]*(.*)$/)
+      if (m) out[m[1]] = yamlUnquote(m[2])
+    }
+  }
+  return out
+}
+
+// 写入/清除 metadata 里的 bongproject/scope、bongproject/project-id、bongproject/title（保留 metadata 下其他键如 opencode/autoinvoke）。
+function applyScopeFrontmatter(raw, { name, scope, projectId, title }) {
+  const source = String(raw || '').replace(/\r\n?/g, '\n')
+  const { frontmatter, body, hasFrontmatter } = splitFrontmatter(source)
+  const lines = hasFrontmatter ? frontmatter.split('\n') : []
+  const nameIdx = lines.findIndex(l => /^name:[ \t]*/.test(l))
+  if (nameIdx >= 0) lines[nameIdx] = `name: ${name}`
+  else lines.unshift(`name: ${name}`)
+  const wanted = scope === 'project'
+    ? [
+        ['bongproject/scope', 'project'],
+        ['bongproject/project-id', JSON.stringify(String(Number(projectId) || 0))],
+        ['bongproject/title', JSON.stringify(String(title || ''))]
+      ]
+    : []
+  const rebuilt = []
+  const metaKept = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (/^metadata:[ \t]*$/.test(line)) {
+      i += 1
+      for (; i < lines.length; i++) {
+        const child = lines[i]
+        if (!child.trim()) continue
+        if (!/^[ \t]+/.test(child)) { i -= 1; break }
+        if (!/^[ \t]+bongproject\/(scope|project-id|title)[ \t]*:/.test(child)) metaKept.push(child)
+      }
+      continue
+    }
+    if (/^metadata:[ \t]*\S/.test(line)) continue
+    rebuilt.push(line)
+  }
+  for (const [k, v] of wanted) metaKept.push(`  ${k}: ${v}`)
+  if (metaKept.length) {
+    const descIdx = rebuilt.findIndex(l => /^description:[ \t]*/.test(l))
+    const block = ['metadata:', ...metaKept]
+    if (descIdx >= 0) rebuilt.splice(descIdx + 1, 0, ...block)
+    else rebuilt.push(...block)
+  }
+  return `---\n${rebuilt.join('\n')}\n---\n${body.replace(/^\n/, '')}`
+}
+
+function normalizeLearnedSlug(value) {
+  let slug = String(value || '').trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
+  if (!slug || !/^[a-z0-9]/.test(slug)) slug = `skill-${slug}`.replace(/-+$/, '') || 'skill'
+  return slug.slice(0, 80).replace(/[-._]+$/, '') || 'skill'
+}
+
 // 章标题如果是「用户问…时 / 追问…时 / …？」这种一次性提问的写法，说明技能在按事件堆章节而不是按任务类别组织。
 function looksLikeIncidentHeading(text) {
   const value = String(text || '').trim()
@@ -167,6 +238,10 @@ class LearningService {
     // 主页「AI 大总管」学到的技能与记忆使用独立目录（目录名同样叫 skill/，便于复用 cwd/skill/** 沙箱权限），与项目学到的技能互不可见。
     this.hubSkillsDir = options.hubSkillsDir || ''
     this.hubReviewCwd = this.hubSkillsDir ? path.dirname(this.hubSkillsDir) : ''
+    this.projectSkillsRoot = options.projectSkillsRoot || (this.kernel?.projectLearnedSkillsDir || '')
+    if (this.projectSkillsRoot) { try { fs.mkdirSync(this.projectSkillsRoot, { recursive: true }) } catch { /* ignore */ } }
+    this.projectIdResolver = typeof options.projectIdResolver === 'function' ? options.projectIdResolver : null
+    this.onSkillsChanged = typeof options.onSkillsChanged === 'function' ? options.onSkillsChanged : null
     this.activeHubReview = false
     this.ownSessionIds = new Set()
     if (this.hubSkillsDir) { try { fs.mkdirSync(this.hubSkillsDir, { recursive: true }) } catch { /* ignore */ } }
@@ -339,6 +414,10 @@ class LearningService {
     this.reviewing = true
     const hubScope = Boolean(this.hubSkillsDir && this.kernel.isHubSession?.(sessionId))
     this.activeHubReview = hubScope
+    let projectId = 0
+    if (!hubScope && this.projectIdResolver) {
+      try { projectId = Number(this.projectIdResolver(sessionId)) || 0 } catch { projectId = 0 }
+    }
     const root = this.targetSkillsDir(hubScope)
     const cwd = this.targetReviewCwd(hubScope)
     if (root) { try { fs.mkdirSync(root, { recursive: true }) } catch { /* ignore */ } }
@@ -361,8 +440,9 @@ class LearningService {
       const model = parent?.model || ''
       const prompt = this.buildReviewPrompt(transcript, {
         reviewCwd: cwd,
+        projectId,
         skillsInPlay: extractSkillNames(turns, fromOrdinal),
-        libraryIndex: this.buildLibraryIndex(40, root)
+        libraryIndex: this.buildLibraryIndex(40, root, projectId)
       })
       const before = this.snapshotSkills(root)
       const created = await this.kernel.startLearningSession({ directory: cwd, model, hub: hubScope })
@@ -391,6 +471,12 @@ class LearningService {
           lintFindings = this.findingsFor(changed())
         }
       }
+      const relocated = !hubScope ? this.relocateProjectScopedSkills(projectId) : []
+      if (relocated.length) {
+        const remap = new Map(relocated.map(r => [r.from, r.dir]))
+        lintFindings = lintFindings.map(f => (remap.has(f.dir) ? { ...f, dir: remap.get(f.dir) } : f))
+        this.notifySkillsChanged()
+      }
       let summary = ''
       let toolCalls = 0
       let toolFailures = 0
@@ -415,6 +501,7 @@ class LearningService {
       this.state.reviews.push({
         at: new Date().toISOString(),
         sessionId,
+        hub: hubScope,
         ok,
         toolCalls,
         toolFailures,
@@ -462,19 +549,33 @@ class LearningService {
     return text
   }
 
-  buildLibraryIndex(max = 40, root = this.skillsDir) {
+  buildLibraryIndex(max = 40, root = this.skillsDir, projectId = 0) {
     const rows = this.listLearned(root).slice(0, max)
-    if (!rows.length) return '（还没有用户技能）'
-    return rows.map(row => {
+    const specific = projectId > 0 ? this.listProjectSpecificLearned(projectId).slice(0, 20) : []
+    if (!rows.length && !specific.length) return '（还没有用户技能）'
+    const formatRow = (row, tag = '') => {
       const desc = row.description.replace(/\s+/g, ' ').trim()
-      return `- ${row.dir}（${row.chars} 字）${desc ? `：${desc.slice(0, 80)}${desc.length > 80 ? '…' : ''}` : ''}`
-    }).join('\n')
+      return `- ${row.title || row.dir}${tag}（${row.chars} 字）${desc ? `：${desc.slice(0, 80)}${desc.length > 80 ? '…' : ''}` : ''}`
+    }
+    return [...rows.map(row => formatRow(row)), ...specific.map(row => formatRow(row, '（项目专属）'))].join('\n')
   }
 
   buildReviewPrompt(transcript, options = {}) {
     const reviewCwd = options.reviewCwd || this.reviewCwd
+    const projectId = Number(options.projectId) || 0
     const skillsInPlay = Array.isArray(options.skillsInPlay) ? options.skillsInPlay : []
     const libraryIndex = String(options.libraryIndex || '（还没有用户技能）')
+    const scopeLines = projectId > 0
+      ? [
+          '',
+          '## 技能作用范围（项目专属 vs 项目全局）',
+          `当前对话属于项目 #${projectId}。默认不写 metadata 或 scope 视为「项目全局」（所有项目共享，主页 AI 不可用）。`,
+          '只有当技能只对当前项目有效（依赖本仓库特有的目录结构、数据文件、论文/课题流程，换个项目就不适用）时，在 SKILL.md frontmatter 里加：',
+          'metadata:',
+          '  bongproject/scope: project',
+          '系统会在复盘后自动把它归入本项目专属技能，只在本项目加载。拿不准时默认项目全局，不要把通用技能标成专属。'
+        ]
+      : []
     return [
       'LEARNING_REVIEW：这是 BongProject 的「回合后学习复盘」，不是普通对话。',
       '',
@@ -491,6 +592,7 @@ class LearningService {
       '- 不和环境已经教过的内容重复（仓库 AGENTS.md、工具说明）；技能写工作流和坑。',
       '- 按任务类别分节（如「核对表格是否复现」「删列流程」），不要按这一次用户的提问分节（不要用「用户问…时」当 ## 标题）。',
       '- SKILL.md 只放总是生效的规则，正文上限约 24000 字；只偶尔需要的深度（决策表、配方、长篇核对清单）放 skill/<名>/references/<主题>.md，正文留一行指引。',
+      ...scopeLines,
       '',
       '## 每个 SKILL.md 的格式',
       '---',
@@ -744,10 +846,16 @@ class LearningService {
         stat = fs.statSync(skillFile)
       } catch { continue }
       const meta = parseFrontmatter(raw)
+      const scopeMeta = readScopeMetadata(raw)
+      const inSpecificRoot = Boolean(this.projectSkillsRoot && path.resolve(root) === path.resolve(this.projectSkillsRoot))
+      const m = entry.name.match(/^proj(\d+)--(.+)$/)
       const { body } = splitFrontmatter(raw)
       rows.push({
         dir: entry.name,
         name: meta.name || entry.name,
+        title: inSpecificRoot ? (scopeMeta['bongproject/title'] || (m ? m[2] : entry.name)) : entry.name,
+        scope: inSpecificRoot ? 'project' : 'global',
+        projectId: inSpecificRoot ? (Number(scopeMeta['bongproject/project-id']) || (m ? Number(m[1]) : 0)) : 0,
         description: meta.description || '',
         updatedAt: stat.mtimeMs,
         chars: raw.length,
@@ -758,6 +866,59 @@ class LearningService {
     return rows.sort((a, b) => b.updatedAt - a.updatedAt)
   }
 
+  listProjectSpecificLearned(projectId = 0) {
+    if (!this.projectSkillsRoot) return []
+    const pid = Number(projectId) || 0
+    return this.listLearned(this.projectSkillsRoot).filter(row => pid <= 0 || Number(row.projectId) === pid)
+  }
+
+  moveDir(src, dst, { merge = false } = {}) {
+    fs.mkdirSync(path.dirname(dst), { recursive: true })
+    try {
+      if (merge && fs.existsSync(dst)) {
+        fs.cpSync(src, dst, { recursive: true, force: true })
+        fs.rmSync(src, { recursive: true, force: true })
+        return
+      }
+      fs.renameSync(src, dst)
+    } catch (error) {
+      if (error?.code !== 'EXDEV') throw error
+      fs.cpSync(src, dst, { recursive: true, force: Boolean(merge) })
+      fs.rmSync(src, { recursive: true, force: true })
+    }
+  }
+
+  relocateProjectScopedSkills(projectId = 0) {
+    if (!this.projectSkillsRoot || !this.skillsDir) return []
+    const out = []
+    for (const row of this.listLearned(this.skillsDir)) {
+      const file = path.join(this.skillsDir, row.dir, 'SKILL.md')
+      let raw = ''
+      try { raw = fs.readFileSync(file, 'utf8') } catch { continue }
+      const scopeMeta = readScopeMetadata(raw)
+      if (scopeMeta['bongproject/scope'] !== 'project') continue
+      const pid = Number(projectId) || Number(scopeMeta['bongproject/project-id']) || 0
+      if (pid <= 0) continue
+      const slug = normalizeLearnedSlug(row.dir.replace(/^proj\d+--/, ''))
+      const targetDir = `proj${pid}--${slug}`
+      const src = path.join(this.skillsDir, row.dir)
+      const dst = path.join(this.projectSkillsRoot, targetDir)
+      try {
+        if (path.resolve(src) !== path.resolve(dst)) {
+          this.moveDir(src, dst, { merge: true })
+          fs.writeFileSync(path.join(dst, 'SKILL.md'), applyScopeFrontmatter(raw, { name: targetDir, scope: 'project', projectId: pid, title: slug }))
+        }
+        out.push({ from: row.dir, dir: targetDir, projectId: pid })
+      } catch { /* leave in global pool if move failed */ }
+    }
+    return out
+  }
+
+  notifySkillsChanged() {
+    try { this.onSkillsChanged?.() } catch { /* ignore */ }
+    this.onEvent({ type: 'skills-changed' })
+  }
+
   lintTotal() {
     return this.listLearned().reduce((sum, row) => sum + row.findings.length, 0)
   }
@@ -765,12 +926,15 @@ class LearningService {
   deleteSkill(name, options = {}) {
     const dir = String(name || '').trim()
     if (!dir || dir.startsWith('.') || !SKILL_NAME.test(dir)) throw new Error('无效的技能名称')
-    const root = options?.hub ? this.hubSkillsDir : this.skillsDir
+    const m = !options?.hub ? dir.match(/^proj(\d+)--/) : null
+    const root = options?.hub ? this.hubSkillsDir : (m ? this.projectSkillsRoot : this.skillsDir)
+    if (m && options?.projectId && Number(options.projectId) !== Number(m[1])) throw new Error('不能删除其他项目的专属技能')
     if (!root) return { ok: false, missing: true }
     const target = path.join(root, dir)
     if (path.dirname(target) !== root) throw new Error('无效的技能路径')
     if (!fs.existsSync(target)) return { ok: false, missing: true }
     fs.rmSync(target, { recursive: true, force: true })
+    if (!options?.hub) this.notifySkillsChanged()
     return { ok: true }
   }
 
@@ -815,7 +979,9 @@ class LearningService {
     this.refreshDay()
     const hub = Boolean(options?.hub && this.hubSkillsDir)
     const root = hub ? this.hubSkillsDir : this.skillsDir
-    const learned = this.listLearned(root)
+    const learned = hub
+      ? this.listLearned(root)
+      : [...this.listLearned(this.skillsDir), ...(options?.projectId ? this.listProjectSpecificLearned(Number(options.projectId)) : [])].sort((a, b) => b.updatedAt - a.updatedAt)
     return {
       enabled: Boolean(this.config.enabled),
       config: { ...this.config },
@@ -844,5 +1010,7 @@ module.exports = {
   DESCRIPTION_LIMIT,
   parseFrontmatter,
   lintSkillContent,
-  extractSkillNames
+  extractSkillNames,
+  applyScopeFrontmatter,
+  readScopeMetadata
 }

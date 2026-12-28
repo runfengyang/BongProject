@@ -1,0 +1,19 @@
+{
+  "name": "kimi-pdf",
+  "displayName": "PDF",
+  "version": "0.2.21",
+  "description": "PDF 文档处理工具",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "opencode": {
+    "plugin": "./index.mjs"
+  },
+  "officeSkillId": "kimi-pdf",
+  "officeEntryScript": "pdf.py",
+  "officeSkillInstructions": "本插件提供 PDF 创建与处理能力。创建优先 ReportLab 路线（本机 Playwright 可用时也支持 HTML 路线）；处理现有 PDF 走 process 路线。脚本一律通过 Python 解释器运行，交付前用脚本 inspect 检查成品 PDF。",
+  "builtinOffice": true
+}

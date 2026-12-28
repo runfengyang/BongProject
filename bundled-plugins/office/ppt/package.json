@@ -1,0 +1,29 @@
+{
+  "name": "kimi-ppt",
+  "displayName": "PPT",
+  "version": "1.0.0",
+  "description": "PPT 演示文稿生成、精修与预览工具",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "opencode": {
+    "plugin": "./index.mjs"
+  },
+  "builtinOffice": true,
+  "bongMcp": {
+    "kimi-ppt": {
+      "type": "local",
+      "commandTemplate": [
+        "{venvPython}",
+        "{pluginDir}/mcp_server.py",
+        "--dir",
+        "{pluginDir}",
+        "--slides-bin",
+        "{slidesBin}"
+      ]
+    }
+  }
+}

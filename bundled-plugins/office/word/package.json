@@ -1,0 +1,19 @@
+{
+  "name": "kimi-word",
+  "displayName": "Word",
+  "version": "0.4.21",
+  "description": "Word 文档处理工具",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "opencode": {
+    "plugin": "./index.mjs"
+  },
+  "officeSkillId": "kimi-word",
+  "officeEntryScript": "docx.py",
+  "officeSkillInstructions": "本插件提供 Word（.docx）文档处理能力。用户要求创建、编辑、转换、修复、批注或审阅 .docx 文档时加载本技能；脚本一律通过 Python 解释器调用，不要依赖可执行权限。修改用户已有文档前先明确修改范围，不要凭空编造用户未提供的内容。",
+  "builtinOffice": true
+}

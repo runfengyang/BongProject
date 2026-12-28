@@ -103,6 +103,10 @@ const electronAPI = {
     toggleMcp: input => ipcRenderer.invoke('hubTools:toggleMcp', input || {}),
     toolsetsOverview: () => ipcRenderer.invoke('hubTools:toolsetsOverview'),
     setToolsetPermission: input => ipcRenderer.invoke('hubTools:setToolsetPermission', input || {}),
+    repairPlugin: input => ipcRenderer.invoke('hubTools:repairPlugin', input || {}),
+    libraryItems: options => ipcRenderer.invoke('hubTools:libraryItems', options || {}),
+    librarySetHidden: input => ipcRenderer.invoke('hubTools:librarySetHidden', input || {}),
+    aiProfile: () => ipcRenderer.invoke('hubTools:aiProfile'),
     openSkillsDir: kind => ipcRenderer.invoke('hubTools:openSkillsDir', kind)
   },
   hub: {
@@ -243,6 +247,7 @@ const electronAPI = {
   inspectLocalPaths: paths => ipcRenderer.invoke('local:inspectPaths', paths),
   readLocalDirectory: path => ipcRenderer.invoke('local:readDirectory', path),
   openLocalPath: path => ipcRenderer.invoke('local:openPath', path),
+  pickLocalDirectory: defaultPath => ipcRenderer.invoke('local:pickDirectory', defaultPath || ''),
   revealLocalPath: path => ipcRenderer.invoke('local:revealPath', path),
   copyLocalInto: (targetPath, paths) => ipcRenderer.invoke('local:copyInto', targetPath, paths),
   createAssetFolder: (projectId, input) => ipcRenderer.invoke('asset:createFolder', projectId, input),
@@ -605,7 +610,7 @@ const electronAPI = {
     createSession: input => ipcRenderer.invoke('kimi:session:create', input),
     updateProfile: (sessionId, input) => ipcRenderer.invoke('kimi:session:profile', sessionId, input),
     forkSession: (sessionId, input) => ipcRenderer.invoke('kimi:session:fork', sessionId, input),
-    skills: sessionId => ipcRenderer.invoke('kimi:session:skills', sessionId),
+    skills: (sessionId, options) => ipcRenderer.invoke('kimi:session:skills', sessionId, options || {}),
     activateSkill: (sessionId, input) => ipcRenderer.invoke('kimi:skill:activate', sessionId, input),
     turns: (sessionId, options) => ipcRenderer.invoke('kimi:session:turns', sessionId, options),
     compact: sessionId => ipcRenderer.invoke('kimi:session:compact', sessionId),

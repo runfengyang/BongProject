@@ -1,7 +1,7 @@
 {
   "name": "bongproject",
   "productName": "BongProject",
-  "version": "1.0.12",
+  "version": "1.1.0",
   "description": "BongProject 本地项目与资产工作台",
   "author": "Runfeng Yang",
   "repository": {
@@ -81,7 +81,11 @@
     "check:magic-scraper": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-magic-scraper.js",
     "check:hub": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-hub.js",
     "check:hub-capabilities": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-hub-capabilities.js",
-    "check:mac-sync": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-mac-sync.js"
+    "check:mac-sync": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-mac-sync.js",
+    "check:hub-mcp": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-hub-mcp.js",
+    "check:office-plugins": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-office-plugins.mjs",
+    "check:project-skills": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-project-skills.js",
+    "check:plugin-mount": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-plugin-mount.mjs"
   },
   "dependencies": {
     "@fortawesome/fontawesome-free": "^6.4.0",
@@ -206,6 +210,10 @@
       {
         "from": "vendor/papilot/node_modules",
         "to": "papilot/node_modules"
+      },
+      {
+        "from": "bundled-plugins",
+        "to": "bundled-plugins"
       }
     ]
   }

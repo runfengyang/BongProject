@@ -1,0 +1,18 @@
+{
+  "name": "kdocs",
+  "displayName": "WPS云文档",
+  "version": "2.5.29",
+  "description": "WPS 云文档工具",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "opencode": {
+    "plugin": "./index.mjs"
+  },
+  "builtinOffice": true,
+  "officeSkillId": "kdocs",
+  "officeSkillInstructions": "本插件通过本地 kdocs-cli 操作金山文档 / WPS 云文档。所有能力通过 kdocs-cli 命令调用，先读技能与 references/ 文档再拼装参数；Token 绝不明文出现在对话或命令回显里；不可逆删除/关闭操作必须先向用户确认；写后必须独立读回验证，并向用户展示可访问链接。"
+}

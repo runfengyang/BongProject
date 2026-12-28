@@ -10,6 +10,8 @@ import KimiSlashMenu from './KimiSlashMenu.vue'
 import KimiMentionMenu from './KimiMentionMenu.vue'
 import KimiCommentChip from './KimiCommentChip.vue'
 import KimiTextBlockChip from './KimiTextBlockChip.vue'
+import PluginGlyph from './PluginGlyph.vue'
+import { pluginGlyphKind } from '../../utils/plugin-glyph.mjs'
 import { formatCommentMessage } from '../../utils/chat-comment.mjs'
 import { blockStats, formatCharCount, makePasteBlock, makeQuoteBlock, normalizeBlockText, shouldCollapsePaste } from '../../utils/paste-block.mjs'
 import { extractSkillInvocation, replaceSlashToken, slashTokenAt } from '../../utils/slash-skill.mjs'
@@ -21,9 +23,10 @@ const props = defineProps({
   draftOwner: { type: String, default: '' },
   pendingSessionId: { type: String, default: '' },
   roots: { type: Array, default: () => [] },
-  disabled: { type: Boolean, default: false }
+  disabled: { type: Boolean, default: false },
+  hubMode: { type: Boolean, default: false }
 })
-const emit = defineEmits(['sent', 'error', 'fork', 'login', 'expand', 'preview-image'])
+const emit = defineEmits(['sent', 'error', 'fork', 'login', 'expand', 'preview-image', 'browse-plugins'])
 
 const store = useKimiLiveStore()
 const draftKernel = computed(() => store.kernelSource)
@@ -469,7 +472,7 @@ const {
   onCancel: clearDictation
 })
 const voiceClock = computed(() => `${Math.floor(voiceElapsed.value / 60)}:${String(voiceElapsed.value % 60).padStart(2, '0')}`)
-const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (Boolean(text.value.trim()) || Boolean(commentQuote.value) || textBlocks.value.length > 0 || attachments.value.length > 0) && !sending.value && uploading.value === 0)
+const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (Boolean(text.value.trim()) || Boolean(commentQuote.value) || textBlocks.value.length > 0 || attachments.value.length > 0 || Boolean(selectedPlugin.value)) && !sending.value && uploading.value === 0)
 const voicePercent = computed(() => voiceProgress.value.total
   ? Math.max(1, Math.round((voiceProgress.value.received / voiceProgress.value.total) * 100))
   : 0)
@@ -765,7 +768,8 @@ async function submit(options = {}) {
     const comment = commentQuote.value
     const commentText = commentBody.value.trim()
     const sentBlocks = [...textBlocks.value]
-    if (!original && !comment && !sentBlocks.length && !attachments.value.length) return
+    const activePlugin = selectedPlugin.value ? { ...selectedPlugin.value } : null
+    if (!original && !comment && !sentBlocks.length && !attachments.value.length && !activePlugin) return
     localError.value = ''
     const command = !comment && !sentBlocks.length && /^\/(plan|model|permission|compact|fork|undo)\s*$/.exec(original)
     if (command) { await runCommand(command[1]); return }
@@ -779,19 +783,24 @@ async function submit(options = {}) {
     // 折叠的长文本/PDF 引用在发送时按完整内容拼回 prompt（引用块自带 > 与出处），输入框里始终只显示缩略胶囊。
     const blocksPrompt = sentBlocks.map(block => block.promptText || block.content).filter(Boolean).join('\n\n')
     const composed = [blocksPrompt, original].filter(Boolean).join('\n\n')
+    const effectiveText = original || (activePlugin ? `请使用「${activePlugin.label}」插件协助我。` : '')
     const submission = comment
       ? formatCommentMessage(comment, [commentText, composed].filter(Boolean).join('\n\n'))
-      : (invocation ? invocation.text : composed)
+      : (invocation ? invocation.text : composed) || effectiveText
     const steer = isBusy.value && canSteer.value && !options.queue
     clearTimeout(saveTimer)
     text.value = ''
     textBlocks.value = []
     openBlockId.value = ''
     historyIndex.value = -1
+    if (activePlugin) selectedPlugin.value = null
     store.dropDraft(draftStorageKey.value)
     nextTick(resize)
     try {
-      const result = await store.send({ text: submission, steer, skill, sessionId: props.draftMode ? '' : String(props.session?.source_session_id || '') })
+      const pluginPayload = activePlugin
+        ? { packageName: activePlugin.packageName, label: activePlugin.label, ...(activePlugin.icon ? { icon: activePlugin.icon } : {}) }
+        : undefined
+      const result = await store.send({ text: submission, steer, skill, sessionId: props.draftMode ? '' : String(props.session?.source_session_id || ''), ...(pluginPayload ? { plugin: pluginPayload } : {}) })
       if (comment) {
         commentQuote.value = ''
         commentBody.value = ''
@@ -801,6 +810,7 @@ async function submit(options = {}) {
       focus()
     } catch (failure) {
       if (!text.value.trim()) text.value = original
+      if (activePlugin && !selectedPlugin.value) selectedPlugin.value = activePlugin
       if (!textBlocks.value.length) textBlocks.value = sentBlocks
       localError.value = errorMessage(failure)
       emit('error', localError.value, failure)
@@ -808,6 +818,195 @@ async function submit(options = {}) {
     }
   } finally {
     sending.value = false
+  }
+}
+
+const plusMenuOpen = ref(false)
+const plusPlugins = ref([])
+const plusPluginsLoading = ref(false)
+const plusPluginError = ref('')
+const pluginBusyId = ref('')
+const selectedPlugin = ref(null)
+const hubToolsApi = window.electronAPI?.hubTools || null
+
+let plusLoadSeq = 0
+let plusRefreshTimer = null
+let unsubscribePlusHubChange = null
+
+async function loadPlusPlugins({ silent = false } = {}) {
+  if (!hubToolsApi?.pluginsOverview) { plusPlugins.value = []; return }
+  const seq = ++plusLoadSeq
+  if (!silent) {
+    plusPluginsLoading.value = true
+    plusPluginError.value = ''
+  }
+  try {
+    const res = await hubToolsApi.pluginsOverview()
+    if (seq !== plusLoadSeq) return
+    const all = Array.isArray(res?.plugins) ? res.plugins : []
+    const list = all.filter(p => !p.disabled)
+    list.sort((a, b) => Number(b.ready) - Number(a.ready) || String(a.label || a.packageName).localeCompare(String(b.label || b.packageName)))
+    plusPlugins.value = list
+    if (selectedPlugin.value) {
+      const cur = all.find(p => p.packageName === selectedPlugin.value.packageName)
+      if (!cur || cur.disabled) selectedPlugin.value = null
+      else selectedPlugin.value = { ...selectedPlugin.value, label: cur.label || cur.packageName, shortDescription: cur.shortDescription || '', icon: cur.icon || '' }
+    }
+    plusPluginError.value = ''
+  } catch (failure) {
+    if (seq !== plusLoadSeq) return
+    if (!silent || !plusPlugins.value.length) {
+      plusPlugins.value = []
+      plusPluginError.value = errorMessage(failure)
+    }
+  } finally {
+    if (seq === plusLoadSeq) plusPluginsLoading.value = false
+  }
+}
+
+function schedulePlusPluginsRefresh() {
+  clearTimeout(plusRefreshTimer)
+  plusRefreshTimer = setTimeout(() => {
+    plusRefreshTimer = null
+    loadPlusPlugins({ silent: true }).catch(() => {})
+  }, 250)
+}
+
+function togglePlusMenu() {
+  plusMenuOpen.value = !plusMenuOpen.value
+  plusPluginError.value = ''
+  if (plusMenuOpen.value) {
+    menu.value = ''
+    folderMenuOpen.value = false
+    showTodo.value = false
+    showTasks.value = false
+    loadPlusPlugins({ silent: plusPlugins.value.length > 0 })
+  }
+}
+
+async function choosePlusPlugin(p) {
+  if (!p || pluginBusyId.value || selectedPlugin.value?.packageName === p.packageName) {
+    if (selectedPlugin.value?.packageName === p.packageName) { selectedPlugin.value = null; plusMenuOpen.value = false }
+    return
+  }
+  if (p.ready) {
+    selectedPlugin.value = { packageName: p.packageName, label: p.label || p.packageName, shortDescription: p.shortDescription || '', icon: p.icon || '' }
+    plusMenuOpen.value = false
+    plusPluginError.value = ''
+    return
+  }
+  // 未就绪的插件先尝试补跑 postinstall 并重连，成功才挂上胶囊，绝不假装可调用。
+  pluginBusyId.value = p.packageName
+  plusPluginError.value = ''
+  try {
+    const res = await hubToolsApi.repairPlugin({ packageName: p.packageName })
+    await loadPlusPlugins({ silent: true })
+    if (res?.plugin?.ready || res?.ok) {
+      selectedPlugin.value = { packageName: p.packageName, label: res.plugin?.label || p.label || p.packageName, shortDescription: p.shortDescription || '', icon: res.plugin?.icon || p.icon || '' }
+      plusMenuOpen.value = false
+    } else {
+      plusPluginError.value = res?.postinstall?.error || res?.plugin?.statusError || '插件未就绪，无法调用'
+    }
+  } catch (failure) {
+    plusPluginError.value = errorMessage(failure)
+  } finally {
+    pluginBusyId.value = ''
+  }
+}
+
+function browsePlugins(scope) {
+  plusMenuOpen.value = false
+  emit('browse-plugins', scope || 'installed')
+}
+
+function removeSelectedPlugin() {
+  selectedPlugin.value = null
+}
+
+const folderMenuOpen = ref(false)
+const hubDefaultCwd = ref('')
+const recentFolders = ref(loadRecentHubFolders())
+const boundFolder = computed(() => (props.hubMode && props.draftMode ? String(store.draft.boundFolder || '') : ''))
+const boundFolderName = computed(() => folderLabelOf(boundFolder.value))
+
+function stripDirSlash(p) {
+  const s = String(p || '').trim()
+  return s === '/' ? s : s.replace(/\/+$/, '')
+}
+function folderLabelOf(p) {
+  const s = stripDirSlash(p)
+  return s.split('/').filter(Boolean).pop() || s || ''
+}
+function parentLabelOf(p) {
+  const s = stripDirSlash(p)
+  const idx = s.lastIndexOf('/')
+  if (idx <= 0) return ''
+  const parent = s.slice(0, idx)
+  return parent.split('/').filter(Boolean).pop() || parent
+}
+function loadRecentHubFolders() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem('bong:hub-recent-folders') || '[]')
+    return Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string' && x).slice(0, 5) : []
+  } catch { return [] }
+}
+function rememberRecentFolder(dir) {
+  const clean = stripDirSlash(dir)
+  if (!clean) return
+  recentFolders.value = [clean, ...recentFolders.value.filter(x => x !== clean)].slice(0, 5)
+  try { localStorage.setItem('bong:hub-recent-folders', JSON.stringify(recentFolders.value)) } catch { /* ignore */ }
+}
+async function loadHubDefaultCwd() {
+  if (!hubToolsApi?.overview) return
+  try {
+    const res = await hubToolsApi.overview()
+    hubDefaultCwd.value = String(res?.workspaceDir || '')
+  } catch { /* ignore */ }
+}
+function toggleFolderMenu() {
+  if (!props.hubMode || !props.draftMode) return
+  folderMenuOpen.value = !folderMenuOpen.value
+  if (folderMenuOpen.value) {
+    menu.value = ''
+    plusMenuOpen.value = false
+    showTodo.value = false
+    showTasks.value = false
+    if (!hubDefaultCwd.value) loadHubDefaultCwd()
+  }
+}
+async function applyBoundFolder(dir) {
+  const clean = stripDirSlash(dir)
+  store.draft.boundFolder = clean
+  const targetCwd = clean || hubDefaultCwd.value || store.draft.cwd
+  if (targetCwd) {
+    store.draft.cwd = targetCwd
+    store.draft.roots = [targetCwd]
+    await store.ensureWorkspace(targetCwd).catch(() => null)
+    store.loadSkills('').catch(() => {})
+  }
+  folderMenuOpen.value = false
+  if (clean) rememberRecentFolder(clean)
+  saveDraftSnapshot(true)
+  nextTick(focus)
+}
+async function pickBoundFolder() {
+  folderMenuOpen.value = false
+  try {
+    const res = await window.electronAPI?.pickLocalDirectory?.(boundFolder.value || store.draft.cwd || hubDefaultCwd.value || '')
+    if (res && !res.canceled && res.path) await applyBoundFolder(res.path)
+  } catch (failure) {
+    localError.value = errorMessage(failure)
+  }
+}
+function unbindFolder() {
+  applyBoundFolder('').catch(() => {})
+}
+
+function onPlusGlobalKeydown(event) {
+  if (event.key === 'Escape' && (plusMenuOpen.value || folderMenuOpen.value)) {
+    event.preventDefault()
+    plusMenuOpen.value = false
+    folderMenuOpen.value = false
   }
 }
 
@@ -1184,6 +1383,8 @@ function onDocumentClick(event) {
 
 function closeMenus(event) {
   const target = event?.target
+  if (plusMenuOpen.value && !target?.closest?.('.bp-kimi-plus-menu') && !target?.closest?.('[data-menu="plus"]')) plusMenuOpen.value = false
+  if (folderMenuOpen.value && !target?.closest?.('.bp-kimi-folder-menu') && !target?.closest?.('[data-menu="folder"]')) folderMenuOpen.value = false
   if (target?.closest?.('.bp-kimi-context-menu')) return
   if (contextMenu.value) contextMenu.value = null
   if (target?.closest?.('.bp-kimi-composer, .bp-kimi-menu, .bp-kimi-todo-pop, .bp-kimi-task-pop')) return
@@ -1209,6 +1410,7 @@ function saveDraftSnapshot(force = false, owner = activeDraft || draftOwnerNow()
     scope: ownerScope,
     kernel: ownerKernel,
     attachments: attachments.value.map(item => ({ fileId: item.fileId, name: item.name, mediaType: item.mediaType, size: item.size, kind: item.kind })),
+    plugin: selectedPlugin.value ? { ...selectedPlugin.value } : null,
     model: ownerDraft ? store.draft.model : '',
     thinking: ownerDraft ? store.draft.thinking : '',
     permissionMode: ownerDraft ? store.draft.permissionMode : '',
@@ -1231,6 +1433,9 @@ function loadDraftSnapshot() {
   commentBody.value = saved?.scope === scope.value ? String(saved.commentBody || '') : ''
   textBlocks.value = saved?.scope === scope.value && Array.isArray(saved.textBlocks) ? saved.textBlocks.map(item => ({ ...item })) : []
   openBlockId.value = ''
+  plusMenuOpen.value = false
+  plusPluginError.value = ''
+  selectedPlugin.value = (saved?.scope === scope.value && saved.plugin) ? { ...saved.plugin } : null
   if (saved?.scope === scope.value) {
     store.attachments = Array.isArray(saved.attachments) ? saved.attachments.map(item => ({ ...item })) : []
     if (props.draftMode) {
@@ -1276,18 +1481,33 @@ watch(draftStorageKey, (nextKey, previousKey) => {
   activeDraft = draftOwnerNow()
 })
 watch(() => store.attachments.length, scheduleSave)
+watch(selectedPlugin, () => { scheduleSave() }, { deep: true })
+watch(menu, value => { if (value) { plusMenuOpen.value = false; folderMenuOpen.value = false } })
 
 onMounted(() => {
+  if (props.hubMode) loadHubDefaultCwd()
   loadDraftSnapshot()
   activeDraft = draftOwnerNow()
   document.addEventListener('pointerdown', closeMenus)
   document.addEventListener('click', onDocumentClick)
+  window.addEventListener('keydown', onPlusGlobalKeydown)
   window.addEventListener('resize', resize)
   nextTick(resize)
+  unsubscribePlusHubChange = window.electronAPI?.hub?.onChanged?.(payload => {
+    if (payload?.scope !== 'hub-tools') return
+    if (payload.domain && payload.domain !== 'plugins') return
+    schedulePlusPluginsRefresh()
+  }) || null
+  loadPlusPlugins({ silent: true }).catch(() => {})
 })
 
 onBeforeUnmount(() => {
   if (expanded.value) emit('expand', false)
+  unsubscribePlusHubChange?.()
+  unsubscribePlusHubChange = null
+  clearTimeout(plusRefreshTimer)
+  plusRefreshTimer = null
+  plusLoadSeq += 1
   clearTimeout(mentionTimer)
   clearTimeout(saveTimer)
   if (contextSummaryTimer) clearTimeout(contextSummaryTimer)
@@ -1299,6 +1519,7 @@ onBeforeUnmount(() => {
   if (openTaskId.value) store.unwatchTask(openTaskId.value)
   document.removeEventListener('pointerdown', closeMenus)
   document.removeEventListener('click', onDocumentClick)
+  window.removeEventListener('keydown', onPlusGlobalKeydown)
   window.removeEventListener('resize', resize)
   saveDraftSnapshot(true)
   for (const item of attachments.value) if (item.previewUrl?.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl)
@@ -1377,6 +1598,15 @@ onBeforeUnmount(() => {
     <div v-if="textBlocks.length" class="bp-kimi-text-blocks">
       <KimiTextBlockChip v-for="block in textBlocks" :key="block.id" :block="block" @open="openTextBlock(block.id)" @remove="removeTextBlock(block.id)" />
     </div>
+    <div v-if="selectedPlugin" class="bp-kimi-plugin-chip-row">
+      <div class="bp-kimi-plugin-chip" :title="selectedPlugin.shortDescription || selectedPlugin.label">
+        <PluginGlyph class="bp-kimi-plugin-chip-glyph" :icon="selectedPlugin.icon || ''" :kind="pluginGlyphKind(selectedPlugin.packageName || selectedPlugin.label)" :size="22" />
+        <span class="bp-kimi-plugin-chip-name">{{ selectedPlugin.label }}</span>
+        <button type="button" class="bp-kimi-plugin-chip-x" title="移除插件" :aria-label="`移除插件 ${selectedPlugin.label}`" @click="removeSelectedPlugin">
+          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+    </div>
     <div v-if="attachments.length" class="bp-kimi-attachments">
       <template v-for="(item, index) in attachments" :key="`${item.fileId}-${index}`">
         <div v-if="isImageAttachment(item)" class="bp-kimi-attachment is-image" :title="item.name">
@@ -1437,14 +1667,19 @@ onBeforeUnmount(() => {
       </button>
     </div>
     <div v-else class="bp-kimi-toolbar">
-      <button type="button" class="bp-kimi-tool" title="添加附件" :disabled="!writable || uploading > 0" @click="fileInput?.click()">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14"/></svg>
+      <button type="button" data-menu="plus" class="bp-kimi-tool bp-kimi-plus-btn" :class="{ 'is-open': plusMenuOpen }" :title="plusMenuOpen ? '收起菜单' : '添加文件或选择插件'" :aria-expanded="plusMenuOpen" aria-label="添加文件或选择插件" :disabled="!writable || uploading > 0" @click.stop="togglePlusMenu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" class="bp-kimi-plus-icon" :class="{ rotated: plusMenuOpen }"><path d="M12 5v14M5 12h14"/></svg>
         <span v-if="uploading">{{ uploading }}</span>
       </button>
       <input ref="fileInput" type="file" multiple hidden @change="pickFiles">
       <button type="button" data-menu="mode" class="bp-kimi-tool bp-kimi-mode-btn" :class="{ 'is-danger': effectivePermission === 'auto' }" :disabled="!writable" :title="`权限：${modeLabel}`" :aria-label="`权限：${modeLabel}`" @click="menu = menu === 'mode' ? '' : 'mode'">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><circle cx="12" cy="16.4" r=".9" fill="currentColor" stroke="none"/></svg>
         <span class="bp-kimi-tool-text">{{ modeLabel }}</span>
+      </button>
+
+      <button v-if="hubMode && draftMode" type="button" data-menu="folder" class="bp-kimi-tool bp-kimi-folder-btn" :class="{ 'is-bound': Boolean(boundFolder) }" :disabled="!writable" :title="boundFolder ? `工作目录：${boundFolder}` : '绑定文件夹（默认不绑定）'" :aria-label="boundFolder ? `已绑定文件夹 ${boundFolderName}` : '绑定文件夹'" aria-haspopup="menu" :aria-expanded="folderMenuOpen" @click.stop="toggleFolderMenu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10z"/></svg>
+        <span v-if="boundFolder" class="bp-kimi-tool-text bp-folder-btn-label">{{ boundFolderName }}</span>
       </button>
       <span v-if="queueCount && isBusy" class="bp-kimi-queue-count">队列 {{ queueCount }}</span>
       <span class="bp-kimi-toolbar-spacer"></span>
@@ -1457,10 +1692,10 @@ onBeforeUnmount(() => {
         <span v-if="thinkingLabel" class="bp-kimi-thinking">· {{ thinkingLabel }}</span>
         <svg class="bp-kimi-model-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="m6 10 6 6 6-6"/></svg>
       </button>
-      <select v-if="props.draftMode && rootOptions.length > 1" class="bp-kimi-root" :value="store.draft.cwd" aria-label="新对话的工作目录" @change="changeRoot">
+      <select v-if="props.draftMode && !hubMode && rootOptions.length > 1" class="bp-kimi-root" :value="store.draft.cwd" aria-label="新对话的工作目录" @change="changeRoot">
         <option v-for="root in rootOptions" :key="root" :value="root">{{ root }}</option>
       </select>
-      <span v-else-if="props.draftMode" class="bp-kimi-root-label" :title="workspaceRoot">{{ workspaceRoot }}</span>
+      <span v-else-if="props.draftMode && !hubMode" class="bp-kimi-root-label" :title="workspaceRoot">{{ workspaceRoot }}</span>
       <button type="button" class="bp-kimi-tool is-voice" :class="{ 'is-listening': voicePhase === 'recording' }" :disabled="!writable || voicePhase === 'starting' || voicePhase === 'transcribing'" :title="voicePhase === 'recording' ? '完成录音' : '语音输入'" @click="handleVoiceToggle">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
           <rect x="9" y="3.2" width="6" height="10.6" rx="3"/>
@@ -1506,6 +1741,66 @@ onBeforeUnmount(() => {
       @compact="compactContext"
       @pick-model="pickModel"
     />
+
+    <div v-if="plusMenuOpen" class="bp-kimi-plus-menu" role="menu" aria-label="添加与插件" @click.stop>
+      <button type="button" class="bp-plus-action-row" :disabled="!writable || uploading > 0" @click="fileInput?.click(); plusMenuOpen = false">
+        <span class="bp-plus-action-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m20 11-7.5 7.5a5 5 0 0 1-7-7L13 4a3.3 3.3 0 0 1 4.7 4.7l-7.5 7.5a1.7 1.7 0 0 1-2.4-2.4L14 7.5"/></svg>
+        </span>
+        <span class="bp-plus-action-title">添加文件与图片</span>
+      </button>
+
+      <div class="bp-plus-plugin-head">
+        <span>插件</span>
+        <button type="button" class="bp-plus-browse" @click="browsePlugins('installed')">浏览全部</button>
+      </div>
+
+      <div class="bp-plus-plugin-list">
+        <div v-if="plusPluginsLoading && !plusPlugins.length" class="bp-plus-empty">正在读取插件…</div>
+        <template v-else>
+          <button v-for="p in plusPlugins" :key="p.packageName" type="button" class="bp-plus-plugin-row" :class="{ 'is-selected': selectedPlugin?.packageName === p.packageName, 'is-disabled-look': !p.ready && !pluginBusyId }" :disabled="Boolean(pluginBusyId)" :title="p.statusError || p.description || p.packageName" @click="choosePlusPlugin(p)">
+            <span class="bp-plus-plugin-avatar" aria-hidden="true"><PluginGlyph :icon="p.icon || ''" :kind="pluginGlyphKind(p.packageName || p.label)" :size="26" /></span>
+            <span class="bp-plus-plugin-name">{{ p.label || p.packageName }}</span>
+            <span v-if="pluginBusyId === p.packageName" class="bp-plus-plugin-desc">正在修复…</span>
+            <span v-else-if="!p.ready" class="bp-plus-plugin-tag">未就绪</span>
+            <span v-else-if="p.shortDescription" class="bp-plus-plugin-desc">{{ p.shortDescription }}</span>
+            <span v-else></span>
+          </button>
+          <div v-if="!plusPlugins.length" class="bp-plus-empty">还没有启用中的插件</div>
+        </template>
+      </div>
+
+      <button type="button" class="bp-plus-market-row" @click="browsePlugins('market')">
+        <span class="bp-plus-action-icon is-accent" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="7" height="7" rx="1.6"/><rect x="13" y="4" width="7" height="7" rx="1.6"/><rect x="4" y="13" width="7" height="7" rx="1.6"/><path d="M16.5 13.5v6M13.5 16.5h6"/></svg>
+        </span>
+        <span class="bp-plus-action-title">安装插件</span>
+      </button>
+
+      <p v-if="plusPluginError" class="bp-plus-error" role="alert">{{ plusPluginError }}</p>
+    </div>
+
+    <div v-if="hubMode && draftMode && folderMenuOpen" class="bp-kimi-folder-menu" role="menu" aria-label="绑定工作目录" @click.stop>
+      <div v-if="boundFolder" class="bp-folder-bound-row" :title="boundFolder">
+        <span class="bp-folder-bound-name">{{ boundFolderName }}</span>
+        <span class="bp-folder-bound-tag">已绑定</span>
+      </div>
+      <button type="button" class="bp-folder-menu-row" role="menuitem" @click="pickBoundFolder">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10z"/><path d="M12 11v6M9 14h6"/></svg>
+        <span>选择文件夹…</span>
+      </button>
+      <button v-if="boundFolder" type="button" class="bp-folder-menu-row" role="menuitem" @click="unbindFolder">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        <span>取消绑定</span>
+      </button>
+      <template v-if="recentFolders.length">
+        <div class="bp-folder-menu-sep" role="separator"></div>
+        <button v-for="f in recentFolders" :key="f" type="button" class="bp-folder-menu-row is-recent" :class="{ active: boundFolder === f }" role="menuitem" :title="f" @click="applyBoundFolder(f)">
+          <span class="bp-folder-recent-name">{{ folderLabelOf(f) }}</span>
+          <span class="bp-folder-recent-parent">{{ parentLabelOf(f) }}</span>
+        </button>
+      </template>
+    </div>
 
     <div v-if="menu === 'mode'" class="bp-kimi-menu bp-kimi-mode-menu" role="menu" aria-label="权限与模式">
       <div class="bp-kimi-menu-body">
@@ -1644,6 +1939,50 @@ onBeforeUnmount(() => {
 .bp-kimi-round svg { width: 15px; height: 15px; }
 .bp-kimi-queue-count { padding: 1px 5px; border-radius: 999px; background: var(--bm-bg-hover); color: var(--bm-text-muted); font-size: 10px; }
 .bp-kimi-comments { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; padding: 2px 8px 4px; }
+.bp-kimi-plugin-chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 0; }
+.bp-kimi-plugin-chip { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 4px 8px 4px 4px; border: 1px solid color-mix(in srgb, var(--bm-primary) 18%, var(--bm-border-default)); border-radius: 8px; background: color-mix(in srgb, var(--bm-primary) 7%, var(--bm-bg-card)); color: var(--bm-primary); font-size: 13px; font-weight: 600; }
+.bp-kimi-plugin-chip-glyph { border-radius: 6px; }
+.bp-kimi-plugin-chip-name { line-height: 1; }
+.bp-kimi-plugin-chip-x { display: inline-grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--bm-text-muted); cursor: pointer; }
+.bp-kimi-plugin-chip-x:hover { background: color-mix(in srgb, var(--bm-primary) 12%, transparent); color: var(--bm-primary); }
+.bp-kimi-plus-btn .bp-kimi-plus-icon { transition: transform 160ms ease; }
+.bp-kimi-plus-btn .bp-kimi-plus-icon.rotated { transform: rotate(45deg); }
+.bp-kimi-folder-btn { gap: 4px; }
+.bp-kimi-folder-btn svg { width: 16px; height: 16px; flex: none; }
+.bp-kimi-folder-btn.is-bound { color: var(--bm-primary); background: color-mix(in srgb, var(--bm-primary) 8%, var(--bm-bg-card)); }
+.bp-folder-btn-label { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-kimi-folder-menu { position: absolute; left: 16px; bottom: calc(100% + 8px); z-index: 46; width: min(320px, 90vw); padding: 8px; border: 1px solid var(--bm-border-default); border-radius: 14px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md, 0 18px 50px rgb(0 0 0 / .16)); display: flex; flex-direction: column; gap: 4px; }
+.bp-folder-bound-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; border-radius: 8px; background: var(--bm-bg-sidebar); }
+.bp-folder-bound-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--bm-text-primary); }
+.bp-folder-bound-tag { flex: none; font-size: 11px; color: var(--bm-primary); }
+.bp-folder-menu-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 4px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-primary); font-size: 13px; text-align: left; cursor: pointer; }
+.bp-folder-menu-row:hover { background: var(--bm-bg-hover); }
+.bp-folder-menu-row svg { width: 16px; height: 16px; flex: none; color: var(--bm-text-secondary); }
+.bp-folder-menu-sep { height: 1px; margin: 4px 8px; background: var(--bm-border-subtle); }
+.bp-folder-menu-row.is-recent.active .bp-folder-recent-name { color: var(--bm-primary); }
+.bp-folder-recent-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-folder-recent-parent { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bm-text-muted); font-size: 11.5px; }
+.bp-kimi-plus-menu { position: absolute; left: 8px; bottom: calc(100% + 8px); z-index: 45; width: min(440px, 92vw); padding: 12px 0 0; border: 1px solid var(--bm-border-default); border-radius: 15px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md, 0 18px 50px rgb(0 0 0 / .18)); overflow: hidden; }
+.bp-plus-action-row, .bp-plus-market-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 16px; border: 0; background: transparent; color: var(--bm-text-primary); text-align: left; cursor: pointer; }
+.bp-plus-action-row:hover, .bp-plus-market-row:hover { background: var(--bm-bg-hover); }
+.bp-plus-action-icon { display: inline-grid; place-items: center; width: 24px; height: 24px; color: var(--bm-text-primary); flex: none; }
+.bp-plus-action-icon.is-accent { color: var(--bm-primary); }
+.bp-plus-action-title { font-size: 14px; font-weight: 600; }
+.bp-plus-plugin-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 16px 4px; color: var(--bm-text-muted); font-size: 13px; }
+.bp-plus-browse { padding: 4px 0; border: 0; background: transparent; color: var(--bm-text-muted); font-size: 13px; cursor: pointer; }
+.bp-plus-browse:hover { color: var(--bm-primary); }
+.bp-plus-plugin-list { max-height: 232px; overflow-y: auto; padding: 0 8px; display: flex; flex-direction: column; gap: 4px; }
+.bp-plus-plugin-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 40px; padding: 4px 8px; border: 0; border-radius: 10px; background: transparent; text-align: left; cursor: pointer; }
+.bp-plus-plugin-row:hover:not(:disabled), .bp-plus-plugin-row.is-selected { background: var(--bm-bg-hover); }
+.bp-plus-plugin-avatar { display: inline-grid; place-items: center; width: 28px; height: 28px; background: transparent; flex: none; }
+.bp-plus-plugin-name { color: var(--bm-text-primary); font-size: 13.5px; font-weight: 600; flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-plus-plugin-desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bm-text-muted); font-size: 12.5px; }
+.bp-plus-plugin-tag { margin-left: auto; flex: none; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, #d97706 12%, transparent); color: #b45309; font-size: 11px; }
+.bp-plus-plugin-desc:not(.bp-plus-plugin-tag) { flex: 1; }
+.bp-plus-empty { padding: 12px 8px; color: var(--bm-text-muted); font-size: 13px; text-align: center; }
+.bp-plus-market-row { margin-top: 8px; padding: 8px 16px 12px; border-top: 1px solid var(--bm-border-subtle); border-radius: 0; }
+.bp-plus-error { margin: 0; padding: 8px 16px 12px; border-top: 1px solid var(--bm-border-subtle); color: #b42318; font-size: 12px; line-height: 1.5; background: color-mix(in srgb, #ef4444 5%, transparent); }
+
 .bp-kimi-attachments { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; padding: 2px 2px 8px; }
 .bp-kimi-attachment { display: inline-flex; align-items: center; gap: 5px; max-width: 240px; height: 28px; padding: 0 4px 0 5px; border: 1px solid var(--bm-border-subtle); border-radius: 7px; background: var(--bm-bg-sidebar); font-size: 12px; }
 .bp-kimi-attachment img { width: 18px; height: 18px; border-radius: 4px; object-fit: cover; }

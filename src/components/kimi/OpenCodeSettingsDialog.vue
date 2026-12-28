@@ -1,10 +1,15 @@
 <script setup>
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useKimiLiveStore } from '../../stores/kimi-live-store'
 import { errorMessage } from '../../stores/project-store'
 import VoiceSettingsPanel from './VoiceSettingsPanel.vue'
 
-const props = defineProps({ open: { type: Boolean, default: false }, hub: { type: Boolean, default: false } })
+const props = defineProps({
+  open: { type: Boolean, default: false },
+  hub: { type: Boolean, default: false },
+  embedded: { type: Boolean, default: false },
+  projectId: { type: Number, default: 0 }
+})
 const emit = defineEmits(['close', 'codex-import'])
 const store = useKimiLiveStore()
 const settings = window.electronAPI?.opencode || null
@@ -23,23 +28,26 @@ const latexThinkingOptions = [
 const learningBusy = ref(false)
 
 const tabs = computed(() => {
-  const list = [
-    { id: 'providers', label: 'Provider' },
-    { id: 'models', label: '模型' },
-    { id: 'permission', label: '权限' },
-    { id: 'skills', label: '技能' },
-    { id: 'voice', label: '语音' }
+  if (props.hub) {
+    return [
+      { id: 'kernel', label: '内核' },
+      { id: 'providers', label: 'Provider' },
+      { id: 'models', label: '模型' },
+      { id: 'permission', label: '权限' },
+      { id: 'voice', label: '语音' }
+    ]
+  }
+  return [
+    { id: 'latex', label: 'LaTeX' },
+    { id: 'skills', label: '技能' }
   ]
-  if (props.hub) list.unshift({ id: 'kernel', label: '内核' })
-  else list.splice(2, 0, { id: 'latex', label: 'LaTeX' })
-  return list
 })
 const permissionModes = [
   { id: 'manual', label: '请求批准', hint: '编辑外部文件和使用互联网时始终询问' },
   { id: 'yolo', label: '帮我批准', hint: '仅对检测到的风险操作请求批准' },
   { id: 'auto', label: '完全访问', hint: '可不受限制地访问互联网和你电脑上的任何文件' }
 ]
-const tab = ref('providers')
+const tab = ref(props.hub ? 'kernel' : 'latex')
 const info = ref(null)
 const integrations = ref([])
 const credentials = ref([])
@@ -327,7 +335,7 @@ async function load() {
 }
 
 watch(() => props.open, open => {
-  if (!open) {
+  if (!open && !props.embedded) {
     if (oauthAttempt.value) cancelOAuth().catch(() => {})
     return
   }
@@ -340,10 +348,18 @@ watch(() => props.open, open => {
   query.value = ''
   resetProviderForm()
   if (!props.hub) loadLatexAiSettings()
-  tab.value = 'providers'
+  if (!tabs.value.some(item => item.id === tab.value)) tab.value = tabs.value[0]?.id || (props.hub ? 'kernel' : 'latex')
   load()
 }, { immediate: true })
+let unsubscribeLearningEvent = null
+onMounted(() => {
+  unsubscribeLearningEvent = learning?.onEvent?.(payload => {
+    if (payload?.type === 'skills-changed' && props.open && tab.value === 'skills') loadLearning()
+  }) || null
+})
 onBeforeUnmount(() => {
+  unsubscribeLearningEvent?.()
+  unsubscribeLearningEvent = null
   stopOAuthTimer()
   const attempt = oauthAttempt.value
   oauthAttempt.value = null
@@ -367,7 +383,7 @@ async function loadHubSkills() {
 
 async function loadLearning() {
   if (!learning?.info) return
-  learningInfo.value = await learning.info({ hub: props.hub }).catch(() => null)
+  learningInfo.value = await learning.info(props.hub ? { hub: true } : { projectId: props.projectId }).catch(() => null)
 }
 
 async function toggleLearning() {
@@ -375,7 +391,8 @@ async function toggleLearning() {
   learningBusy.value = true
   error.value = ''
   try {
-    learningInfo.value = await learning.setEnabled(!learningInfo.value.enabled, { hub: props.hub })
+    await learning.setEnabled(!learningInfo.value.enabled, { hub: props.hub, projectId: props.projectId })
+    await loadLearning()
   } catch (failure) {
     error.value = errorMessage(failure)
   } finally {
@@ -388,7 +405,7 @@ async function removeLearnedSkill(name) {
   learningBusy.value = true
   error.value = ''
   try {
-    await learning.deleteSkill(name, { hub: props.hub })
+    await learning.deleteSkill(name, { hub: props.hub, projectId: props.projectId })
     await loadLearning()
   } catch (failure) {
     error.value = errorMessage(failure)
@@ -740,16 +757,16 @@ async function restartKernel() {
 </script>
 
 <template>
-  <div v-if="open" class="bp-kimi-settings-overlay" @click.self="close">
-    <section class="bp-kimi-settings" role="dialog" aria-label="对话设置">
+  <div v-if="embedded || open" :class="embedded ? 'bp-kimi-settings-embedded' : 'bp-kimi-settings-overlay'" @click.self="embedded ? undefined : close()">
+    <section class="bp-kimi-settings" :class="{ 'is-embedded': embedded }" role="dialog" aria-label="对话设置">
       <header class="bp-kimi-settings-head">
-        <h2>对话设置</h2>
+        <h2>{{ embedded ? 'AI 设置' : '对话设置' }}</h2>
         <div class="bp-kimi-settings-head-actions">
-          <button type="button" class="bp-kimi-settings-codex" title="从 Codex 导入对话" aria-label="从 Codex 导入对话" @click="emit('codex-import')">
+          <button v-if="!hub" type="button" class="bp-kimi-settings-codex" title="从 Codex 导入对话" aria-label="从 Codex 导入对话" @click="emit('codex-import')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v11"/><path d="m7.5 10 4.5 4 4.5-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
             <span>Codex 导入</span>
           </button>
-          <button type="button" class="bp-kimi-settings-close" aria-label="关闭" @click="close">×</button>
+          <button v-if="!embedded" type="button" class="bp-kimi-settings-close" aria-label="关闭" @click="close">×</button>
         </div>
       </header>
       <nav class="bp-kimi-settings-tabs">
@@ -1085,7 +1102,7 @@ async function restartKernel() {
           <div class="bp-kimi-settings-group">
             <div class="bp-kimi-settings-row">
               <span>技能读取范围</span>
-              <strong>{{ hub ? '大总管 + 学习 + 内置' : '内置 + 系统 + 用户 + 项目' }}</strong>
+              <strong>{{ hub ? '大总管 + 学习 + 内置' : '内置 + 项目全局 + 本项目专属' }}</strong>
             </div>
             <div class="bp-kimi-settings-row">
               <span>{{ hub ? '当前可用' : '当前会话可用' }}</span>
@@ -1146,10 +1163,13 @@ async function restartKernel() {
                 <button type="button" class="bm-btn" :disabled="learningBusy || learningInfo.reviewing" :title="learningInfo.lintTotal ? `按 lint 规则整理：${learningInfo.lintTotal} 项可改进` : '整理技能（重排章节、压缩 description、拆分超长正文）'" @click="consolidateLearning">整理技能</button>
               </div>
               <div v-for="item in learningInfo.learned" :key="item.dir" class="bp-oc-cred-row">
-                <span :title="item.description">{{ item.name }}<small v-if="item.description"> · {{ item.description }}</small><small v-if="item.findings?.length" class="bp-oc-learning-warn" :title="item.findings.map(finding => finding.message).join('\n')"> · 可改进 {{ item.findings.length }}</small></span>
-                <button type="button" class="bp-oc-icon-x" title="删除" :aria-label="`删除 ${item.name}`" :disabled="learningBusy" @click="removeLearnedSkill(item.dir)">
-                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
-                </button>
+                <span :title="item.description">{{ item.title || item.name }}<small v-if="item.description"> · {{ item.description }}</small><small v-if="item.findings?.length" class="bp-oc-learning-warn" :title="item.findings.map(finding => finding.message).join('\n')"> · 可改进 {{ item.findings.length }}</small></span>
+                <div class="bp-oc-skill-row-actions">
+                  <small v-if="!hub" class="bp-oc-scope-tag" title="由 AI 在复盘时自动判定作用范围">{{ item.scope === 'project' ? '项目专属' : '项目全局' }}</small>
+                  <button type="button" class="bp-oc-icon-x" title="删除" :aria-label="`删除 ${item.title || item.name}`" :disabled="learningBusy" @click="removeLearnedSkill(item.dir)">
+                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -1166,6 +1186,17 @@ async function restartKernel() {
 </template>
 
 <style scoped>
+.bp-kimi-settings-embedded { display: flex; height: 100%; min-height: 0; overflow: hidden; padding: 0; background: #fff; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded { --oc-set-pad: 24px; width: 100%; max-width: none; height: 100%; max-height: none; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; background: transparent !important; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded .bp-kimi-settings-head { padding: 24px var(--oc-set-pad) 0; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded .bp-kimi-settings-head h2 { font-size: 16px; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded .bp-kimi-settings-tabs { align-self: flex-start; gap: 4px; margin: 16px var(--oc-set-pad) 0; padding: 4px; border-bottom: 0; border-radius: 999px; background: #f3f4f6; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded .bp-kimi-settings-tabs button { height: 32px; padding: 0 16px; border-radius: 999px; background: transparent; color: var(--bm-text-secondary); font-size: 12.5px; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded .bp-kimi-settings-tabs button.active { background: var(--bm-primary); color: #fff; font-weight: 600; box-shadow: none; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded .bp-kimi-settings-body { flex: 1; gap: 0; padding: 16px var(--oc-set-pad) 24px; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded .bp-kimi-settings-group { padding: 16px 0; border: 0; border-top: 1px solid var(--bm-border-subtle); border-radius: 0; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded .bp-kimi-settings-group:first-child { border-top: 0; padding-top: 4px; }
+.bp-kimi-settings-embedded .bp-kimi-settings.is-embedded .bp-kimi-settings-row { font-size: 12.5px; padding: 8px 0; }
 .bp-kimi-settings-overlay { position: fixed; inset: 0; z-index: 220; display: grid; place-items: center; padding: 20px; background: rgb(20 19 16 / .32); backdrop-filter: blur(3px); }
 .bp-kimi-settings { display: flex; width: min(600px, 94vw); max-height: min(700px, 88vh); flex-direction: column; overflow: hidden; border: 1px solid var(--bm-border-default); border-radius: 12px; background: var(--bm-bg-card); box-shadow: 0 24px 70px rgb(28 25 20 / .24); }
 .bp-kimi-settings-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px 8px; }
@@ -1208,6 +1239,9 @@ async function restartKernel() {
 .bp-oc-icon-x:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-accent-red); }
 .bp-oc-icon-x:disabled { opacity: .4; cursor: default; }
 .bp-oc-cred-row small { color: var(--bm-text-muted); font-weight: 400; }
+.bp-oc-cred-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-oc-skill-row-actions { display: flex; flex: none; align-items: center; gap: 8px; }
+.bp-oc-scope-tag { flex: none; color: var(--bm-text-muted); font-size: 11px; font-weight: 400; }
 .bp-oc-learning-toggle { display: inline-flex; align-items: center; gap: 8px; color: var(--bm-text-secondary); font-size: 11.5px; cursor: pointer; }
 .bp-oc-learning-toggle input { width: 14px; height: 14px; margin: 0; accent-color: var(--bm-accent-blue); }
 .bp-oc-learning-summary { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }

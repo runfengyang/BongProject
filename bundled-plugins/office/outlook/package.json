@@ -1,0 +1,27 @@
+{
+  "name": "outlook",
+  "displayName": "Outlook",
+  "version": "0.208.1",
+  "description": "连接 Outlook 邮件与日历",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "opencode": {
+    "plugin": "./index.mjs"
+  },
+  "builtinOffice": true,
+  "bongMcp": {
+    "outlook": {
+      "type": "local",
+      "commandTemplate": ["{outlookNode}", "{outlookEntry}", "--preset", "outlook"],
+      "environment": {
+        "MS365_MCP_TOKEN_CACHE_PATH": "{userData}/outlook-mcp/token-cache.json",
+        "MS365_MCP_SELECTED_ACCOUNT_PATH": "{userData}/outlook-mcp/selected-account.json",
+        "MS365_MCP_LOG_DIR": "{userData}/outlook-mcp/logs"
+      }
+    }
+  }
+}

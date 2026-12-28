@@ -190,6 +190,7 @@ let papilotService
 let texcraftService
 let browserBridge
 let pdfEditBridge
+let hubBridge
 let texcraftBridge
 let browserSettings
 let browserImports = {}
@@ -952,6 +953,14 @@ function setupHandlers() {
   })
   receive('local:inspectPaths', paths => assetService.localInspect(paths))
   receive('local:readDirectory', path => assetService.localDirectory(path))
+  receive('local:pickDirectory', async defaultPath => {
+    const start = String(defaultPath || '').trim()
+    const opts = { title: '选择文件夹', properties: ['openDirectory', 'createDirectory'] }
+    if (start && fs.existsSync(start)) opts.defaultPath = start
+    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, opts)
+    if (canceled || !filePaths.length) return { canceled: true, path: '' }
+    return { canceled: false, path: filePaths[0] }
+  })
   receive('local:openPath', async target => {
     const [info] = await assetService.localInspect([target])
     if (!info) throw new Error('找不到这个文件或文件夹')
@@ -2249,7 +2258,7 @@ function setupHandlers() {
     } catch { /* 索引同步失败时前端仍会重试刷新 */ }
     return { ...created, chat_row_id: rowId }
   })
-  receive('kimi:session:skills', sessionId => kernelForSession(sessionId).listSkills(sessionId))
+  receive('kimi:session:skills', (sessionId, options) => kernelForSession(sessionId).listSkills(sessionId, options || {}))
   receive('kimi:skill:activate', (sessionId, input) => kernelForSession(sessionId).activateSkill(sessionId, input))
   receive('kimi:session:turns', (sessionId, options) => kernelForSession(sessionId).getTurns(sessionId, options))
   receive('kimi:session:compact', sessionId => kernelForSession(sessionId).compactSession(sessionId))
@@ -2377,23 +2386,34 @@ function setupHandlers() {
     if (!hubCapabilities) throw new Error('AI 大总管技能与工具服务尚未就绪')
     return hubCapabilities
   }
+  const receiveHubToolWrite = (channel, domain, handler) => receive(channel, async (...args) => {
+    const result = await handler(...args)
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('hub:changed', { scope: 'hub-tools', domain })
+    }
+    return result
+  })
   receive('hubTools:overview', () => requireHubCapabilities().overview())
   receive('hubTools:skillsCatalog', options => requireHubCapabilities().skillsCatalog(options || {}))
-  receive('hubTools:installSkill', entry => requireHubCapabilities().installSkill(entry || {}))
-  receive('hubTools:deleteSkill', (id, kind) => requireHubCapabilities().deleteSkill(id, kind))
-  receive('hubTools:setSkillEnabled', (id, enabled, kind) => requireHubCapabilities().setSkillEnabled(id, enabled, kind))
-  receive('hubTools:importHermes', options => requireHubCapabilities().importHermesSkills(options || {}))
+  receiveHubToolWrite('hubTools:installSkill', 'skills', entry => requireHubCapabilities().installSkill(entry || {}))
+  receiveHubToolWrite('hubTools:deleteSkill', 'skills', (id, kind) => requireHubCapabilities().deleteSkill(id, kind))
+  receiveHubToolWrite('hubTools:setSkillEnabled', 'skills', (id, enabled, kind) => requireHubCapabilities().setSkillEnabled(id, enabled, kind))
+  receiveHubToolWrite('hubTools:importHermes', 'skills', options => requireHubCapabilities().importHermesSkills(options || {}))
   receive('hubTools:pluginsMarket', options => requireHubCapabilities().pluginsMarket(options || {}))
   receive('hubTools:pluginsOverview', () => requireHubCapabilities().pluginsOverview())
-  receive('hubTools:installPlugin', spec => requireHubCapabilities().installPlugin(spec))
-  receive('hubTools:removePlugin', spec => requireHubCapabilities().removePlugin(spec))
-  receive('hubTools:setPluginEnabled', input => requireHubCapabilities().setPluginEnabled(input || {}))
+  receiveHubToolWrite('hubTools:installPlugin', 'plugins', spec => requireHubCapabilities().installPlugin(spec))
+  receiveHubToolWrite('hubTools:removePlugin', 'plugins', spec => requireHubCapabilities().removePlugin(spec))
+  receiveHubToolWrite('hubTools:setPluginEnabled', 'plugins', input => requireHubCapabilities().setPluginEnabled(input || {}))
   receive('hubTools:mcpsOverview', () => requireHubCapabilities().mcpsOverview())
-  receive('hubTools:saveMcp', input => requireHubCapabilities().saveMcp(input || {}))
-  receive('hubTools:removeMcp', name => requireHubCapabilities().removeMcp(name))
-  receive('hubTools:toggleMcp', input => requireHubCapabilities().toggleMcp(input || {}))
+  receiveHubToolWrite('hubTools:saveMcp', 'connectors', input => requireHubCapabilities().saveMcp(input || {}))
+  receiveHubToolWrite('hubTools:removeMcp', 'connectors', name => requireHubCapabilities().removeMcp(name))
+  receiveHubToolWrite('hubTools:toggleMcp', 'connectors', input => requireHubCapabilities().toggleMcp(input || {}))
   receive('hubTools:toolsetsOverview', () => requireHubCapabilities().toolsetsOverview())
-  receive('hubTools:setToolsetPermission', input => requireHubCapabilities().setToolsetPermission(input || {}))
+  receiveHubToolWrite('hubTools:setToolsetPermission', 'toolsets', input => requireHubCapabilities().setToolsetPermission(input || {}))
+  receiveHubToolWrite('hubTools:repairPlugin', 'plugins', input => requireHubCapabilities().repairPlugin(input || {}))
+  receive('hubTools:libraryItems', options => requireHubCapabilities().libraryItems(options || {}))
+  receive('hubTools:librarySetHidden', input => requireHubCapabilities().librarySetHidden(input || {}))
+  receive('hubTools:aiProfile', () => requireHubCapabilities().aiProfile())
   receive('hubTools:openSkillsDir', async kind => {
     const svc = requireHubCapabilities()
     const dir = kind === 'learning' ? svc.learningService?.hubSkillsDir : svc.skillsDir
@@ -2926,16 +2946,15 @@ if (!app.requestSingleInstanceLock()) {
     opencodeKernel = new OpenCodeKernelService({
       profileDir: path.join(app.getPath('userData'), 'opencode-kernel'),
       mediaDir: path.join(app.getPath('userData'), 'opencode-media'),
+      projectLearnedSkillsDir: path.join(app.getPath('userData'), 'project-learned-skills'),
       hubSkillsDir: path.join(app.getPath('userData'), 'hub-ai', 'skills'),
       hubLearningSkillsDir,
       resolveBinary: () => opencodeUpdater.binaryPath(),
       mcpServer: {
-        command: app.isPackaged
-          ? [app.getPath('exe'), path.join(app.getAppPath(), 'mcp', 'server.js')]
-          : [process.execPath, app.getAppPath(), '--mcp-server'],
+        command: [app.getPath('exe'), path.join(app.getAppPath(), 'mcp', 'server.js')],
         environment: {
           BONGPROJECT_USER_DATA: app.getPath('userData'),
-          ...(app.isPackaged ? { ELECTRON_RUN_AS_NODE: '1' } : {})
+          ELECTRON_RUN_AS_NODE: '1'
         }
       },
       extraMcpServers: (() => {
@@ -2952,19 +2971,62 @@ if (!app.requestSingleInstanceLock()) {
     learningService = new LearningService({
       kernel: opencodeKernel,
       hubSkillsDir: hubLearningSkillsDir,
+      projectSkillsRoot: path.join(app.getPath('userData'), 'project-learned-skills'),
+      projectIdResolver: sessionId => {
+        try { return chatService?.projectForSource?.(sessionId) || null } catch { return null }
+      },
+      onSkillsChanged: () => {
+        if (!opencodeKernel?.origin) return
+        // 技能文件由 OpenCode watcher 自动重扫；这里只同步会话 skill 权限，避免 location/reload 重启所有 MCP。
+        Promise.all([
+          opencodeKernel.reapplyProjectSkillPermissions(),
+          opencodeKernel.reapplyHubToolsetPermissions?.()
+        ]).catch(() => {})
+      },
       dataDir: path.join(app.getPath('userData'), 'learning'),
       onEvent: payload => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('learning:event', payload)
       }
     })
+    opencodeKernel.sessionProjectLookup = sessionId => {
+      try { return chatService?.projectForSource?.(sessionId) || null } catch { return null }
+    }
+    opencodeKernel.listProjectSessionsProvider = () => {
+      try {
+        return database.db.prepare("SELECT source_session_id AS id, project_id AS projectId FROM chat_sessions WHERE source = 'opencode' AND COALESCE(is_hub,0) = 0 AND COALESCE(agent_kind, 'main') = 'main' AND source_session_id IS NOT NULL AND source_session_id != '' AND project_id IS NOT NULL AND project_id > 0 LIMIT 1500").all()
+      } catch { return [] }
+    }
     hubCapabilities = new HubCapabilitiesService({
       kernel: opencodeKernel,
       learningService,
+      tokenUsage: projectId => chatService?.tokenUsage?.(projectId) || null,
       userData: app.getPath('userData'),
       home: app.getPath('home')
     })
     opencodeKernel.hubSkillProvider = () => hubCapabilities.skillRuleSets()
     opencodeKernel.hubToolsetProvider = () => hubCapabilities.toolsetRules()
+    opencodeKernel.hubPluginPreparer = input => hubCapabilities.preparePluginForPrompt(input)
+    // 主页 AI 专属 MCP（hub-tools）：只挂在大总管 workspace 的 mcp.servers，项目会话不会连接、也看不到这些工具。
+    const hubMcpChanged = hubCapabilities.ensureHubToolsMcpConfig({
+      command: [app.getPath('exe'), path.join(app.getAppPath(), 'mcp', 'hub-server.js')],
+      environment: {
+        BONGPROJECT_USER_DATA: app.getPath('userData'),
+        ELECTRON_RUN_AS_NODE: '1'
+      }
+    })
+    if (hubMcpChanged && opencodeKernel.origin) hubCapabilities.refreshPluginsRuntime().catch(() => {})
+    // 内置办公插件（PPT/Word/Excel/PDF）：随安装包携带在 bundled-plugins/office，首次启动落到用户隔离目录并写入大总管插件配置。
+    try {
+      const officeRes = hubCapabilities.ensureBuiltinOfficePlugins({
+        sourceDir: path.join(app.isPackaged ? process.resourcesPath : app.getAppPath(), 'bundled-plugins', 'office'),
+        onReady: () => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hub:changed', { scope: 'hub-tools', domain: 'plugins' })
+        }
+      })
+      if (officeRes.changed && opencodeKernel.origin) hubCapabilities.refreshPluginsRuntime().catch(() => {})
+    } catch (error) {
+      console.warn('[office-plugins] 内置办公插件初始化跳过：', error?.message || error)
+    }
     setTimeout(() => {
       try {
         const learnedResult = hubCapabilities.importHermesLearnedSkills({ force: false })
@@ -2975,6 +3037,15 @@ if (!app.requestSingleInstanceLock()) {
         console.warn('[hub-ai] Hermes 技能自动导入跳过：', error?.message || error)
       }
     }, 5000).unref()
+    // OpenCode 的 npm 安装器忽略 postinstall：启动后补跑一次从未执行过的插件安装脚本并刷新插件技能白名单。
+    setTimeout(() => {
+      Promise.resolve(hubCapabilities.repairPluginsOnStartup?.())
+        .catch(error => console.warn('[hub-ai] 插件安装脚本补跑跳过：', error?.message || error))
+    }, 10000).unref()
+    setTimeout(() => {
+      Promise.resolve(opencodeKernel?.reapplyProjectSkillPermissions?.())
+        .catch(error => console.warn('[project-skills] 项目专属技能权限同步跳过：', error?.message || error))
+    }, 16000).unref()
     codexImportService = new CodexImportService({
       chatService,
       kernel: opencodeKernel,
@@ -3077,6 +3148,17 @@ if (!app.requestSingleInstanceLock()) {
       })
     } catch { pdfEditBridge = null }
     try {
+      const { listenForHubBridge } = require('./services/hub-bridge-service')
+      const { createHubBridgeHandler } = require('./services/hub-mcp-actions')
+      hubBridge = await listenForHubBridge(app.getPath('userData'), createHubBridgeHandler({
+        getHubCapabilities: () => hubCapabilities,
+        getLearning: () => learningService,
+        emitChange: domain => {
+          if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hub:changed', { scope: 'hub-tools', domain })
+        }
+      }))
+    } catch { hubBridge = null }
+    try {
       texcraftBridge = await listenForTexcraftRequests(app.getPath('userData'), async request => {
         if (!texcraftService) return { ok: false, error: 'BongProject 窗口未运行' }
         return texcraftService.bridgeCall(request)
@@ -3177,6 +3259,7 @@ app.on('will-quit', event => {
   browserImports = {}
   browserBridge?.close()
   pdfEditBridge?.close()
+  hubBridge?.close()
   texcraftBridge?.close()
   browserService?.dispose()
   papilotService?.dispose()

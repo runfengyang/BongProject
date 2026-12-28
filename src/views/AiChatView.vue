@@ -29,6 +29,8 @@ import KimiWorkingIndicator from '../components/kimi/KimiWorkingIndicator.vue'
 import KimiStatusText from '../components/kimi/KimiStatusText.vue'
 import KimiSideChat from '../components/kimi/KimiSideChat.vue'
 import KimiCommentChip from '../components/kimi/KimiCommentChip.vue'
+import PluginGlyph from '../components/kimi/PluginGlyph.vue'
+import { pluginGlyphKind } from '../utils/plugin-glyph.mjs'
 import SelectionCommentPopover from '../components/kimi/SelectionCommentPopover.vue'
 import ChatEmojiPicker from '../components/kimi/ChatEmojiPicker.vue'
 import { parseWechatEmoji, wechatEmojiSrc } from '../utils/wechat-emoji.mjs'
@@ -40,8 +42,19 @@ import 'katex/dist/katex.min.css'
 
 const KimiSettingsDialog = CHAT_OPENCODE_ONLY ? null : defineAsyncComponent(() => import('../components/kimi/KimiSettingsDialog.vue'))
 
-const props = defineProps({ projectId: { type: Number, required: true }, paneKey: { type: String, default: 'main' }, globalMode: { type: Boolean, default: false } })
-const emit = defineEmits(['openCapabilities'])
+const props = defineProps({
+  projectId: { type: Number, required: true },
+  paneKey: { type: String, default: 'main' },
+  globalMode: { type: Boolean, default: false },
+  hubTab: { type: String, default: 'chat' }
+})
+const emit = defineEmits(['openCapabilities', 'openSettings', 'update:hubTab'])
+const HUB_NAV_ITEMS = [
+  { id: 'tools', label: '技能与工具', paths: ['M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM16.75 13.5V20M13.5 16.75H20'] },
+  { id: 'library', label: '资料库', paths: ['M4 5h16v3.5H4zM5.5 8.5V19h13V8.5M10 12h4'] },
+  { id: 'myai', label: '我的 AI', paths: ['M12 3.5l1.9 5 5 1.9-5 1.9-1.9 5-1.9-5-5-1.9 5-1.9zM18.5 16.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z'] },
+  { id: 'settings', label: '设置', paths: ['M4 7h5M13 7h7M4 17h9M17 17h3', 'M9 4.5v5M13 14.5v5'] }
+]
 const api = window.electronAPI
 const router = useRouter()
 const route = useRoute()
@@ -263,6 +276,7 @@ watch(
     kimi.draft.permissionMode,
     kimi.draft.planMode,
     kimi.draft.swarmMode,
+    kimi.draft.boundFolder,
     Array.isArray(kimi.draft.roots) ? kimi.draft.roots.join('\n') : ''
   ],
   () => {
@@ -270,6 +284,7 @@ watch(
     if (kimi.draft.active && kimi.draft.owner === draftOwnerId) {
       draftSnapshot.value = {
         cwd: kimi.draft.cwd,
+        boundFolder: String(kimi.draft.boundFolder || ''),
         roots: Array.isArray(kimi.draft.roots) ? [...kimi.draft.roots] : [],
         model: kimi.draft.model,
         thinking: kimi.draft.thinking,
@@ -295,6 +310,7 @@ async function ensureDraftOwned() {
     roots: snap.roots?.length ? snap.roots : (kimiRoots.value.length ? kimiRoots.value : [cwd]),
     projectId: props.globalMode ? 0 : props.projectId,
     hub: props.globalMode,
+    boundFolder: props.globalMode ? String(snap.boundFolder || '') : '',
     model: snap.model || undefined,
     thinking: snap.thinking !== undefined ? snap.thinking : undefined,
     permissionMode: snap.permissionMode || undefined,
@@ -516,7 +532,8 @@ const pendingMessages = computed(() => visiblePending.value.map((item, index) =>
       steerPhase: item.steer ? (item.steerPhase || 'sending') : undefined,
       images: attachments.filter(attachment => attachment.kind === 'image').map(attachment => ({ ...attachment, src: '' })),
       attachments,
-      skills
+      skills,
+      ...(item.plugin ? { plugin: item.plugin } : {})
     }
   }
 }))
@@ -913,10 +930,264 @@ const groupedSessions = computed(() => {
     .sort(sort)
     .map(item => ({ ...item, children: (children.get(item.id) || []).sort(sort) }))
 })
-const flattenedSessions = computed(() => groupedSessions.value.flatMap(item => [
-  item,
-  ...(expandedParents.value[item.id] ? item.children : [])
-]))
+const HUB_SIDEBAR_COLLAPSE_KEY = 'bong:hub-chat-sidebar-collapse'
+function loadHubSidebarCollapse() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(HUB_SIDEBAR_COLLAPSE_KEY) || '{}')
+    return { pinned: Boolean(parsed?.pinned), projects: Boolean(parsed?.projects), tasks: Boolean(parsed?.tasks), folders: { ...(parsed?.folders || {}) } }
+  } catch { return { pinned: false, projects: false, tasks: false, folders: {} } }
+}
+const hubSidebarCollapse = ref(loadHubSidebarCollapse())
+function toggleHubSidebarSection(key) {
+  const next = { ...hubSidebarCollapse.value, folders: { ...hubSidebarCollapse.value.folders } }
+  if (key.startsWith('folder:')) {
+    const cwd = key.slice('folder:'.length)
+    next.folders[cwd] = !next.folders[cwd]
+  } else if (key === 'pinned' || key === 'projects' || key === 'tasks') {
+    next[key] = !next[key]
+  } else return
+  hubSidebarCollapse.value = next
+  try { localStorage.setItem(HUB_SIDEBAR_COLLAPSE_KEY, JSON.stringify(next)) } catch { /* ignore */ }
+}
+function loadHubJsonPref(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key)
+    return raw ? (JSON.parse(raw) ?? fallback) : fallback
+  } catch { return fallback }
+}
+const hubFolderAliases = ref(loadHubJsonPref('bong:hub-folder-aliases', {}))
+const hubPinnedFolders = ref(new Set(Array.isArray(loadHubJsonPref('bong:hub-pinned-folders', [])) ? loadHubJsonPref('bong:hub-pinned-folders', []) : []))
+const hubFolderMenu = reactive({ open: false, x: 0, y: 0, cwd: '', label: '', pinned: false })
+const hubFolderRename = reactive({ open: false, cwd: '', value: '', busy: false })
+const hubFolderRenameInput = ref(null)
+
+const hubProjectGroups = computed(() => {
+  const normDir = value => String(value || '').trim().replace(/^\/private(?=\/tmp\/)/, '').replace(/\/+$/, '')
+  const def = normDir(hubWorkspaceDir.value)
+  const folderMap = new Map()
+  const tasks = []
+  if (!props.globalMode) return { pinnedFolders: [], pinnedTasks: [], folders: [], tasks }
+  for (const item of groupedSessions.value) {
+    const cwd = normDir(item.cwd)
+    const isUnbound = !cwd || (def && cwd === def) || cwd.endsWith('/hub-ai/workspace')
+    if (!isUnbound) {
+      if (!folderMap.has(cwd)) {
+        const baseName = cwd.split('/').filter(Boolean).pop() || cwd
+        folderMap.set(cwd, { cwd, name: String(hubFolderAliases.value[cwd] || '').trim() || baseName, items: [] })
+      }
+      folderMap.get(cwd).items.push(item)
+    } else {
+      tasks.push(item)
+    }
+  }
+  const pinnedFolders = []
+  const folders = []
+  for (const folder of folderMap.values()) {
+    if (hubPinnedFolders.value.has(folder.cwd)) pinnedFolders.push(folder)
+    else {
+      const unpinnedItems = folder.items.filter(item => !item.is_pinned)
+      if (unpinnedItems.length) folders.push({ ...folder, items: unpinnedItems })
+    }
+  }
+  const pinnedTasks = []
+  const unpinnedTasks = []
+  for (const item of tasks) {
+    if (item.is_pinned) pinnedTasks.push(item)
+    else unpinnedTasks.push(item)
+  }
+  const pinnedFolderCwdSet = new Set(pinnedFolders.map(f => f.cwd))
+  const extraPinned = []
+  for (const folder of folders) {
+    for (const item of folder.items) if (item.is_pinned) extraPinned.push(item)
+  }
+  return { pinnedFolders, pinnedTasks: [...pinnedTasks, ...extraPinned], folders, tasks: unpinnedTasks }
+})
+const sidebarEntries = computed(() => {
+  const entries = []
+  const pushGroups = list => {
+    list.forEach((group, index) => {
+      entries.push({
+        kind: 'group',
+        key: `g:${group.id}`,
+        group,
+        depth: 0,
+        pinSep: index > 0 && !group.is_pinned && Boolean(list[index - 1].is_pinned)
+      })
+    })
+  }
+  if (!props.globalMode) {
+    pushGroups(groupedSessions.value)
+    return entries
+  }
+  const { pinnedFolders, pinnedTasks, folders, tasks } = hubProjectGroups.value
+  const collapsed = hubSidebarCollapse.value
+  if (pinnedFolders.length || pinnedTasks.length) {
+    entries.push({ kind: 'section', key: 'sec:pinned', sectionKey: 'pinned', label: '已置顶', collapsed: Boolean(collapsed.pinned) })
+    if (!collapsed.pinned) {
+      for (const folder of pinnedFolders) {
+        const fKey = `folder:${folder.cwd}`
+        entries.push({ kind: 'folder', key: `p:${fKey}`, sectionKey: fKey, label: folder.name, cwd: folder.cwd, collapsed: Boolean(collapsed.folders?.[folder.cwd]) })
+        if (!collapsed.folders?.[folder.cwd]) {
+          folder.items.forEach((group, index) => {
+            entries.push({
+              kind: 'group',
+              key: `pg:${group.id}`,
+              group,
+              depth: 1,
+              pinSep: index > 0 && !group.is_pinned && Boolean(folder.items[index - 1].is_pinned)
+            })
+          })
+        }
+      }
+      pinnedTasks.forEach((group, index) => {
+        entries.push({
+          kind: 'group',
+          key: `pt:${group.id}`,
+          group,
+          depth: 0,
+          pinSep: false
+        })
+      })
+    }
+  }
+  if (tasks.length) {
+    entries.push({ kind: 'section', key: 'sec:tasks', sectionKey: 'tasks', label: '任务', collapsed: Boolean(collapsed.tasks) })
+    if (!collapsed.tasks) {
+      tasks.forEach((group, index) => {
+        entries.push({
+          kind: 'group',
+          key: `g:${group.id}`,
+          group,
+          depth: 0,
+          pinSep: index > 0 && !group.is_pinned && Boolean(tasks[index - 1].is_pinned)
+        })
+      })
+    }
+  }
+  if (folders.length) {
+    entries.push({ kind: 'section', key: 'sec:projects', sectionKey: 'projects', label: '项目', collapsed: Boolean(collapsed.projects) })
+    if (!collapsed.projects) {
+      for (const folder of folders) {
+        const fKey = `folder:${folder.cwd}`
+        entries.push({ kind: 'folder', key: fKey, sectionKey: fKey, label: folder.name, cwd: folder.cwd, collapsed: Boolean(collapsed.folders?.[folder.cwd]) })
+        if (!collapsed.folders?.[folder.cwd]) {
+          folder.items.forEach((group, index) => {
+            entries.push({
+              kind: 'group',
+              key: `g:${group.id}`,
+              group,
+              depth: 1,
+              pinSep: index > 0 && !group.is_pinned && Boolean(folder.items[index - 1].is_pinned)
+            })
+          })
+        }
+      }
+    }
+  }
+  return entries
+})
+const hubNavVisible = computed(() => !props.globalMode || props.hubTab === 'chat')
+const hubLanding = computed(() => props.globalMode && props.hubTab === 'chat' && draftMode.value && !draftSessionOwned.value)
+function selectHubTab(id) {
+  closeSessionMenu(false)
+  closeHubFolderMenu()
+  if (commentEditor.visible) cancelComment()
+  emit('update:hubTab', id)
+}
+
+function openHubFolderMenu(entry, event) {
+  const cwd = String(entry?.cwd || '')
+  if (!cwd) return
+  event?.preventDefault?.()
+  event?.stopPropagation?.()
+  hubFolderMenu.cwd = cwd
+  hubFolderMenu.label = entry.label
+  hubFolderMenu.pinned = hubPinnedFolders.value.has(cwd)
+  const itemsCount = 4
+  hubFolderMenu.x = Math.max(8, Math.min(event?.clientX || 0, window.innerWidth - 216))
+  hubFolderMenu.y = Math.max(8, Math.min(event?.clientY || 0, window.innerHeight - itemsCount * 34 - 20))
+  hubFolderMenu.open = true
+}
+function closeHubFolderMenu() {
+  hubFolderMenu.open = false
+}
+function onHubFolderMenuOutside(event) {
+  if (hubFolderMenu.open && !event?.target?.closest?.('.bp-hub-folder-menu') && !event?.target?.closest?.('.bp-hub-side-folder')) closeHubFolderMenu()
+}
+function onHubFolderMenuKeydown(event) {
+  if (event.key === 'Escape' && hubFolderMenu.open) closeHubFolderMenu()
+}
+onMounted(() => {
+  document.addEventListener('pointerdown', onHubFolderMenuOutside)
+  window.addEventListener('keydown', onHubFolderMenuKeydown)
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onHubFolderMenuOutside)
+  window.removeEventListener('keydown', onHubFolderMenuKeydown)
+})
+
+async function hubFolderMenuAction(action) {
+  const cwd = hubFolderMenu.cwd
+  if (!cwd) return
+  closeHubFolderMenu()
+  if (action === 'pin') {
+    const next = new Set(hubPinnedFolders.value)
+    if (next.has(cwd)) next.delete(cwd)
+    else next.add(cwd)
+    hubPinnedFolders.value = next
+    try { localStorage.setItem('bong:hub-pinned-folders', JSON.stringify([...next])) } catch { /* ignore */ }
+    return
+  }
+  if (action === 'open') {
+    api.openLocalPath?.(cwd)
+    return
+  }
+  if (action === 'rename') {
+    hubFolderRename.cwd = cwd
+    hubFolderRename.value = String(hubFolderAliases.value[cwd] || '').trim() || (hubProjectGroups.value.folders.find(f => f.cwd === cwd)?.name || '')
+    hubFolderRename.busy = false
+    hubFolderRename.open = true
+    await nextTick()
+    hubFolderRenameInput.value?.focus()
+    hubFolderRenameInput.value?.select()
+    return
+  }
+  if (action === 'archive') {
+    const folder = hubProjectGroups.value.folders.find(f => f.cwd === cwd)
+    const items = folder?.items || []
+    const targetArchived = statusFilter.value !== 'done'
+    await updateSessionsState(items, { is_archived: targetArchived })
+    if (props.globalMode && !selectedId.value) beginDraft().catch(() => {})
+  }
+}
+
+function closeHubFolderRename() {
+  if (hubFolderRename.busy) return
+  hubFolderRename.open = false
+}
+function confirmHubFolderRename() {
+  if (hubFolderRename.busy) return
+  const cwd = hubFolderRename.cwd
+  const val = String(hubFolderRename.value || '').trim()
+  const next = { ...hubFolderAliases.value }
+  if (val) next[cwd] = val
+  else delete next[cwd]
+  hubFolderAliases.value = next
+  try { localStorage.setItem('bong:hub-folder-aliases', JSON.stringify(next)) } catch { /* ignore */ }
+  hubFolderRename.open = false
+}
+const flattenedSessions = computed(() => {
+  if (props.globalMode) {
+    return sidebarEntries.value.filter(entry => entry.kind === 'group').flatMap(entry => [
+      entry.group,
+      ...(expandedParents.value[entry.group.id] ? entry.group.children : [])
+    ])
+  }
+  return groupedSessions.value.flatMap(item => [
+    item,
+    ...(expandedParents.value[item.id] ? item.children : [])
+  ])
+})
 
 function formatTime(value) {
   if (!value) return ''
@@ -960,6 +1231,12 @@ function userFileAttachments(message) {
   const attachments = Array.isArray(message?.metadata?.attachments) ? message.metadata.attachments : []
   return attachments.filter(attachment => String(attachment?.kind || 'file') !== 'image')
 }
+function userPluginBadge(message) {
+  const p = message?.metadata?.plugin || message?.plugin
+  if (!p || typeof p !== 'object') return null
+  const label = String(p.label || p.packageName || '').trim()
+  return label ? { label, packageName: String(p.packageName || ''), ...(p.icon ? { icon: String(p.icon) } : {}) } : null
+}
 function userSkills(message) {
   const skills = Array.isArray(message?.metadata?.skills) ? message.metadata.skills : []
   return skills.map(skill => {
@@ -971,7 +1248,8 @@ const userSegmentCache = new Map()
 function userMessageParts(message) {
   const content = String(message?.content || '')
   const skills = userSkills(message)
-  const key = `${content}\u0000${skills.map(skill => skill.name).join('\u0001')}`
+  const pluginBadge = userPluginBadge(message)
+  const key = `${content}\u0000${skills.map(skill => skill.name).join('\u0001')}\u0000${pluginBadge ? `${pluginBadge.packageName}:${pluginBadge.label}:${pluginBadge.icon || ''}` : ''}`
   const cached = userSegmentCache.get(key)
   if (cached) return cached
   let base = []
@@ -986,7 +1264,8 @@ function userMessageParts(message) {
       segments.push(piece)
     }
   }
-  const parts = { segments, trailingSkills: skills.filter(skill => !matched.has(skill.name.toLowerCase())) }
+  if (pluginBadge) segments.unshift({ type: 'plugin', plugin: pluginBadge }, { type: 'text', text: ' ' })
+  const parts = { segments, trailingSkills: skills.filter(skill => !matched.has(skill.name.toLowerCase()) && !(pluginBadge && (skill.name === pluginBadge.packageName || skill.name === pluginBadge.label))) }
   if (userSegmentCache.size > 400) userSegmentCache.clear()
   userSegmentCache.set(key, parts)
   return parts
@@ -2057,6 +2336,11 @@ function setStatusFilter(next) {
 }
 
 function openKimiSettings(tab = 'account') {
+  if (props.globalMode) {
+    emit('update:hubTab', 'settings')
+    emit('openSettings')
+    return
+  }
   kimiSettingsTab.value = tab
   kimiSettingsOpen.value = true
 }
@@ -2292,6 +2576,50 @@ async function saveRename() {
   }
 }
 
+const HubPluginMgrView = defineAsyncComponent(() => import('../hub/views/HubCapabilitiesView.vue'))
+const projectPluginsOpen = ref(false)
+const projectPluginMgrRef = ref(null)
+const projectPluginScope = ref('installed')
+
+async function onBrowsePlugins(scope = 'installed') {
+  if (props.globalMode) {
+    emit('openCapabilities', scope)
+    return
+  }
+  projectPluginScope.value = scope === 'market' ? 'market' : 'installed'
+  projectPluginsOpen.value = true
+  await nextTick()
+  projectPluginMgrRef.value?.openSection('plugins', projectPluginScope.value)
+}
+function closeProjectPluginsModal() {
+  projectPluginsOpen.value = false
+}
+function onProjectPluginsEsc(event) {
+  if (event.key === 'Escape' && projectPluginsOpen.value) {
+    event.stopPropagation()
+    closeProjectPluginsModal()
+  }
+}
+watch(projectPluginsOpen, open => {
+  if (open) window.addEventListener('keydown', onProjectPluginsEsc, true)
+  else window.removeEventListener('keydown', onProjectPluginsEsc, true)
+})
+onBeforeUnmount(() => window.removeEventListener('keydown', onProjectPluginsEsc, true))
+
+async function openHubSession(sourceSessionId) {
+  const target = String(sourceSessionId || '').trim()
+  if (!target || !props.globalMode) return false
+  query.value = ''
+  await loadSessions({ silent: true }).catch(() => {})
+  const row = findSessionByApiId(target) || sessions.value.find(item => String(item.source_session_id || '') === target || String(item.id) === target)
+  if (!row) return false
+  draftMode.value = false
+  statusFilter.value = row.is_archived ? 'done' : 'active'
+  await openSession(row.id, true)
+  return true
+}
+defineExpose({ openHubSession })
+
 async function loadSessions({ silent = false } = {}) {
   const current = ++loadToken
   if (!silent) loading.value = true
@@ -2337,6 +2665,7 @@ async function scanChats(manual = false) {
     scheduleTokenStats()
     if (manual && selectedId.value) await openSession(selectedId.value, true)
     else if (!selectedId.value && !draftMode.value && firstSession()) await openSession(firstSession().id)
+    else if (!selectedId.value && !draftMode.value && props.globalMode) await beginDraft().catch(() => {})
   } catch (failure) {
     if (manual) notice.value = errorMessage(failure)
   } finally {
@@ -2346,6 +2675,7 @@ async function scanChats(manual = false) {
 }
 
 async function openSession(id, force = false, options = {}) {
+  if (props.globalMode) emit('update:hubTab', 'chat')
   if (!id || !force && id === selectedId.value && selected.value) return
   const silent = Boolean(options.silent)
   const project = props.projectId
@@ -2544,6 +2874,7 @@ async function beginDraft() {
   detailLoading.value = false
   closeSessionMenu(false)
   draftMode.value = true
+  if (props.globalMode) emit('update:hubTab', 'chat')
   pendingSessionApiId.value = ''
   selectedId.value = ''
   selected.value = null
@@ -2552,7 +2883,7 @@ async function beginDraft() {
   messageWindow.value = MESSAGE_WINDOW
   notice.value = ''
   draftSnapshot.value = null
-  await kimi.startDraft({ cwd: root, roots, projectId: props.globalMode ? 0 : props.projectId, hub: props.globalMode, owner: draftOwnerId })
+  await kimi.startDraft({ cwd: root, roots, boundFolder: '', projectId: props.globalMode ? 0 : props.projectId, hub: props.globalMode, owner: draftOwnerId })
   if (boundProject !== props.projectId) {
     kimi.stopDraftSession()
     draftMode.value = false
@@ -2574,14 +2905,29 @@ watch([newChatRequest, viewActive, () => chatMode.value], () => {
   Promise.resolve(maybeStartRequestedDraft()).catch(failure => { notice.value = errorMessage(failure) })
 })
 
+async function promoteDraftToSession(apiId) {
+  const target = String(apiId || '')
+  if (!target) return
+  for (const wait of [0, 350, 800, 1500, 2500]) {
+    if (wait) await delay(wait)
+    if (!viewActive.value || !draftMode.value || pendingSessionApiId.value !== target || !draftSessionOwned.value) return
+    await refreshIndex().catch(() => {})
+    if (!viewActive.value || !draftMode.value || pendingSessionApiId.value !== target || !draftSessionOwned.value) return
+    const row = findSessionByApiId(target)
+    if (!row) continue
+    statusFilter.value = row.is_archived ? 'done' : 'active'
+    await openSession(row.id, true, { silent: true })
+    return
+  }
+}
+
 function onComposerSent(result) {
   notice.value = ''
   if ((result?.created || draftMode.value) && result?.sessionId && (draftMode.value || !selectedId.value)) {
     pendingSessionApiId.value = result.sessionId
     for (const timer of createdRefreshTimers) clearTimeout(timer)
-    createdRefreshTimers = [250, 1000, 2500].map(wait => setTimeout(() => {
-      refreshIndex().catch(() => {})
-    }, wait))
+    createdRefreshTimers = []
+    promoteDraftToSession(result.sessionId).catch(() => {})
   }
   if (result?.undo) scheduleSettle(120)
   nextTick(() => scrollToBottom(true))
@@ -2592,9 +2938,8 @@ function onComposerError(message, failure) {
   if (failure?.createdSessionId) {
     pendingSessionApiId.value = String(failure.createdSessionId)
     for (const timer of createdRefreshTimers) clearTimeout(timer)
-    createdRefreshTimers = [250, 1000, 2500].map(wait => setTimeout(() => {
-      refreshIndex().catch(() => {})
-    }, wait))
+    createdRefreshTimers = []
+    promoteDraftToSession(failure.createdSessionId).catch(() => {})
     scheduleSettle(600)
   }
 }
@@ -3314,41 +3659,59 @@ watch(transcriptRef, (element, previous) => {
           <button v-if="!CHAT_OPENCODE_ONLY" type="button" class="bp-chat-mode-toggle" :data-tooltip="chatMode === 'kimi' ? '切换到 AI' : '切换到 Kimi 对话'" :aria-label="chatMode === 'kimi' ? '切换到 AI' : '切换到 Kimi 对话'" @click="setChatMode(chatMode === 'kimi' ? 'opencode' : 'kimi')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="7.2" y="3.6" width="9.6" height="16.8" rx="4.8"/><circle cx="12" cy="8" r="2.1" fill="currentColor" stroke="none"/></svg>
           </button>
-          <button v-if="globalMode" type="button" class="bp-hub-tools-toggle" title="技能与工具" aria-label="技能与工具" @click="emit('openCapabilities')">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5.2a4 4 0 0 0-5.3 5.3l-4.9 4.9a2.3 2.3 0 1 0 3.3 3.3l4.9-4.9a4 4 0 0 0 5.3-5.3l-2.5 2.5-2.9-.4-.4-2.9 2.5-2.5Z"/></svg>
-          </button>
-          <button type="button" class="bp-chat-settings-toggle" title="设置" aria-label="设置" @click="openKimiSettings()">
+          <button v-if="!globalMode" type="button" class="bp-chat-settings-toggle" title="设置" aria-label="设置" @click="openKimiSettings()">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
           </button>
         </div>
-        <div class="bp-chat-status-tabs" role="tablist" :aria-label="`${kernelLabel} 对话状态`">
+        <nav v-if="globalMode" class="bp-hub-side-nav" aria-label="AI 模块导航">
+          <button v-for="item in HUB_NAV_ITEMS" :key="item.id" type="button" class="bp-hub-nav-item" :class="{ active: hubTab === item.id }" :aria-current="hubTab === item.id ? 'page' : undefined" @click="selectHubTab(item.id)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path v-for="(d, i) in item.paths" :key="i" :d="d" /></svg>
+            <span>{{ item.label }}</span>
+          </button>
+        </nav>
+        <div v-if="!globalMode" class="bp-chat-status-tabs" role="tablist" :aria-label="`${kernelLabel} 对话状态`">
           <span class="bp-chat-tabs-thumb" :style="{ transform: tabIndex === 1 ? 'translateX(calc(100% + 2px))' : 'none' }" aria-hidden="true"></span>
           <button v-for="item in [{ id: 'active', label: '进行中' }, { id: 'done', label: '已完成' }]" :key="item.id" type="button" role="tab" :aria-selected="statusFilter === item.id" :class="{ active: statusFilter === item.id }" @click="setStatusFilter(item.id)">{{ item.label }}</button>
         </div>
       </aside>
 
       <section class="bp-chat-list-card" aria-label="对话列表">
+        <div v-if="globalMode" class="bp-chat-status-tabs bp-hub-status-tabs" role="tablist" :aria-label="`${kernelLabel} 对话状态`">
+          <span class="bp-chat-tabs-thumb" :style="{ transform: tabIndex === 1 ? 'translateX(calc(100% + 2px))' : 'none' }" aria-hidden="true"></span>
+          <button v-for="item in [{ id: 'active', label: '进行中' }, { id: 'done', label: '已完成' }]" :key="item.id" type="button" role="tab" :aria-selected="statusFilter === item.id" :class="{ active: statusFilter === item.id }" @click="setStatusFilter(item.id)">{{ item.label }}</button>
+        </div>
         <div class="bp-chat-list" :class="{ 'has-multi-selection': selectedIds.length > 1, 'is-switching': listSwitch, 'from-left': listSwitchFrom === 'left' }">
-          <template v-for="(group, groupIndex) in groupedSessions" :key="group.id">
-          <div v-if="groupIndex > 0 && !group.is_pinned && groupedSessions[groupIndex - 1].is_pinned" class="bp-chat-pin-sep" role="separator"><span>其他对话</span></div>
-          <div class="bp-chat-group">
-            <div class="bp-chat-row" :class="{ active: group.id === selectedId, pinned: group.is_pinned, selected: selectedIds.includes(group.id) }">
-              <button type="button" class="bp-chat-card" :aria-current="group.id === selectedId ? 'true' : undefined" @click="selectSessionRow(group, $event)" @contextmenu.prevent="contextSessionRow(group, $event, $event.currentTarget)">
-                <strong :title="group.title"><img v-if="sessionEmojiSrc(group)" class="bp-chat-emoji" :src="sessionEmojiSrc(group)" alt="" aria-hidden="true"><span v-if="group.is_pinned" class="bp-chat-pin" role="img" title="置顶" aria-label="置顶"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.1 15.05A7.3 7.3 0 1 1 9.9 18.26L5.2 20.2Z"/><circle cx="10.2" cy="11" r=".95" fill="currentColor" stroke="none"/><circle cx="14.6" cy="11" r=".95" fill="currentColor" stroke="none"/></svg></span>{{ group.title }}</strong>
+          <template v-for="entry in sidebarEntries" :key="entry.key">
+          <button v-if="entry.kind === 'section'" type="button" class="bp-hub-side-sec" :aria-expanded="!entry.collapsed" @click="toggleHubSidebarSection(entry.sectionKey)">
+            <span>{{ entry.label }}</span>
+            <svg :class="{ collapsed: entry.collapsed }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <button v-else-if="entry.kind === 'folder'" type="button" class="bp-hub-side-folder" :class="{ collapsed: entry.collapsed }" :title="entry.cwd" :aria-expanded="!entry.collapsed" @click="toggleHubSidebarSection(entry.sectionKey)" @contextmenu.prevent="openHubFolderMenu(entry, $event)">
+            <svg class="bp-hub-side-folder-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10z"/></svg>
+            <span class="bp-hub-side-folder-name">{{ entry.label }}</span>
+            <svg v-if="hubPinnedFolders.has(entry.cwd)" class="bp-hub-folder-pin-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-label="已置顶" title="已置顶"><path d="m15 4 5 5-3 1-4 4-1 3-3-3 3-1 4-4z"/></svg>
+            <svg class="bp-hub-side-folder-caret" :class="{ collapsed: entry.collapsed }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+          </button>
+          <template v-else>
+          <div v-if="entry.pinSep" class="bp-chat-pin-sep" role="separator"><span>其他对话</span></div>
+          <div class="bp-chat-group" :class="{ 'is-hub-child': entry.depth > 0 }">
+            <div class="bp-chat-row" :class="{ active: entry.group.id === selectedId, pinned: entry.group.is_pinned, selected: selectedIds.includes(entry.group.id) }">
+              <button type="button" class="bp-chat-card" :aria-current="entry.group.id === selectedId ? 'true' : undefined" @click="selectSessionRow(entry.group, $event)" @contextmenu.prevent="contextSessionRow(entry.group, $event, $event.currentTarget)">
+                <strong :title="entry.group.title"><img v-if="sessionEmojiSrc(entry.group)" class="bp-chat-emoji" :src="sessionEmojiSrc(entry.group)" alt="" aria-hidden="true"><span v-if="entry.group.is_pinned" class="bp-chat-pin" role="img" title="置顶" aria-label="置顶"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.1 15.05A7.3 7.3 0 1 1 9.9 18.26L5.2 20.2Z"/><circle cx="10.2" cy="11" r=".95" fill="currentColor" stroke="none"/><circle cx="14.6" cy="11" r=".95" fill="currentColor" stroke="none"/></svg></span>{{ entry.group.title }}</strong>
                 <span class="bp-chat-card-meta">
-                  <time>{{ formatRelative(group.updated_at) }}</time>
-                  <span v-if="liveState(group)?.key === 'running'" class="bp-chat-run-ring" title="运行中" aria-label="运行中"></span>
-                  <span v-else-if="liveState(group)?.key === 'failed'" class="bp-chat-failed">失败</span>
-                  <span v-else-if="liveState(group)" class="bp-chat-wait-dot" :title="liveState(group).label" :aria-label="liveState(group).label"></span>
+                  <time>{{ formatRelative(entry.group.updated_at) }}</time>
+                  <span v-if="liveState(entry.group)?.key === 'running'" class="bp-chat-run-ring" title="运行中" aria-label="运行中"></span>
+                  <span v-else-if="liveState(entry.group)?.key === 'failed'" class="bp-chat-failed">失败</span>
+                  <span v-else-if="liveState(entry.group)" class="bp-chat-wait-dot" :title="liveState(entry.group).label" :aria-label="liveState(entry.group).label"></span>
                 </span>
               </button>
             </div>
-            <button v-if="group.children.length" type="button" class="bp-chat-children-toggle" :aria-expanded="Boolean(expandedParents[group.id])" @click.stop="toggleChildren(group.id)">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path :d="expandedParents[group.id] ? 'm6 14 6-6 6 6' : 'm6 10 6 6 6-6'"/></svg>
-              {{ expandedParents[group.id] ? '收起子对话' : `${group.children.length} 个子对话` }}
+            <button v-if="entry.group.children.length" type="button" class="bp-chat-children-toggle" :aria-expanded="Boolean(expandedParents[entry.group.id])" @click.stop="toggleChildren(entry.group.id)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path :d="expandedParents[entry.group.id] ? 'm6 14 6-6 6 6' : 'm6 10 6 6 6-6'"/></svg>
+              {{ expandedParents[entry.group.id] ? '收起子对话' : `${entry.group.children.length} 个子对话` }}
             </button>
-            <div v-if="expandedParents[group.id] && group.children.length" class="bp-chat-children">
-              <div v-for="child in group.children" :key="child.id" class="bp-chat-row is-sub" :class="{ active: child.id === selectedId, pinned: child.is_pinned, selected: selectedIds.includes(child.id) }">
+            <div v-if="expandedParents[entry.group.id] && entry.group.children.length" class="bp-chat-children">
+              <div v-for="child in entry.group.children" :key="child.id" class="bp-chat-row is-sub" :class="{ active: child.id === selectedId, pinned: child.is_pinned, selected: selectedIds.includes(child.id) }">
                 <button type="button" class="bp-chat-card is-sub" :aria-current="child.id === selectedId ? 'true' : undefined" @click="selectSessionRow(child, $event)" @contextmenu.prevent="contextSessionRow(child, $event, $event.currentTarget)">
                   <strong :title="child.title"><img v-if="sessionEmojiSrc(child)" class="bp-chat-emoji" :src="sessionEmojiSrc(child)" alt="" aria-hidden="true"><span v-if="child.is_pinned" class="bp-chat-pin" role="img" title="置顶" aria-label="置顶"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.1 15.05A7.3 7.3 0 1 1 9.9 18.26L5.2 20.2Z"/><circle cx="10.2" cy="11" r=".95" fill="currentColor" stroke="none"/><circle cx="14.6" cy="11" r=".95" fill="currentColor" stroke="none"/></svg></span>{{ child.title }}</strong>
                   <span class="bp-chat-card-meta">
@@ -3362,6 +3725,7 @@ watch(transcriptRef, (element, previous) => {
             </div>
           </div>
           </template>
+          </template>
           <div v-if="!groupedSessions.length" class="bp-chat-empty-list">
             <p v-if="loading">正在读取对话索引…</p>
             <p v-else-if="query">没有匹配的对话</p>
@@ -3369,7 +3733,7 @@ watch(transcriptRef, (element, previous) => {
             <p v-else>还没有已完成的会话</p>
           </div>
         </div>
-        <ChatTokenUsage :project-id="projectId" :refresh-key="tokenRefreshKey" />
+        <ChatTokenUsage v-if="!globalMode" :project-id="projectId" :refresh-key="tokenRefreshKey" />
       </section>
     </div>
 
@@ -3379,12 +3743,12 @@ watch(transcriptRef, (element, previous) => {
       <span class="bp-rail-toggle-label bp-rail-toggle-close">展开</span>
     </button>
 
-    <section class="bp-chat-main" :class="{ 'is-composer-expanded': composerExpanded }">
+    <section class="bp-chat-main" :class="{ 'is-composer-expanded': composerExpanded, 'is-hub-landing': hubLanding }">
       <div v-if="kimi.status && !kimi.status.authenticated" class="bp-kimi-auth-strip">
         <span>{{ kimi.status.connected ? `${kernelLabel} 需要配置后才能对话` : (kimi.status.error || `${kernelLabel} 本地服务未启动`) }}</span>
         <button type="button" class="bm-btn bm-btn-primary" @click="openKimiSettings()">{{ kimi.status.connected ? '配置' : '启动本地服务' }}</button>
       </div>
-      <header v-if="selected || draftMode" class="bp-chat-head">
+      <header v-if="(selected || draftMode) && !hubLanding && hubNavVisible" class="bp-chat-head">
         <button v-if="railCollapsed" type="button" class="bp-chat-head-new" :disabled="!kimi.status?.authenticated" :title="`新建 ${kernelLabel} 对话`" :aria-label="`新建 ${kernelLabel} 对话`" @click="beginDraft">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         </button>
@@ -3401,17 +3765,17 @@ watch(transcriptRef, (element, previous) => {
         </button>
         <p v-if="selected && !draftMode && selected.parent_id" class="bp-chat-parent">子对话 · {{ parentTitle(selected.parent_id) }}</p>
       </header>
-      <div v-if="notice" class="bp-error bp-chat-notice" role="alert">
+      <div v-if="notice && hubNavVisible" class="bp-error bp-chat-notice" role="alert">
         <span>{{ notice }}</span>
         <button type="button" class="bp-chat-notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
       </div>
-      <nav v-if="(selected || draftMode) && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息" @pointerenter="openJumpPanel" @pointerleave="scheduleCloseJumpPanel">
+      <nav v-if="(selected || draftMode) && !hubLanding && hubNavVisible && jumpMarks.length > 1" class="bp-chat-jumps" aria-label="快速跳转消息" @pointerenter="openJumpPanel" @pointerleave="scheduleCloseJumpPanel">
         <button v-for="(mark, index) in jumpMarks" :key="mark.seq" type="button" class="bp-chat-jump" :class="{ active: mark.seq === activeJumpSeq, 'is-focus': jumpFocusIndex === index }" :style="jumpBarStyle(index)" :aria-label="mark.label || '跳转到消息'" @pointerenter="jumpHoverIndex = index; jumpHoverSeq = 0" @click="jumpToSeq(mark.seq)"></button>
         <div v-if="jumpPanelOpen" ref="jumpPanelRef" class="bp-chat-jump-panel" role="menu" aria-label="跳转到消息" @wheel.stop @pointerenter="jumpHoverSeq = 0" @pointerleave="jumpHoverSeq = 0">
           <button v-for="(mark, index) in jumpMarks" :key="`p-${mark.seq}`" type="button" role="menuitem" class="bp-chat-jump-item" :class="{ 'is-active': mark.seq === activeJumpSeq, 'is-preview': index === jumpFocusIndex }" :title="mark.label" @pointerenter="jumpHoverSeq = mark.seq" @click="jumpToSeq(mark.seq)">{{ mark.label || '消息' }}</button>
         </div>
       </nav>
-      <div class="bp-chat-thread-wrap">
+      <div v-show="!hubLanding && hubNavVisible" class="bp-chat-thread-wrap">
         <div ref="thread" class="bp-chat-thread" :class="{ 'is-switching': transcriptSwitch, 'from-left': threadSwitchFrom === 'left', 'is-scrolled': threadScrolled }" @scroll.passive="onThreadScroll" @wheel.passive="cancelRestoreThreadPosition" @pointerdown="cancelRestoreThreadPosition" @click="handleThreadClick" @copy="handleThreadCopy" @contextmenu.prevent="openThreadMenu">
           <div v-if="selected || draftMode" ref="transcriptRef" class="bp-chat-transcript" :style="{ '--bp-chat-user-tint': userTint, '--bp-chat-link': linkTint }">
             <div v-if="earlierLoading" class="bp-chat-load-earlier" role="status" aria-live="polite">
@@ -3419,7 +3783,7 @@ watch(transcriptRef, (element, previous) => {
             </div>
             <template v-for="item in transcript" :key="item.key">
               <article v-if="item.type === 'user'" class="bp-chat-msg bp-chat-user" :class="{ 'is-chip-only': !item.message.content && !item.message.metadata.images?.length }" :data-key="item.key" :data-jump-seq="item.message.seq">
-                <div v-if="userFileAttachments(item.message).length || userSkills(item.message).length || item.message.content || item.message.metadata.images?.length" class="bp-chat-user-card">
+                <div v-if="userFileAttachments(item.message).length || userSkills(item.message).length || userPluginBadge(item.message) || item.message.content || item.message.metadata.images?.length" class="bp-chat-user-card">
                   <div v-if="userFileAttachments(item.message).length" class="bp-chat-user-pills">
                     <span v-for="(file, index) in userFileAttachments(item.message)" :key="`file-${index}`" class="bp-chat-user-pill is-file" :title="file.name">
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.4 11.05 12.25 20.2a5.5 5.5 0 0 1-7.78-7.78l9.19-9.19a3.67 3.67 0 0 1 5.19 5.19l-9.2 9.19a1.83 1.83 0 0 1-2.59-2.59l8.49-8.49"/></svg>
@@ -3433,6 +3797,10 @@ watch(transcriptRef, (element, previous) => {
                         <span v-else-if="segment.type === 'skill'" class="bp-chat-user-inline-skill" :title="`技能 · ${segment.skill.name}`">
                           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 4.5h9.2a2.3 2.3 0 0 1 2.3 2.3v10.4a2.3 2.3 0 0 1-2.3 2.3H6.5a2 2 0 0 1-2-2V6.5a2 2 0 0 1 2-2Z"/><path d="M8.2 9h5.6M8.2 12.4h5.6M8.2 15.8h3.4"/><path d="M6.5 4.5v14.9"/></svg>
                           <span class="bp-chat-user-pill-text">{{ segment.skill.name }}</span>
+                        </span>
+                        <span v-else-if="segment.type === 'plugin'" class="bp-chat-user-inline-skill is-plugin" :title="`已调用插件 · ${segment.plugin.label}`">
+                          <PluginGlyph :icon="segment.plugin.icon || ''" :kind="pluginGlyphKind(segment.plugin.packageName || segment.plugin.label)" :size="18" />
+                          <span class="bp-chat-user-pill-text">{{ segment.plugin.label }}</span>
                         </span>
                         <KimiCommentChip v-else :quote="segment.quote" :comment="segment.comment" />
                       </template>
@@ -3638,8 +4006,10 @@ watch(transcriptRef, (element, previous) => {
           最新消息
         </button>
       </div>
-      <KimiInteractionCards v-if="(selected || draftMode) && kimi.interactionList.length" :interactions="kimi.interactionList" @resolved="scheduleSettle(160)" />
-      <KimiComposer :key="chatMode" ref="composerRef" v-if="(selected || draftMode)" :project-id="composerProjectId" :session="selected" :draft-mode="draftMode" :draft-owner="draftOwnerId" :pending-session-id="pendingSessionApiId" :roots="kimiRoots" :disabled="importedReadOnly" @sent="onComposerSent" @error="onComposerError" @fork="forkCurrent" @login="openKimiSettings('account')" @expand="composerExpanded = $event" @preview-image="openImagePreview" />
+      <div v-if="hubLanding" class="bp-hub-landing-hero" aria-hidden="true"><span class="bp-hub-landing-word">BONG AI</span></div>
+      <KimiInteractionCards v-if="(selected || draftMode) && !hubLanding && hubNavVisible && kimi.interactionList.length" :interactions="kimi.interactionList" @resolved="scheduleSettle(160)" />
+      <KimiComposer :key="chatMode" ref="composerRef" v-if="(selected || draftMode)" v-show="hubNavVisible" :project-id="composerProjectId" :session="selected" :draft-mode="draftMode" :draft-owner="draftOwnerId" :pending-session-id="pendingSessionApiId" :roots="kimiRoots" :disabled="importedReadOnly" :hub-mode="globalMode" @sent="onComposerSent" @error="onComposerError" @fork="forkCurrent" @login="openKimiSettings('account')" @expand="composerExpanded = $event" @preview-image="openImagePreview" @browse-plugins="onBrowsePlugins" />
+      <div v-if="globalMode && hubTab !== 'chat'" class="bp-hub-ai-main-host"><slot name="hub-panels" /></div>
     </section>
 
     <KimiSideChat v-if="kimi.sideVisible" :project-id="composerProjectId" @open-file="openDeliveredFile" @open-web="openWebPage" />
@@ -3736,7 +4106,7 @@ watch(transcriptRef, (element, previous) => {
       </button>
     </div>
 
-    <SelectionCommentPopover :open="commentEditor.visible" :anchor="commentEditor.anchor" :range="commentEditor.range" @submit="submitComment" @cancel="cancelComment" />
+    <SelectionCommentPopover :open="commentEditor.visible && hubNavVisible" :anchor="commentEditor.anchor" :range="commentEditor.range" @submit="submitComment" @cancel="cancelComment" />
 
     <div v-if="fileMenu.visible" class="bp-overview-menu bp-chat-file-menu bp-cmenu" :style="{ left: `${fileMenu.x}px`, top: `${fileMenu.y}px` }" role="menu" @click.stop @contextmenu.prevent>
       <button type="button" class="bp-overview-menu-item" role="menuitem" @click="openFileInSplitWorkbench">
@@ -3796,8 +4166,8 @@ watch(transcriptRef, (element, previous) => {
       <form @submit.prevent="saveDelete">
         <header class="bm-modal-header"><h2 id="chat-delete-title">删除对话</h2></header>
         <div class="bm-modal-body">
-          <p v-if="deleteTargets.length > 1" class="bp-chat-fork-hint">将删除选中的 {{ deleteTargets.length }} 个对话。{{ deleteTargets.some(item => item.source === 'kimi') ? 'Kimi 会话会同时从本地会话存储中删除，' : '' }}{{ deleteTargets.some(item => item.source === 'opencode') ? 'AI 会话会同时从本地会话存储中删除，' : '' }}操作不可撤销。</p>
-          <p v-else class="bp-chat-fork-hint">将删除《{{ deleteTarget?.title || '这段对话' }}》。{{ deleteTarget?.source === 'kimi' ? 'Kimi 会话会同时从本地会话存储中删除，' : deleteTarget?.source === 'opencode' ? 'AI 会话会同时从本地会话存储中删除，' : '' }}操作不可撤销。</p>
+          <p v-if="deleteTargets.length > 1" class="bp-chat-fork-hint">将删除选中的 {{ deleteTargets.length }} 个对话，操作不可撤销。</p>
+          <p v-else class="bp-chat-fork-hint">将删除《{{ deleteTarget?.title || '这段对话' }}》，操作不可撤销。</p>
           <p v-if="deleteError" class="bp-error" role="alert">{{ deleteError }}</p>
         </div>
         <footer class="bm-modal-footer">
@@ -3819,9 +4189,55 @@ watch(transcriptRef, (element, previous) => {
       </div>
     </Teleport>
 
-    <component :is="KimiSettingsDialog" v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" :open="kimiSettingsOpen" :initial-tab="kimiSettingsTab" @close="kimiSettingsOpen = false" />
-    <OpenCodeSettingsDialog v-else :open="kimiSettingsOpen" :hub="globalMode" @close="kimiSettingsOpen = false" @codex-import="openCodexImportFromSettings" />
+    <component :is="KimiSettingsDialog" v-if="!globalMode && !CHAT_OPENCODE_ONLY && chatMode === 'kimi'" :open="kimiSettingsOpen" :initial-tab="kimiSettingsTab" @close="kimiSettingsOpen = false" />
+    <OpenCodeSettingsDialog v-else-if="!globalMode" :open="kimiSettingsOpen" :hub="false" :project-id="projectId" @close="kimiSettingsOpen = false" @codex-import="openCodexImportFromSettings" />
     <CodexImportDialog :open="codexImportOpen" :project-id="codexImportProjectId" @close="codexImportOpen = false" @imported="onCodexImported" />
+
+    <Teleport to="body">
+      <div v-if="!globalMode && projectPluginsOpen" class="bp-project-plugin-mgr-backdrop" @click.self="closeProjectPluginsModal">
+        <div class="bp-project-plugin-mgr-modal" role="dialog" aria-modal="true" aria-label="技能与工具">
+          <header class="bp-project-plugin-mgr-head">
+            <strong>技能与工具</strong>
+            <button type="button" class="bp-project-plugin-mgr-close" title="关闭" aria-label="关闭" @click="closeProjectPluginsModal">×</button>
+          </header>
+          <div class="bp-project-plugin-mgr-body">
+            <HubPluginMgrView ref="projectPluginMgrRef" />
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div v-if="hubFolderMenu.open" class="bp-cmenu bp-hub-folder-menu" :style="{ left: `${hubFolderMenu.x}px`, top: `${hubFolderMenu.y}px` }" role="menu" aria-label="项目操作" @click.stop @contextmenu.prevent>
+        <button type="button" role="menuitem" @click="hubFolderMenuAction('pin')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6M10 4v6l-3 3h10l-3-3V4M12 13v7"/></svg>
+          <span>{{ hubFolderMenu.pinned ? '取消置顶' : '置顶项目' }}</span>
+        </button>
+        <button type="button" role="menuitem" @click="hubFolderMenuAction('open')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10z"/></svg>
+          <span>在“访达”中打开</span>
+        </button>
+        <button type="button" role="menuitem" @click="hubFolderMenuAction('rename')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m14 5 5 5-11 11H3v-5L14 5zM12 7l5 5"/></svg>
+          <span>重命名项目</span>
+        </button>
+        <button type="button" role="menuitem" @click="hubFolderMenuAction('archive')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v4H4zM6 8v11h12V8M10 12h4"/></svg>
+          <span>{{ statusFilter === 'done' ? '取消归档' : '归档' }}</span>
+        </button>
+      </div>
+
+      <div v-if="hubFolderRename.open" class="bp-hub-folder-modal-backdrop" @click.self="closeHubFolderRename">
+        <div class="bp-hub-folder-modal" role="dialog" aria-modal="true" aria-label="重命名项目">
+          <h3>重命名项目</h3>
+          <input ref="hubFolderRenameInput" v-model="hubFolderRename.value" type="text" maxlength="80" placeholder="项目名称" aria-label="项目名称" @keydown.enter.prevent="confirmHubFolderRename" @keydown.esc.prevent="closeHubFolderRename">
+          <div class="bp-hub-folder-modal-foot">
+            <button type="button" class="bm-btn" :disabled="hubFolderRename.busy" @click="closeHubFolderRename">取消</button>
+            <button type="button" class="bm-btn bm-btn-primary" :disabled="hubFolderRename.busy" @click="confirmHubFolderRename">保存</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -5368,8 +5784,7 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
 }
 .bp-chat-new-session:hover:not(:disabled) svg { transform: scale(1.1); }
 .bp-chat-new-row .bp-chat-search-toggle,
-.bp-chat-new-row .bp-chat-settings-toggle,
-.bp-chat-new-row .bp-hub-tools-toggle {
+.bp-chat-new-row .bp-chat-settings-toggle {
   display: grid;
   place-items: center;
   width: 34px;
@@ -5384,17 +5799,13 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
   transition: background .14s ease, border-color .14s ease, color .14s ease, transform .22s var(--ease-spring);
 }
 .bp-chat-new-row .bp-chat-search-toggle:hover,
-.bp-chat-new-row .bp-chat-settings-toggle:hover,
-.bp-chat-new-row .bp-hub-tools-toggle:hover { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); transform: translateY(-1px); }
+.bp-chat-new-row .bp-chat-settings-toggle:hover { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); transform: translateY(-1px); }
 .bp-chat-new-row .bp-chat-search-toggle:active,
-.bp-chat-new-row .bp-chat-settings-toggle:active,
-.bp-chat-new-row .bp-hub-tools-toggle:active { transform: scale(.94); }
+.bp-chat-new-row .bp-chat-settings-toggle:active { transform: scale(.94); }
 .bp-chat-new-row .bp-chat-search-toggle svg,
-.bp-chat-new-row .bp-chat-settings-toggle svg,
-.bp-chat-new-row .bp-hub-tools-toggle svg { width: 15px; height: 15px; transition: transform .3s var(--ease-spring); }
+.bp-chat-new-row .bp-chat-settings-toggle svg { width: 15px; height: 15px; transition: transform .3s var(--ease-spring); }
 .bp-chat-new-row .bp-chat-search-toggle:hover svg,
-.bp-chat-new-row .bp-chat-settings-toggle:hover svg,
-.bp-chat-new-row .bp-hub-tools-toggle:hover svg { transform: scale(1.08); }
+.bp-chat-new-row .bp-chat-settings-toggle:hover svg { transform: scale(1.08); }
 .bp-chat.is-global-mode .bp-chat-new-session { padding: 0 12px; gap: 4px; }
 .bp-chat-status-tabs { margin: 0 12px 10px; }
 .bp-chat-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 12px 10px; }
@@ -5576,4 +5987,59 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
   .bp-chat-compaction::details-content,
   .bp-chat-filechanges::details-content { transition: none; }
 }
+</style>
+
+<style scoped>
+.bp-hub-side-nav { display: flex; flex-direction: column; gap: 4px; padding: 4px 12px 8px; }
+.bp-hub-status-tabs { margin: 12px 12px 8px !important; flex: none; }
+.bp-chat-user-inline-skill.is-plugin { gap: 6px; padding: 1px 8px 1px 4px; color: var(--bm-primary); background: color-mix(in srgb, var(--bm-bg-card) 78%, transparent); font-weight: 600; }
+.bp-chat-user-inline-skill.is-plugin .bp-plugin-glyph { width: 18px !important; height: 18px !important; }
+.bp-hub-nav-item { display: flex; align-items: center; gap: 8px; width: 100%; height: 36px; padding: 0 12px; border: 0; border-radius: 10px; background: transparent; color: var(--bm-text-secondary); font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; transition: background 150ms ease, color 150ms ease; }
+.bp-hub-nav-item svg { width: 17px; height: 17px; flex: none; }
+.bp-hub-nav-item:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.bp-hub-nav-item.active { background: color-mix(in srgb, var(--bm-primary) 11%, var(--bm-bg-card)); color: var(--bm-primary); font-weight: 600; }
+.bp-hub-ai-main-host { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; background: #ffffff; }
+.bp-chat.is-global-mode .bp-chat-status-tabs { background: #f2f3f5; }
+.bp-chat.is-global-mode .bp-chat-rail, .bp-chat.is-global-mode .bp-chat-list-card, .bp-chat.is-global-mode .bp-chat-main { border-color: rgba(23, 24, 26, .07); background: #fff; }
+.bp-hub-folder-menu { position: fixed; z-index: 2500; min-width: 184px; }
+.bp-project-plugin-mgr-backdrop { position: fixed; inset: 0; z-index: 2300; display: grid; place-items: center; padding: 24px; background: rgb(20 19 16 / .3); backdrop-filter: blur(3px); }
+.bp-project-plugin-mgr-modal { display: flex; flex-direction: column; width: min(1120px, 94vw); height: min(780px, 88vh); overflow: hidden; border: 1px solid rgba(23, 24, 26, .08); border-radius: 15px; background: #fff; box-shadow: 0 24px 64px -12px rgba(23, 24, 26, .22); }
+.bp-project-plugin-mgr-head { display: flex; flex: none; align-items: center; justify-content: space-between; height: 52px; padding: 0 20px; border-bottom: 1px solid rgba(23, 24, 26, .07); }
+.bp-project-plugin-mgr-head strong { font-size: 14px; font-weight: 600; color: var(--bm-text-primary); }
+.bp-project-plugin-mgr-close { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--bm-text-secondary); font-size: 18px; cursor: pointer; }
+.bp-project-plugin-mgr-close:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.bp-project-plugin-mgr-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; background: #fff; }
+.bp-project-plugin-mgr-body :deep(.cap-page) { padding-top: 16px; }
+.bp-hub-folder-pin-ico { width: 12px; height: 12px; flex: none; color: var(--bm-text-muted); }
+.bp-hub-folder-modal-backdrop { position: fixed; inset: 0; z-index: 2600; display: grid; place-items: center; padding: 24px; background: rgb(20 19 16 / .28); backdrop-filter: blur(2px); }
+.bp-hub-folder-modal { display: flex; flex-direction: column; gap: 16px; width: min(380px, 92vw); padding: 24px; border: 1px solid rgba(23, 24, 26, .08); border-radius: 15px; background: var(--bm-bg-card); box-shadow: 0 24px 60px rgba(23, 24, 26, .18); }
+.bp-hub-folder-modal h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--bm-text-primary); }
+.bp-hub-folder-modal input { height: 36px; padding: 0 12px; border: 1px solid var(--bm-border-default); border-radius: 10px; outline: none; background: var(--bm-bg-card); color: var(--bm-text-primary); font-size: 13px; }
+.bp-hub-folder-modal input:focus { border-color: var(--bm-primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bm-primary) 12%, transparent); }
+.bp-hub-folder-modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
+.bp-chat-main.is-hub-landing { justify-content: center; padding-bottom: 8vh; }
+.bp-chat-main.is-hub-landing > .bp-hub-landing-hero { display: flex; justify-content: center; width: 100%; margin-bottom: 24px; }
+.bp-hub-landing-word { font-size: 44px; font-weight: 800; letter-spacing: .12em; line-height: 1; color: var(--bm-text-primary); user-select: none; }
+.bp-chat .bp-chat-main.is-hub-landing > .bp-kimi-composer { width: min(calc(100% - 48px), 760px) !important; max-width: 760px !important; margin: 0 auto !important; }
+.bp-hub-side-sec { display: inline-flex; align-items: center; align-self: flex-start; gap: 4px; height: 28px; margin: 8px 0 4px 4px; padding: 0 8px; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-muted); font-size: 12px; font-weight: 600; cursor: pointer; }
+.bp-hub-side-sec:first-child { margin-top: 0; }
+.bp-hub-side-sec:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.bp-hub-side-sec svg { width: 12px; height: 12px; transition: transform 160ms ease; }
+.bp-hub-side-sec svg.collapsed { transform: rotate(-90deg); }
+.bp-hub-side-folder { display: flex; align-items: center; gap: 4px; width: 100%; min-height: 36px; padding: 4px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-secondary); font-size: 13px; text-align: left; cursor: pointer; transition: background 150ms ease; }
+.bp-hub-side-folder:hover { background: var(--bm-bg-hover); }
+.bp-hub-side-folder-ico { width: 15px; height: 15px; flex: none; color: var(--bm-text-muted); }
+.bp-hub-side-folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--bm-text-primary); }
+.bp-hub-side-folder-caret { width: 12px; height: 12px; flex: none; color: var(--bm-text-muted); transform: rotate(90deg); transition: transform 160ms ease; }
+.bp-hub-side-folder-caret.collapsed { transform: rotate(0deg); }
+.bp-chat-list .bp-chat-group.is-hub-child { padding-left: 16px; }
+.bp-chat-list .bp-chat-group.is-hub-child .bp-chat-card strong { font-weight: 500; font-size: 13.5px; }
+.bp-chat-list .bp-chat-group.is-hub-child .bp-chat-row.active .bp-chat-card strong { font-weight: 600; }
+@media (prefers-reduced-motion: reduce) {
+  .bp-hub-side-sec svg, .bp-hub-side-folder-caret, .bp-hub-side-folder { transition: none !important; }
+}
+.bp-dialog[aria-labelledby="chat-delete-title"] .bm-modal-header h2 { font: 600 16px/1.4 var(--bm-font-ui); color: var(--bm-text-primary); }
+.bp-dialog[aria-labelledby="chat-delete-title"] .bm-modal-body { padding: 8px 24px 20px; }
+.bp-dialog[aria-labelledby="chat-delete-title"] .bp-chat-fork-hint { margin: 0; color: var(--bm-text-secondary, #4b5563); font: 400 14px/1.6 var(--bm-font-ui); word-break: break-word; }
+.bp-dialog[aria-labelledby="chat-delete-title"] .bm-btn { font: 500 13px/1 var(--bm-font-ui); }
 </style>
