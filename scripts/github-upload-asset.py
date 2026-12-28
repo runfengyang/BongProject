@@ -158,7 +158,7 @@ def main():
                         with open(resp_path, 'wb') as outf:
                             proc = subprocess.Popen([
                                 'curl', '--http1.1', '--connect-timeout', '15', '--max-time', '1500',
-                                '--low-speed-limit', '102400', '--low-speed-time', '20', '-sS',
+                                '--speed-limit', '102400', '--speed-time', '20', '-sS',
                                 '--resolve', f'{UPLOAD_HOST}:443:{ip}',
                                 '-H', f'Authorization: Bearer {TOKEN}',
                                 '-H', 'Content-Type: application/zip',
