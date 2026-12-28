@@ -40,11 +40,13 @@ def gh_api(args, timeout=30):
 def resolve_upload_ips():
     ips = []
     for url in [
+        f'https://dns.alidns.com/resolve?name={UPLOAD_HOST}&type=A',
+        f'https://doh.pub/dns-query?name={UPLOAD_HOST}&type=A',
         f'https://dns.google/resolve?name={UPLOAD_HOST}&type=A',
         f'https://cloudflare-dns.com/dns-query?name={UPLOAD_HOST}&type=A',
     ]:
         try:
-            rc, out = run(['curl', '-sS', '--max-time', '8', '-H', 'accept: application/dns-json', url], timeout=12, check=False)
+            rc, out = run(['curl', '-sS', '--max-time', '6', '-H', 'accept: application/dns-json', url], timeout=8, check=False)
             if rc == 0 and out:
                 for ans in json.loads(out).get('Answer', []):
                     ip = str(ans.get('data', ''))
@@ -155,7 +157,8 @@ def main():
                         t0 = time.time()
                         with open(resp_path, 'wb') as outf:
                             proc = subprocess.Popen([
-                                'curl', '--http1.1', '--connect-timeout', '15', '--max-time', '1500', '-sS',
+                                'curl', '--http1.1', '--connect-timeout', '15', '--max-time', '1500',
+                                '--low-speed-limit', '102400', '--low-speed-time', '20', '-sS',
                                 '--resolve', f'{UPLOAD_HOST}:443:{ip}',
                                 '-H', f'Authorization: Bearer {TOKEN}',
                                 '-H', 'Content-Type: application/zip',
