@@ -28,6 +28,7 @@ const FORMAL_COLORS = ['#2e6e8e', '#4d8fae', '#80b3c8', '#b6d3de']
 const FORMAL_REST_COLOR = '#d9e4e8'
 const EXPLORE_COLORS = ['#b87827', '#d19a4d', '#e5c28e']
 const EXPLORE_REST_COLOR = '#edd8b8'
+const HUB_COLOR = '#3f7d6a'
 
 function isExploring(project) {
   return project.explore_state === 'exploring' || (project.status === '探索中' && project.explore_state !== 'failed')
@@ -75,10 +76,13 @@ const todayStats = computed(() => {
   const exploreItems = exploreAll.filter(item => item.tokens > 0).sort((a, b) => b.tokens - a.tokens)
   const formalTotal = formalItems.reduce((sum, item) => sum + item.tokens, 0)
   const exploreTotal = exploreItems.reduce((sum, item) => sum + item.tokens, 0)
-  const total = formalTotal + exploreTotal
+  // 主页 AI 对话（大总管，projectId 0 / is_hub=1）也计入今日消耗。
+  const hubTotal = Math.max(0, Number(todayUsage.value.hub) || 0)
+  const total = formalTotal + exploreTotal + hubTotal
   const formalRows = groupRows('formal', formalItems, FORMAL_COLORS, FORMAL_REST_COLOR)
   const exploreRows = groupRows('explore', exploreItems, EXPLORE_COLORS, EXPLORE_REST_COLOR)
-  const segments = [...formalRows, ...exploreRows].map(row => ({
+  const hubRows = hubTotal > 0 ? [{ key: 'hub-ai', name: '主页 AI 对话', tokens: hubTotal, color: HUB_COLOR }] : []
+  const segments = [...formalRows, ...exploreRows, ...hubRows].map(row => ({
     ...row,
     width: total > 0 ? (row.tokens / total) * 100 : 0
   }))
@@ -86,8 +90,10 @@ const todayStats = computed(() => {
     total,
     formalTotal,
     exploreTotal,
+    hubTotal,
     formalRows,
     exploreRows,
+    hubRows,
     segments,
     formalCount: formalAll.length,
     formalActive: formalItems.length,
@@ -110,8 +116,13 @@ async function loadTodayUsage() {
         return [project.id, 0]
       }
     }))
+    let hubToday = 0
+    try {
+      const hubUsage = await api.chatTokenUsage(0)
+      hubToday = Number(hubUsage?.today) || 0
+    } catch { hubToday = 0 }
     if (request !== todayUsageSerial) return
-    todayUsage.value = Object.fromEntries(entries)
+    todayUsage.value = { ...Object.fromEntries(entries), hub: hubToday }
   } catch {
     if (request === todayUsageSerial) todayUsage.value = {}
   }
@@ -393,19 +404,20 @@ onBeforeUnmount(() => {
         <p v-else-if="quotas && quotas.limitsEnabled === false" class="bp-quota-empty">额度面板已关闭，可在右上角设置中重新开启。</p>
         <p v-else-if="quotas && !providers.length" class="bp-quota-empty">还没有配置额度来源，点右上角设置添加。</p>
 
-        <div v-if="todayStats.total" class="bp-today" aria-label="今日项目消耗分布">
+        <div v-if="todayStats.total" class="bp-today" aria-label="今日消耗分布">
           <div class="bp-today-head">
             <span class="bp-today-title">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V5M4 19h16"/><path d="M8 15v-4M12 15V7M16 15v-6"/></svg>
-              今日项目消耗
+              今日消耗
             </span>
             <span class="bp-today-total"><strong>{{ tokenText(todayStats.total) }}</strong><small>tokens</small></span>
             <span class="bp-today-summary">
               <span class="bp-today-grp"><i class="bp-today-dot formal"></i>正式 <b>{{ tokenText(todayStats.formalTotal) }} · {{ sharePercent(todayStats.formalTotal, todayStats.total) }}</b></span>
               <span class="bp-today-grp"><i class="bp-today-dot explore"></i>探索 <b>{{ tokenText(todayStats.exploreTotal) }} · {{ sharePercent(todayStats.exploreTotal, todayStats.total) }}</b></span>
+              <span class="bp-today-grp"><i class="bp-today-dot hub"></i>主页 <b>{{ tokenText(todayStats.hubTotal) }} · {{ sharePercent(todayStats.hubTotal, todayStats.total) }}</b></span>
             </span>
           </div>
-          <div class="bp-today-stack" role="img" :aria-label="`今日共 ${tokenText(todayStats.total)} tokens，正式项目 ${sharePercent(todayStats.formalTotal, todayStats.total)}，探索中 ${sharePercent(todayStats.exploreTotal, todayStats.total)}`">
+          <div class="bp-today-stack" role="img" :aria-label="`今日共 ${tokenText(todayStats.total)} tokens，正式项目 ${sharePercent(todayStats.formalTotal, todayStats.total)}，探索中 ${sharePercent(todayStats.exploreTotal, todayStats.total)}，主页 AI 对话 ${sharePercent(todayStats.hubTotal, todayStats.total)}`">
             <i v-for="segment in todayStats.segments" :key="segment.key" :style="{ width: `${segment.width}%`, background: segment.color }" :title="`${segment.name} · ${tokenText(segment.tokens)} · ${sharePercent(segment.tokens, todayStats.total)}`"></i>
           </div>
           <div class="bp-today-cols">
@@ -431,6 +443,18 @@ onBeforeUnmount(() => {
                   <span class="bp-today-pc">{{ sharePercent(row.tokens, todayStats.total) }}</span>
                 </div>
                 <div v-if="!todayStats.exploreRows.length" class="bp-today-row is-empty">今日暂无消耗</div>
+              </div>
+            </div>
+            <div class="bp-today-col">
+              <div class="bp-today-colhead"><i class="bp-today-dot hub"></i>主页 AI<em>{{ todayStats.hubTotal ? '1 个对话 · 有消耗' : '暂无' }}</em></div>
+              <div class="bp-today-legend">
+                <div v-for="row in todayStats.hubRows" :key="row.key" class="bp-today-row">
+                  <i class="bp-today-sw" :style="{ background: row.color }"></i>
+                  <span class="bp-today-name" :title="row.name">{{ row.name }}</span>
+                  <span class="bp-today-tok">{{ tokenText(row.tokens) }}</span>
+                  <span class="bp-today-pc">{{ sharePercent(row.tokens, todayStats.total) }}</span>
+                </div>
+                <div v-if="!todayStats.hubRows.length" class="bp-today-row is-empty">今日暂无消耗</div>
               </div>
             </div>
           </div>
@@ -620,9 +644,10 @@ onBeforeUnmount(() => {
 .bp-today-dot { display: inline-block; width: 6px; height: 6px; border-radius: 2px; flex: none; }
 .bp-today-dot.formal { background: #2e6e8e; }
 .bp-today-dot.explore { background: #b87827; }
+.bp-today-dot.hub { background: #3f7d6a; }
 .bp-today-stack { display: flex; height: 8px; gap: 4px; margin-bottom: 8px; overflow: hidden; border-radius: 3px; background: var(--bm-bg-hover); }
 .bp-today-stack i { display: block; min-width: 2px; border-radius: 1.5px; transition: width 360ms cubic-bezier(.2, .7, .3, 1); }
-.bp-today-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.bp-today-cols { display: grid; grid-template-columns: 1fr 1fr 0.8fr; gap: 12px; }
 .bp-today-col { min-width: 0; }
 .bp-today-colhead { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; color: var(--bm-text-muted); font-size: 10px; font-weight: 650; letter-spacing: .02em; }
 .bp-today-colhead em { margin-left: auto; color: var(--bm-text-muted); font: 500 9.5px var(--bm-font-data); font-style: normal; }

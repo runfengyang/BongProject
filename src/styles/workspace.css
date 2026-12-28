@@ -758,7 +758,10 @@ body .bp-cmenu.bp-cmenu.bp-nav-float-menu button > svg { width: 13px; height: 13
 .bp-lit-filter-clear:hover { color: var(--lit-ink); }
 .bp-lit-list-body { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; border-top: 1px solid var(--lit-line); scrollbar-width: thin; --lit-cols: minmax(0, 2.65fr) minmax(0, 1.2fr) 40px minmax(0, 1.4fr) 78px; }
 .bp-lit-headrow { position: sticky; top: 0; z-index: 5; display: grid; grid-template-columns: var(--lit-cols); column-gap: 8px; align-items: center; padding: 8px 16px; background: color-mix(in srgb, var(--lit-bg) 94%, transparent); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); border-bottom: 1px solid var(--lit-line); }
-.bp-lit-hcell { position: relative; display: flex; align-items: center; min-width: 0; padding-right: 8px; }
+.bp-lit-hcell { position: relative; display: flex; align-items: center; min-width: 0; padding-right: 8px; cursor: grab; user-select: none; }
+.bp-lit-hcell .bp-lit-hcell-btn { cursor: grab; }
+.floating-tab-ghost .bp-lit-col-resize { display: none !important; }
+.floating-tab-ghost .bp-lit-hcell-btn { color: var(--lit-ink) !important; cursor: grabbing; }
 .bp-lit-hcell-btn { display: inline-flex; align-items: center; gap: 4px; min-width: 0; padding: 0; border: 0; background: none; font: 500 10.5px var(--bm-font-ui); letter-spacing: .04em; color: var(--lit-ink-5); text-align: left; white-space: nowrap; cursor: pointer; transition: color .15s ease; overflow: hidden; text-overflow: ellipsis; }
 .bp-lit-hcell-btn:hover, .bp-lit-hcell.is-sorted .bp-lit-hcell-btn { color: var(--lit-ink-2); }
 .bp-lit-sort-mark { margin-left: 4px; font-size: 8px; color: var(--lit-primary); }

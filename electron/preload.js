@@ -4,7 +4,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron')
 // 详细说明见 src/utils/live-sync.mjs。
 const LIVE_MUTATIONS = {
   project: [
-    'saveProject', 'exploreProject', 'setProjectFocus', 'importBongMaster', 'syncBongMaster'
+    'saveProject', 'exploreProject', 'setProjectFocus'
   ],
   notes: [
     'createBongmasterNote', 'updateBongmasterNote', 'deleteBongmasterNote', 'restoreBongmasterNote',
@@ -12,8 +12,8 @@ const LIVE_MUTATIONS = {
   ],
   literature: [
     'createLiteratureCollection', 'deleteLiteratureCollection', 'saveLiteratureItem', 'setLiteratureCollections',
-    'deleteLiteratureItem', 'attachLiteratureFile', 'attachLiteraturePath', 'detachLiteratureAttachment',
-    'importLiteratureBib', 'importLiteratureBibPath', 'importLiteraturePdf', 'restoreLiteratureItem', 'restoreLiteratureCollection'
+    'deleteLiteratureItem', 'attachLiteratureFile', 'attachLiteraturePath', 'detachLiteratureAttachment', 'renameLiteratureAttachment',
+    'importLiteratureBib', 'importLiteratureBibPath', 'importLiteraturePdf', 'restoreLiteratureItem', 'restoreLiteratureCollection', 'saveLiteraturePdfFile'
   ],
   tasks: [
     'createBongmasterTask', 'deleteBongmasterTask', 'setBongmasterTaskCompleted', 'updateBongmasterTask',
@@ -64,15 +64,146 @@ function attachLiveSync(api) {
   return api
 }
 
+
+const HUB_WRITE_METHODS = new Set([
+  'createTask', 'updateTask', 'createReminder', 'updateReminder', 'toggleReminderComplete', 'duplicateReminder',
+  'moveRemindersToList', 'createCalendarEvent', 'updateCalendarEvent', 'checkInWork', 'checkOutWork', 'pauseWork', 'resumeWork', 'saveWorkAttendance', 'deleteWorkAttendance', 'createHabitCheckin', 'updateHabitCheckin', 'deleteHabitCheckin'
+])
+function invokeHub(method, ...args) {
+  const promise = ipcRenderer.invoke(`hub:${method}`, ...args)
+  if (!HUB_WRITE_METHODS.has(method)) return promise
+  return promise.then(result => {
+    try {
+      const row = result?.reminder || result?.task || result
+      const pid = Number(row?.project_id)
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        window.dispatchEvent(new CustomEvent('bp:live-mutation', { detail: JSON.stringify({ projectId: pid, entity: 'tasks' }) }))
+      }
+    } catch { /* 实时通知失败不影响写入结果 */ }
+    return result
+  })
+}
+
 const electronAPI = {
+  hubTools: {
+    overview: () => ipcRenderer.invoke('hubTools:overview'),
+    skillsCatalog: (options) => ipcRenderer.invoke('hubTools:skillsCatalog', options || {}),
+    installSkill: entry => ipcRenderer.invoke('hubTools:installSkill', entry || {}),
+    deleteSkill: (id, kind) => ipcRenderer.invoke('hubTools:deleteSkill', id, kind),
+    setSkillEnabled: (id, enabled, kind) => ipcRenderer.invoke('hubTools:setSkillEnabled', id, enabled, kind),
+    importHermes: options => ipcRenderer.invoke('hubTools:importHermes', options || {}),
+    pluginsMarket: options => ipcRenderer.invoke('hubTools:pluginsMarket', options || {}),
+    pluginsOverview: () => ipcRenderer.invoke('hubTools:pluginsOverview'),
+    installPlugin: spec => ipcRenderer.invoke('hubTools:installPlugin', spec),
+    removePlugin: spec => ipcRenderer.invoke('hubTools:removePlugin', spec),
+    setPluginEnabled: input => ipcRenderer.invoke('hubTools:setPluginEnabled', input || {}),
+    mcpsOverview: () => ipcRenderer.invoke('hubTools:mcpsOverview'),
+    saveMcp: input => ipcRenderer.invoke('hubTools:saveMcp', input || {}),
+    removeMcp: name => ipcRenderer.invoke('hubTools:removeMcp', name),
+    toggleMcp: input => ipcRenderer.invoke('hubTools:toggleMcp', input || {}),
+    toolsetsOverview: () => ipcRenderer.invoke('hubTools:toolsetsOverview'),
+    setToolsetPermission: input => ipcRenderer.invoke('hubTools:setToolsetPermission', input || {}),
+    openSkillsDir: kind => ipcRenderer.invoke('hubTools:openSkillsDir', kind)
+  },
+  hub: {
+    getAllProjects: (...args) => invokeHub('getAllProjects', ...args),
+    getProjectById: (...args) => invokeHub('getProjectById', ...args),
+    getProjectCwds: (...args) => invokeHub('getProjectCwds', ...args),
+    getAllTasks: (...args) => invokeHub('getAllTasks', ...args),
+    getTasksByProjectId: (...args) => invokeHub('getTasksByProjectId', ...args),
+    createTask: (...args) => invokeHub('createTask', ...args),
+    updateTask: (...args) => invokeHub('updateTask', ...args),
+    deleteTask: (...args) => invokeHub('deleteTask', ...args),
+    recordTaskCompletion: (...args) => invokeHub('recordTaskCompletion', ...args),
+    restoreEntities: (...args) => invokeHub('restoreEntities', ...args),
+    getReminderLists: (...args) => invokeHub('getReminderLists', ...args),
+    createReminderList: (...args) => invokeHub('createReminderList', ...args),
+    updateReminderList: (...args) => invokeHub('updateReminderList', ...args),
+    deleteReminderList: (...args) => invokeHub('deleteReminderList', ...args),
+    reorderReminderLists: (...args) => invokeHub('reorderReminderLists', ...args),
+    getReminderSections: (...args) => invokeHub('getReminderSections', ...args),
+    createReminderSection: (...args) => invokeHub('createReminderSection', ...args),
+    updateReminderSection: (...args) => invokeHub('updateReminderSection', ...args),
+    deleteReminderSection: (...args) => invokeHub('deleteReminderSection', ...args),
+    restoreReminderSection: (...args) => invokeHub('restoreReminderSection', ...args),
+    getReminders: (...args) => invokeHub('getReminders', ...args),
+    createReminder: (...args) => invokeHub('createReminder', ...args),
+    updateReminder: (...args) => invokeHub('updateReminder', ...args),
+    toggleReminderComplete: (...args) => invokeHub('toggleReminderComplete', ...args),
+    deleteReminder: (...args) => invokeHub('deleteReminder', ...args),
+    restoreReminders: (...args) => invokeHub('restoreReminders', ...args),
+    purgeReminder: (...args) => invokeHub('purgeReminder', ...args),
+    duplicateReminder: (...args) => invokeHub('duplicateReminder', ...args),
+    reorderReminders: (...args) => invokeHub('reorderReminders', ...args),
+    moveRemindersToList: (...args) => invokeHub('moveRemindersToList', ...args),
+    clearCompletedReminders: (...args) => invokeHub('clearCompletedReminders', ...args),
+    getRecentlyDeletedReminders: (...args) => invokeHub('getRecentlyDeletedReminders', ...args),
+    getDailySubtasks: (...args) => invokeHub('getDailySubtasks', ...args),
+    getDailySubtasksByTaskIds: (...args) => invokeHub('getDailySubtasksByTaskIds', ...args),
+    createDailySubtask: (...args) => invokeHub('createDailySubtask', ...args),
+    updateDailySubtask: (...args) => invokeHub('updateDailySubtask', ...args),
+    deleteDailySubtask: (...args) => invokeHub('deleteDailySubtask', ...args),
+    reorderDailySubtasks: (...args) => invokeHub('reorderDailySubtasks', ...args),
+    getReminderAttachments: (...args) => invokeHub('getReminderAttachments', ...args),
+    addReminderAttachment: (...args) => invokeHub('addReminderAttachment', ...args),
+    pickReminderAttachment: (...args) => invokeHub('pickReminderAttachment', ...args),
+    addReminderAttachmentFile: (...args) => invokeHub('addReminderAttachmentFile', ...args),
+    openReminderAttachment: (...args) => invokeHub('openReminderAttachment', ...args),
+    deleteReminderAttachment: (...args) => invokeHub('deleteReminderAttachment', ...args),
+    getDailyTaskHistoryStats: (...args) => invokeHub('getDailyTaskHistoryStats', ...args),
+    getCalendarData: (...args) => invokeHub('getCalendarData', ...args),
+    createCalendarEvent: (...args) => invokeHub('createCalendarEvent', ...args),
+    updateCalendarEvent: (...args) => invokeHub('updateCalendarEvent', ...args),
+    deleteCalendarEvent: (...args) => invokeHub('deleteCalendarEvent', ...args),
+    restoreCalendarEvents: (...args) => invokeHub('restoreCalendarEvents', ...args),
+    createCalendar: (...args) => invokeHub('createCalendar', ...args),
+    updateCalendar: (...args) => invokeHub('updateCalendar', ...args),
+    deleteCalendar: (...args) => invokeHub('deleteCalendar', ...args),
+    saveIcsFile: (...args) => invokeHub('saveIcsFile', ...args),
+    getMacSyncRecords: (...args) => invokeHub('getMacSyncRecords', ...args),
+    saveMacSyncRecords: (...args) => invokeHub('saveMacSyncRecords', ...args),
+    deleteMacSyncRecords: (...args) => invokeHub('deleteMacSyncRecords', ...args),
+    pullCalendarFromMac: (...args) => invokeHub('pullCalendarFromMac', ...args),
+    applyMacCalendarChanges: (...args) => invokeHub('applyMacCalendarChanges', ...args),
+    syncRemindersWithMac: (...args) => invokeHub('syncRemindersWithMac', ...args),
+    getAllHabits: (...args) => invokeHub('getAllHabits', ...args),
+    createHabit: (...args) => invokeHub('createHabit', ...args),
+    updateHabit: (...args) => invokeHub('updateHabit', ...args),
+    deleteHabit: (...args) => invokeHub('deleteHabit', ...args),
+    archiveHabit: (...args) => invokeHub('archiveHabit', ...args),
+    getAllCheckins: (...args) => invokeHub('getAllCheckins', ...args),
+    getHabitCheckins: (...args) => invokeHub('getHabitCheckins', ...args),
+    getCheckinByDate: (...args) => invokeHub('getCheckinByDate', ...args),
+    createHabitCheckin: (...args) => invokeHub('createHabitCheckin', ...args),
+    updateHabitCheckin: (...args) => invokeHub('updateHabitCheckin', ...args),
+    deleteHabitCheckin: (...args) => invokeHub('deleteHabitCheckin', ...args),
+    getWorkAttendanceRange: (...args) => invokeHub('getWorkAttendanceRange', ...args),
+    getWorkAttendanceSettings: (...args) => invokeHub('getWorkAttendanceSettings', ...args),
+    saveWorkAttendanceSettings: (...args) => invokeHub('saveWorkAttendanceSettings', ...args),
+    checkInWork: (...args) => invokeHub('checkInWork', ...args),
+    checkOutWork: (...args) => invokeHub('checkOutWork', ...args),
+    pauseWork: (...args) => invokeHub('pauseWork', ...args),
+    resumeWork: (...args) => invokeHub('resumeWork', ...args),
+    saveWorkAttendance: (...args) => invokeHub('saveWorkAttendance', ...args),
+    deleteWorkAttendance: (...args) => invokeHub('deleteWorkAttendance', ...args),
+    openExternal: url => ipcRenderer.invoke('hub:openExternal', url),
+    openPath: p => ipcRenderer.invoke('hub:openPath', p),
+    readClipboardText: () => ipcRenderer.invoke('hub:readClipboardText'),
+    writeClipboardText: text => ipcRenderer.invoke('hub:writeClipboardText', text),
+    platform: process.platform,
+    onChanged: callback => {
+      const listener = (_event, payload) => callback(payload)
+      ipcRenderer.on('hub:changed', listener)
+      return () => ipcRenderer.removeListener('hub:changed', listener)
+    }
+  },
+
   getProjects: () => ipcRenderer.invoke('project:getAll'),
   getProject: projectId => ipcRenderer.invoke('project:get', projectId),
   saveProject: input => ipcRenderer.invoke('project:save', input),
   getProjectActivity: (projectId, days) => ipcRenderer.invoke('project:activity', projectId, days),
   exploreProject: (projectId, action, reason) => ipcRenderer.invoke('project:explore', projectId, action, reason),
   setProjectFocus: (projectId, focused) => ipcRenderer.invoke('project:focus', projectId, focused),
-  importBongMaster: () => ipcRenderer.invoke('project:importBongMaster'),
-  syncBongMaster: () => ipcRenderer.invoke('project:syncBongMaster'),
   getWorkspace: projectId => ipcRenderer.invoke('asset:getWorkspace', projectId),
   getTree: projectId => ipcRenderer.invoke('asset:getTree', projectId),
   getDirectory: (projectId, sourceId, path, options) => ipcRenderer.invoke('asset:getDirectory', projectId, sourceId, path, options),
@@ -134,6 +265,9 @@ const electronAPI = {
   attachLiteratureFile: (projectId, itemId) => ipcRenderer.invoke('literature:attach', projectId, itemId),
   attachLiteraturePath: (projectId, itemId, filePath, name) => ipcRenderer.invoke('literature:attachPath', projectId, itemId, filePath, name),
   detachLiteratureAttachment: (projectId, itemId, attachmentId) => ipcRenderer.invoke('literature:detach', projectId, itemId, attachmentId),
+  renameLiteratureAttachment: (projectId, itemId, attachmentId, name) => ipcRenderer.invoke('literature:renameAttachment', projectId, itemId, attachmentId, name),
+  previewLiteraturePdfFile: (projectId, ref) => ipcRenderer.invoke('literature:previewPdfFile', projectId, ref),
+  saveLiteraturePdfFile: (projectId, ref, options) => ipcRenderer.invoke('literature:savePdfFile', projectId, ref, options || {}),
   exportLiteratureBib: (projectId, itemIds) => ipcRenderer.invoke('literature:exportBib', projectId, itemIds),
   importLiteratureBib: (projectId, collectionId) => ipcRenderer.invoke('literature:importBib', projectId, collectionId),
   importLiteratureBibPath: (projectId, filePath, collectionId) => ipcRenderer.invoke('literature:importBibPath', projectId, filePath, collectionId),
@@ -466,7 +600,7 @@ const electronAPI = {
     defaultModel: () => ipcRenderer.invoke('kimi:defaultModel'),
     providers: () => ipcRenderer.invoke('kimi:providers'),
     ensureWorkspace: root => ipcRenderer.invoke('kimi:workspace:ensure', root),
-    workspaceSkills: workspaceId => ipcRenderer.invoke('kimi:workspace:skills', workspaceId),
+    workspaceSkills: (workspaceId, options) => ipcRenderer.invoke('kimi:workspace:skills', workspaceId, options || {}),
     getSession: sessionId => ipcRenderer.invoke('kimi:session:get', sessionId),
     createSession: input => ipcRenderer.invoke('kimi:session:create', input),
     updateProfile: (sessionId, input) => ipcRenderer.invoke('kimi:session:profile', sessionId, input),

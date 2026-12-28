@@ -7,7 +7,7 @@ let activeKernelSwitchToken = 0
 </script>
 
 <script setup>
-import { computed, defineAsyncComponent, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { openInLatex } from '../utils/latex-file.mjs'
 import { errorMessage } from '../stores/project-store'
@@ -29,6 +29,7 @@ import KimiWorkingIndicator from '../components/kimi/KimiWorkingIndicator.vue'
 import KimiStatusText from '../components/kimi/KimiStatusText.vue'
 import KimiSideChat from '../components/kimi/KimiSideChat.vue'
 import KimiCommentChip from '../components/kimi/KimiCommentChip.vue'
+import SelectionCommentPopover from '../components/kimi/SelectionCommentPopover.vue'
 import ChatEmojiPicker from '../components/kimi/ChatEmojiPicker.vue'
 import { parseWechatEmoji, wechatEmojiSrc } from '../utils/wechat-emoji.mjs'
 import ChatTokenUsage from '../components/ChatTokenUsage.vue'
@@ -38,7 +39,8 @@ import 'katex/dist/katex.min.css'
 
 const KimiSettingsDialog = CHAT_OPENCODE_ONLY ? null : defineAsyncComponent(() => import('../components/kimi/KimiSettingsDialog.vue'))
 
-const props = defineProps({ projectId: { type: Number, required: true }, paneKey: { type: String, default: 'main' } })
+const props = defineProps({ projectId: { type: Number, required: true }, paneKey: { type: String, default: 'main' }, globalMode: { type: Boolean, default: false } })
+const emit = defineEmits(['openCapabilities'])
 const api = window.electronAPI
 const router = useRouter()
 const route = useRoute()
@@ -157,6 +159,9 @@ const selectionBubble = ref({ visible: false })
 const selectionBubbleEl = ref(null)
 const selectionBubblePos = { x: 0, y: 0 }
 let selectionBubbleText = ''
+let selectionBubbleRange = null
+let selectionBubbleRect = null
+const commentEditor = shallowRef({ visible: false, anchor: null, range: null, quote: '' })
 let selectionRaf = 0
 const copiedKey = ref('')
 const selectedIds = ref([])
@@ -200,6 +205,29 @@ const viewedSessions = chatViewedSessions
 const expandedParents = ref({})
 const kimiRoots = ref([])
 const draftMode = ref(false)
+const hubWorkspaceDir = ref('')
+const composerProjectId = computed(() => props.globalMode
+  ? (Number(selected.value?.project_id) || 0)
+  : props.projectId)
+const codexImportProjectId = computed(() => props.globalMode
+  ? (Number(selected.value?.project_id) || 0)
+  : props.projectId)
+
+function syncGlobalKimiRoots() {
+  if (!props.globalMode) return
+  const cwd = selected.value?.cwd || hubWorkspaceDir.value
+  kimiRoots.value = cwd ? [cwd] : []
+}
+
+async function loadGlobalContext() {
+  if (!props.globalMode) return
+  const overview = api.hubTools?.overview ? await api.hubTools.overview().catch(() => null) : null
+  const workspaceDir = String(overview?.workspaceDir || '')
+  if (workspaceDir) hubWorkspaceDir.value = workspaceDir
+  syncGlobalKimiRoots()
+}
+
+watch([() => selected.value?.cwd], syncGlobalKimiRoots)
 const openGroups = reactive({})
 function isGroupOpen(item) {
   return Boolean(item && openGroups[item.key])
@@ -256,7 +284,7 @@ async function ensureDraftOwned() {
   if (!draftMode.value) return true
   if (kimi.draft.active && kimi.draft.owner === draftOwnerId) return true
   const snap = draftSnapshot.value || {}
-  const cwd = String(snap.cwd || kimi.draft.cwd || kimiRoots.value[0] || sessions.value.find(item => item.cwd)?.cwd || '')
+  const cwd = String(snap.cwd || kimi.draft.cwd || (props.globalMode ? hubWorkspaceDir.value : '') || kimiRoots.value[0] || sessions.value.find(item => item.cwd)?.cwd || '')
   if (!cwd) {
     draftMode.value = false
     return false
@@ -264,7 +292,8 @@ async function ensureDraftOwned() {
   await kimi.startDraft({
     cwd,
     roots: snap.roots?.length ? snap.roots : (kimiRoots.value.length ? kimiRoots.value : [cwd]),
-    projectId: props.projectId,
+    projectId: props.globalMode ? 0 : props.projectId,
+    hub: props.globalMode,
     model: snap.model || undefined,
     thinking: snap.thinking !== undefined ? snap.thinking : undefined,
     permissionMode: snap.permissionMode || undefined,
@@ -350,7 +379,7 @@ async function switchQuickSession(session) {
   await openSession(session.id)
 }
 watch(railCollapsed, collapsed => { if (!collapsed) closeQuickSwitch() })
-watch([selectedId, chatMode], () => closeQuickSwitch())
+watch([selectedId, chatMode], () => { closeQuickSwitch(); cancelComment() })
 const CHAT_ZOOM_KEY = 'bongproject:chat-zoom'
 const clampChatZoom = value => Math.min(2.5, Math.max(0.75, Math.round(value * 100) / 100))
 const chatZoom = ref((() => {
@@ -1154,6 +1183,7 @@ function compactSummary(message) {
 function onThreadScroll() {
   if (threadMenu.value.visible) closeThreadMenu()
   hideSelectionBubble()
+  cancelComment()
   if (!thread.value) return
   const top = thread.value.scrollTop
   const scrollingUp = prevThreadScrollTop !== null && top < prevThreadScrollTop - 2
@@ -1471,14 +1501,22 @@ function addFileToChat() {
   closeFileMenu()
   if (value) composerRef.value?.appendMention(value)
 }
+function scopedFileProjectId() {
+  return props.globalMode ? (Number(selected.value?.project_id) || 0) : props.projectId
+}
 async function openDeliveredFile(href) {
   if (!selected.value) return
   try {
+    const pid = scopedFileProjectId()
     const file = await api.resolveChatFile(props.projectId, selected.value.id, href)
-    if (await openInLatex(router, props.projectId, file)) return
-    const result = await workbench.open(props.projectId, file)
+    if (pid <= 0 || file?.type === 'local') {
+      const localPath = file?.absolute || file?.path || String(href || '')
+      if (api.hub?.openPath && localPath) { await api.hub.openPath(localPath); return }
+    }
+    if (await openInLatex(router, pid, file)) return
+    const result = await workbench.open(pid, file)
     if (result === 'limit') { notice.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
-    if (result === 'ok' || result === 'existing') router.push({ name: 'Project', params: { id: props.projectId, section: 'workbench' } })
+    if (result === 'ok' || result === 'existing') router.push({ name: 'Project', params: { id: pid, section: 'workbench' } })
   } catch (failure) {
     notice.value = errorMessage(failure)
   }
@@ -1486,18 +1524,23 @@ async function openDeliveredFile(href) {
 async function openFileChange(path) {
   if (!path) return
   let file = null
+  const pid = scopedFileProjectId()
   try {
     const base = selected.value?.cwd || kimi.draft.cwd || ''
-    file = await api.resolveAssetPath(props.projectId, path, base)
+    file = await api.resolveAssetPath(pid, path, base)
   } catch {
     try { await api.openPath(path) } catch (failure) { notice.value = errorMessage(failure) }
     return
   }
-  if (await openInLatex(router, props.projectId, file)) return
+  if (pid <= 0 || file?.type === 'local') {
+    const localPath = file?.absolute || file?.path || path
+    if (api.hub?.openPath) { await api.hub.openPath(localPath).catch(() => {}); return }
+  }
+  if (await openInLatex(router, pid, file)) return
   try {
-    const result = await workbench.open(props.projectId, file)
+    const result = await workbench.open(pid, file)
     if (result === 'limit') { notice.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
-    if (result === 'ok' || result === 'existing') router.push({ name: 'Project', params: { id: props.projectId, section: 'workbench' } })
+    if (result === 'ok' || result === 'existing') router.push({ name: 'Project', params: { id: pid, section: 'workbench' } })
   } catch (failure) {
     notice.value = errorMessage(failure)
   }
@@ -1549,10 +1592,15 @@ async function continueAfterError() {
 }
 async function openWebPage(href, key = '') {
   try {
-    const result = await workbench.openWeb(props.projectId, href, key)
+    const pid = scopedFileProjectId()
+    if (props.globalMode && pid <= 0 && api.hub?.openExternal) {
+      await api.hub.openExternal(href)
+      return
+    }
+    const result = await workbench.openWeb(pid, href, key)
     if (result === 'limit') { notice.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
     if (result === 'invalid') { notice.value = '这个网址不能在工作台打开'; return }
-    router.push({ name: 'Project', params: { id: props.projectId, section: 'workbench' } })
+    router.push({ name: 'Project', params: { id: pid, section: 'workbench' } })
   } catch (failure) {
     notice.value = errorMessage(failure)
   }
@@ -1625,6 +1673,8 @@ function placeSelectionBubble() {
 }
 function hideSelectionBubble() {
   selectionBubbleText = ''
+  selectionBubbleRange = null
+  selectionBubbleRect = null
   if (selectionBubble.value.visible) selectionBubble.value = { visible: false }
 }
 function onThreadSelectionChange() {
@@ -1637,11 +1687,14 @@ function onThreadSelectionChange() {
     if (!thread.value.contains(selection.anchorNode) || !thread.value.contains(selection.focusNode)) { hideSelectionBubble(); return }
     const text = selection.toString().trim()
     if (!text) { hideSelectionBubble(); return }
-    const rect = selection.getRangeAt(0).getBoundingClientRect()
+    const range = selection.getRangeAt(0)
+    const rect = range.getBoundingClientRect()
     if (!rect || (!rect.width && !rect.height)) { hideSelectionBubble(); return }
     selectionBubblePos.x = Math.max(90, Math.min(rect.left + rect.width / 2, window.innerWidth - 90))
     selectionBubblePos.y = Math.max(44, rect.top - 8)
     selectionBubbleText = text
+    selectionBubbleRange = range.cloneRange()
+    selectionBubbleRect = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height }
     if (!selectionBubble.value.visible) {
       selectionBubble.value = { visible: true }
       nextTick(placeSelectionBubble)
@@ -1668,9 +1721,25 @@ function commentSelection() {
   if (!text) return
   const composer = composerRef.value
   if (!composer?.appendComment) { notice.value = '当前对话不可输入'; return }
-  composer.appendComment(text)
-  window.getSelection()?.removeAllRanges()
+  const range = selectionBubbleRange
+  const rect = selectionBubbleRect
   hideSelectionBubble()
+  window.getSelection()?.removeAllRanges()
+  if (!rect) return
+  commentEditor.value = { visible: true, anchor: { ...rect }, range, quote: text }
+}
+function submitComment(comment) {
+  const current = commentEditor.value
+  if (!current.visible) return
+  commentEditor.value = { visible: false, anchor: null, range: null, quote: '' }
+  const composer = composerRef.value
+  if (!composer?.appendComment) { notice.value = '当前对话不可输入'; return }
+  composer.appendComment(current.quote, comment)
+  window.getSelection()?.removeAllRanges()
+}
+function cancelComment() {
+  if (!commentEditor.value.visible) return
+  commentEditor.value = { visible: false, anchor: null, range: null, quote: '' }
 }
 function onWorkbenchQuote(event) {
   const detail = event?.detail
@@ -1984,6 +2053,10 @@ function openKimiSettings(tab = 'account') {
   kimiSettingsOpen.value = true
 }
 function openCodexImportFromSettings() {
+  if (props.globalMode && !codexImportProjectId.value) {
+    notice.value = '请先在「目录」里选择一个项目目录，或在项目 AI 对话里导入 Codex 线程'
+    return
+  }
   kimiSettingsOpen.value = false
   codexImportOpen.value = true
 }
@@ -2428,6 +2501,7 @@ async function selectByApiId(apiId, retries = 2) {
 }
 
 async function loadKimiRoots() {
+  if (props.globalMode) { await loadGlobalContext(); return }
   if (!api.kimi) return
   const project = props.projectId
   try {
@@ -2443,10 +2517,19 @@ async function beginDraft() {
     openKimiSettings('account')
     return
   }
-  const fallback = sessions.value.find(session => session.cwd)?.cwd || ''
-  const root = kimiRoots.value[0] || fallback
+  let root = ''
+  let roots = []
+  if (props.globalMode) {
+    if (!hubWorkspaceDir.value) await loadGlobalContext().catch(() => {})
+    root = hubWorkspaceDir.value
+    roots = root ? [root] : []
+  } else {
+    const fallback = sessions.value.find(session => session.cwd)?.cwd || ''
+    root = kimiRoots.value[0] || fallback
+    roots = kimiRoots.value.length ? kimiRoots.value : [root]
+  }
   if (!root) {
-    notice.value = '这个项目还没有关联目录，先关联项目目录再新建对话'
+    notice.value = props.globalMode ? '正在准备工作目录，请稍后再试' : '这个项目还没有关联目录，先关联项目目录再新建对话'
     return
   }
   sessionToken += 1
@@ -2461,7 +2544,7 @@ async function beginDraft() {
   messageWindow.value = MESSAGE_WINDOW
   notice.value = ''
   draftSnapshot.value = null
-  await kimi.startDraft({ cwd: root, roots: kimiRoots.value.length ? kimiRoots.value : [root], projectId: props.projectId, owner: draftOwnerId })
+  await kimi.startDraft({ cwd: root, roots, projectId: props.globalMode ? 0 : props.projectId, hub: props.globalMode, owner: draftOwnerId })
   if (boundProject !== props.projectId) {
     kimi.stopDraftSession()
     draftMode.value = false
@@ -2654,6 +2737,7 @@ function liveState(session) {
 }
 
 function remoteBelongsHere(remote) {
+  if (props.globalMode) return true
   const root = String(remote?.cwd || remote?.workspace_root || '').replace(/\/+$/, '')
   if (!root) return true
   return kimiRoots.value.some(item => {
@@ -3098,6 +3182,7 @@ onBeforeUnmount(() => {
   if (!activeChatViews.size) kimi.closeSession()
   clearTimeout(jumpCloseTimer)
   cancelAnimationFrame(jumpFrame)
+  cancelComment()
   if (selectionRaf) { cancelAnimationFrame(selectionRaf); selectionRaf = 0 }
 })
 watch(() => props.projectId, async (id, previous) => {
@@ -3195,7 +3280,7 @@ watch(transcriptRef, (element, previous) => {
 </script>
 
 <template>
-  <div class="bp-chat" :class="{ 'is-rail-collapsed': railCollapsed }" :style="{ '--bp-chat-zoom': chatZoom }" @wheel="onChatZoomWheel" @dragstart="handleChatDragStart">
+  <div class="bp-chat" :class="{ 'is-rail-collapsed': railCollapsed, 'is-global-mode': globalMode }" :style="{ '--bp-chat-zoom': chatZoom }" @wheel="onChatZoomWheel" @dragstart="handleChatDragStart">
     <div class="bp-chat-left">
       <aside class="bp-chat-rail" :inert="railCollapsed" :aria-hidden="railCollapsed ? 'true' : undefined">
         <div v-if="searchOpen" class="bp-chat-new-row is-search">
@@ -3220,6 +3305,9 @@ watch(transcriptRef, (element, previous) => {
           </button>
           <button v-if="!CHAT_OPENCODE_ONLY" type="button" class="bp-chat-mode-toggle" :data-tooltip="chatMode === 'kimi' ? '切换到 AI' : '切换到 Kimi 对话'" :aria-label="chatMode === 'kimi' ? '切换到 AI' : '切换到 Kimi 对话'" @click="setChatMode(chatMode === 'kimi' ? 'opencode' : 'kimi')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="7.2" y="3.6" width="9.6" height="16.8" rx="4.8"/><circle cx="12" cy="8" r="2.1" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <button v-if="globalMode" type="button" class="bp-hub-tools-toggle" title="技能与工具" aria-label="技能与工具" @click="emit('openCapabilities')">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 5.2a4 4 0 0 0-5.3 5.3l-4.9 4.9a2.3 2.3 0 1 0 3.3 3.3l4.9-4.9a4 4 0 0 0 5.3-5.3l-2.5 2.5-2.9-.4-.4-2.9 2.5-2.5Z"/></svg>
           </button>
           <button type="button" class="bp-chat-settings-toggle" title="设置" aria-label="设置" @click="openKimiSettings()">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
@@ -3534,7 +3622,7 @@ watch(transcriptRef, (element, previous) => {
           <div v-else class="bp-chat-thread-empty">
             <template v-if="detailLoading || loading">正在读取对话…</template>
             <template v-else-if="sessions.length">从左侧选择一条对话</template>
-            <template v-else><strong>没有找到本项目相关的对话</strong></template>
+            <template v-else><strong>{{ globalMode ? '没有找到对话' : '没有找到本项目相关的对话' }}</strong></template>
           </div>
         </div>
         <button v-if="showLatest && (selected || draftMode)" type="button" class="bp-chat-latest" @click="scrollToBottom(true)">
@@ -3543,10 +3631,10 @@ watch(transcriptRef, (element, previous) => {
         </button>
       </div>
       <KimiInteractionCards v-if="(selected || draftMode) && kimi.interactionList.length" :interactions="kimi.interactionList" @resolved="scheduleSettle(160)" />
-      <KimiComposer :key="chatMode" ref="composerRef" v-if="(selected || draftMode)" :project-id="projectId" :session="selected" :draft-mode="draftMode" :draft-owner="draftOwnerId" :pending-session-id="pendingSessionApiId" :roots="kimiRoots" :disabled="importedReadOnly" @sent="onComposerSent" @error="onComposerError" @fork="forkCurrent" @login="openKimiSettings('account')" @expand="composerExpanded = $event" @preview-image="openImagePreview" />
+      <KimiComposer :key="chatMode" ref="composerRef" v-if="(selected || draftMode)" :project-id="composerProjectId" :session="selected" :draft-mode="draftMode" :draft-owner="draftOwnerId" :pending-session-id="pendingSessionApiId" :roots="kimiRoots" :disabled="importedReadOnly" @sent="onComposerSent" @error="onComposerError" @fork="forkCurrent" @login="openKimiSettings('account')" @expand="composerExpanded = $event" @preview-image="openImagePreview" />
     </section>
 
-    <KimiSideChat v-if="kimi.sideVisible" :project-id="projectId" @open-file="openDeliveredFile" @open-web="openWebPage" />
+    <KimiSideChat v-if="kimi.sideVisible" :project-id="composerProjectId" @open-file="openDeliveredFile" @open-web="openWebPage" />
 
     <div v-if="quickSwitchOpen" id="bp-chat-quick-switch" ref="quickSwitchMenuRef" class="bp-chat-quick-switch" role="menu" aria-label="其他对话" :style="{ left: `${quickSwitchPos.x}px`, top: `${quickSwitchPos.y}px` }" @keydown="onQuickSwitchKeydown" @click.stop>
       <button v-for="item in quickSwitchSessions" :key="item.id" type="button" role="menuitem" class="bp-chat-quick-item" :title="item.title" @click="switchQuickSession(item)">
@@ -3640,6 +3728,8 @@ watch(transcriptRef, (element, previous) => {
       </button>
     </div>
 
+    <SelectionCommentPopover :open="commentEditor.visible" :anchor="commentEditor.anchor" :range="commentEditor.range" @submit="submitComment" @cancel="cancelComment" />
+
     <div v-if="fileMenu.visible" class="bp-overview-menu bp-chat-file-menu bp-cmenu" :style="{ left: `${fileMenu.x}px`, top: `${fileMenu.y}px` }" role="menu" @click.stop @contextmenu.prevent>
       <button type="button" class="bp-overview-menu-item" role="menuitem" @click="openFileInSplitWorkbench">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="4" y="5" width="16" height="14" rx="2.2"/><path d="M12 5v14"/></svg>
@@ -3723,7 +3813,7 @@ watch(transcriptRef, (element, previous) => {
 
     <component :is="KimiSettingsDialog" v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" :open="kimiSettingsOpen" :initial-tab="kimiSettingsTab" @close="kimiSettingsOpen = false" />
     <OpenCodeSettingsDialog v-else :open="kimiSettingsOpen" @close="kimiSettingsOpen = false" @codex-import="openCodexImportFromSettings" />
-    <CodexImportDialog :open="codexImportOpen" :project-id="projectId" @close="codexImportOpen = false" @imported="onCodexImported" />
+    <CodexImportDialog :open="codexImportOpen" :project-id="codexImportProjectId" @close="codexImportOpen = false" @imported="onCodexImported" />
   </div>
 </template>
 
@@ -5270,7 +5360,8 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
 }
 .bp-chat-new-session:hover:not(:disabled) svg { transform: scale(1.1); }
 .bp-chat-new-row .bp-chat-search-toggle,
-.bp-chat-new-row .bp-chat-settings-toggle {
+.bp-chat-new-row .bp-chat-settings-toggle,
+.bp-chat-new-row .bp-hub-tools-toggle {
   display: grid;
   place-items: center;
   width: 34px;
@@ -5285,13 +5376,18 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
   transition: background .14s ease, border-color .14s ease, color .14s ease, transform .22s var(--ease-spring);
 }
 .bp-chat-new-row .bp-chat-search-toggle:hover,
-.bp-chat-new-row .bp-chat-settings-toggle:hover { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); transform: translateY(-1px); }
+.bp-chat-new-row .bp-chat-settings-toggle:hover,
+.bp-chat-new-row .bp-hub-tools-toggle:hover { background: var(--surface); border-color: var(--edge-strong); color: var(--ink); transform: translateY(-1px); }
 .bp-chat-new-row .bp-chat-search-toggle:active,
-.bp-chat-new-row .bp-chat-settings-toggle:active { transform: scale(.94); }
+.bp-chat-new-row .bp-chat-settings-toggle:active,
+.bp-chat-new-row .bp-hub-tools-toggle:active { transform: scale(.94); }
 .bp-chat-new-row .bp-chat-search-toggle svg,
-.bp-chat-new-row .bp-chat-settings-toggle svg { width: 15px; height: 15px; transition: transform .3s var(--ease-spring); }
+.bp-chat-new-row .bp-chat-settings-toggle svg,
+.bp-chat-new-row .bp-hub-tools-toggle svg { width: 15px; height: 15px; transition: transform .3s var(--ease-spring); }
 .bp-chat-new-row .bp-chat-search-toggle:hover svg,
-.bp-chat-new-row .bp-chat-settings-toggle:hover svg { transform: scale(1.08); }
+.bp-chat-new-row .bp-chat-settings-toggle:hover svg,
+.bp-chat-new-row .bp-hub-tools-toggle:hover svg { transform: scale(1.08); }
+.bp-chat.is-global-mode .bp-chat-new-session { padding: 0 12px; gap: 4px; }
 .bp-chat-status-tabs { margin: 0 12px 10px; }
 .bp-chat-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 12px 10px; }
 .bp-chat-rail-foot {

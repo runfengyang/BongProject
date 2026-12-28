@@ -38,7 +38,7 @@ async function main() {
     const asar = require('@electron/asar')
     const innerPkg = JSON.parse(asar.extractFile(tmpAsar, 'package.json').toString('utf8'))
     if (innerPkg.releaseMode === 'opencode') {
-      throw new Error(`所选 zip 是公开版（releaseMode=opencode，不含 BongMaster 模块），拒绝覆盖个人版：${zipPath}`)
+      throw new Error(`所选 zip 是公开版（releaseMode=opencode，使用线上 GitHub 更新渠道），拒绝覆盖个人版以免改变本机更新渠道：${zipPath}`)
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })

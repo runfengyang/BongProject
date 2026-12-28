@@ -5,7 +5,8 @@ import { commentQuoteExcerpt } from '../../utils/chat-comment.mjs'
 const props = defineProps({
   quote: { type: String, default: '' },
   comment: { type: String, default: '' },
-  removable: { type: Boolean, default: false }
+  removable: { type: Boolean, default: false },
+  variant: { type: String, default: 'chip' }
 })
 defineEmits(['remove'])
 
@@ -13,7 +14,10 @@ const chip = ref(null)
 const tip = ref(null)
 const visible = ref(false)
 const pos = reactive({ left: '0px', top: '0px', placement: 'top', arrow: '16px' })
+const inline = computed(() => props.variant === 'inline')
 const excerpt = computed(() => commentQuoteExcerpt(props.quote, 22))
+const quoteLine = computed(() => String(props.quote ?? '').replace(/\s+/g, ' ').trim())
+const commentLine = computed(() => String(props.comment ?? '').replace(/\s+/g, ' ').trim())
 let listening = false
 
 function hide() {
@@ -58,7 +62,7 @@ onBeforeUnmount(hide)
   <span
     ref="chip"
     class="bp-comment-chip"
-    :class="{ 'is-removable': removable }"
+    :class="{ 'is-removable': removable, 'bp-comment-inline': inline }"
     tabindex="0"
     role="note"
     @mouseenter="show"
@@ -68,11 +72,21 @@ onBeforeUnmount(hide)
     @click.stop="show"
     @keydown.escape.stop="hide"
   >
-    <svg class="bp-comment-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4v7a4 4 0 0 0 4 4h9"/><path d="m15 11 4 4-4 4"/></svg>
-    <span class="bp-comment-chip-quote">{{ excerpt }}</span>
-    <span class="bp-comment-chip-sep" aria-hidden="true">|</span>
-    <span class="bp-comment-chip-label">评论:</span>
-    <button v-if="removable" type="button" class="bp-comment-chip-remove" title="移除评论" aria-label="移除评论" @click.stop="$emit('remove')">×</button>
+    <template v-if="inline">
+      <span class="bp-comment-inline-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4v7a4 4 0 0 0 4 4h9"/><path d="m15 11 4 4-4 4"/></svg>
+      </span>
+      <span class="bp-comment-inline-quote">{{ quoteLine }}</span>
+      <span v-if="commentLine" class="bp-comment-inline-comment">{{ commentLine }}</span>
+      <button v-if="removable" type="button" class="bp-comment-chip-remove" title="移除评论" aria-label="移除评论" @click.stop="$emit('remove')">×</button>
+    </template>
+    <template v-else>
+      <svg class="bp-comment-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4v7a4 4 0 0 0 4 4h9"/><path d="m15 11 4 4-4 4"/></svg>
+      <span class="bp-comment-chip-quote">{{ excerpt }}</span>
+      <span class="bp-comment-chip-sep" aria-hidden="true">|</span>
+      <span class="bp-comment-chip-label">评论:</span>
+      <button v-if="removable" type="button" class="bp-comment-chip-remove" title="移除评论" aria-label="移除评论" @click.stop="$emit('remove')">×</button>
+    </template>
     <Teleport to="body">
       <div
         v-if="visible"
@@ -109,6 +123,16 @@ onBeforeUnmount(hide)
 .bp-comment-tip-label { margin: 0 0 3px; color: rgb(255 255 255 / .58); font: 500 11px/1.4 var(--bm-font-ui); }
 .bp-comment-tip-quote { margin: 0; color: #f5f5f4; font: 400 13px/1.6 var(--bm-font-ui); white-space: pre-wrap; overflow-wrap: anywhere; }
 .bp-comment-tip-divider { height: 1px; margin: 8px 0; background: rgb(255 255 255 / .14); }
+.bp-comment-chip.bp-comment-inline { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; min-width: 0; padding: 0; border-radius: 6px; background: transparent; color: #0a5ad0; font: 400 14px/1.55 var(--bm-font-body, var(--bm-font-ui, 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif)); vertical-align: baseline; white-space: nowrap; }
+.bp-comment-chip.bp-comment-inline:hover, .bp-comment-chip.bp-comment-inline:focus-visible { background: transparent; }
+.bp-comment-inline-icon { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: none; align-self: center; }
+.bp-comment-inline-icon svg { width: 12px; height: 12px; }
+.bp-comment-inline-quote { flex: 0 1 auto; min-width: 0; max-width: 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-comment-inline-comment { flex: 0 1 auto; min-width: 0; max-width: 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: color-mix(in srgb, #0a5ad0 72%, var(--ink-4, #6f6e68)); font-weight: 400; }
+.bp-comment-inline-comment::before { content: '❘'; margin: 0 2px; color: color-mix(in srgb, #0a5ad0 45%, transparent); }
+.bp-comment-chip.bp-comment-inline .bp-comment-chip-remove { flex: none; margin-left: 2px; color: inherit; opacity: 0; transition: opacity 120ms ease, background 120ms ease; }
+.bp-comment-chip.bp-comment-inline:hover .bp-comment-chip-remove, .bp-comment-chip.bp-comment-inline:focus-within .bp-comment-chip-remove, .bp-comment-chip.bp-comment-inline:focus-visible .bp-comment-chip-remove { opacity: .6; }
+.bp-comment-chip.bp-comment-inline .bp-comment-chip-remove:hover { background: color-mix(in srgb, #0a5ad0 12%, transparent); opacity: 1; }
 .bp-comment-tip-body { margin: 0; color: #f5f5f4; font: 400 13px/1.6 var(--bm-font-ui); white-space: pre-wrap; overflow-wrap: anywhere; }
 .bp-comment-tip-body.is-empty { color: rgb(255 255 255 / .5); }
 </style>

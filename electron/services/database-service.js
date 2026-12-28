@@ -328,6 +328,7 @@ class DatabaseService {
         emoji TEXT NOT NULL DEFAULT '',
         is_pinned INTEGER NOT NULL DEFAULT 0,
         is_archived INTEGER NOT NULL DEFAULT 0,
+        is_hub INTEGER NOT NULL DEFAULT 0,
         sync_meta TEXT NOT NULL DEFAULT ''
       );
       CREATE TABLE IF NOT EXISTS chat_messages (
@@ -479,6 +480,7 @@ class DatabaseService {
       ['emoji', "TEXT NOT NULL DEFAULT ''"],
       ['is_pinned', 'INTEGER NOT NULL DEFAULT 0'],
       ['is_archived', 'INTEGER NOT NULL DEFAULT 0'],
+      ['is_hub', 'INTEGER NOT NULL DEFAULT 0'],
       ['sync_meta', "TEXT NOT NULL DEFAULT ''"]
     ]) {
       if (!chatColumns.has(name)) this.db.exec(`ALTER TABLE chat_sessions ADD COLUMN ${name} ${definition}`)
@@ -787,7 +789,6 @@ class DatabaseService {
       if (project.explore_state !== 'exploring') throw new Error('这个项目不在探索中')
       const promote = this.db.transaction(() => {
         this.db.prepare("UPDATE projects SET status = '进行中', explore_state = 'graduated', explore_reason = '', explore_closed_at = ?, updated_at = ?, bongmaster_id = COALESCE(?, bongmaster_id) WHERE id = ?").run(now, now, bongmasterId ? Number(bongmasterId) : null, projectId)
-        this.db.prepare('DELETE FROM local_notes WHERE project_id = ?').run(projectId)
       })
       promote()
     } else {

@@ -48,7 +48,7 @@ fs.writeFileSync(path.join(sourcePath, 'notes.md'), '# MCP source\n\nhello')
   const listed = await client.listTools()
   const names = new Set(listed.tools.map(tool => tool.name))
   assert.ok(names.size >= 40, `expected a broad tool set, got ${names.size}`)
-  for (const name of ['project_list', 'project_save', 'source_add', 'asset_list', 'literature_save', 'note_save', 'chat_get', 'pdf_edit', 'pdf_open_editor', 'workbench_save', 'bookmark_list', 'bookmark_save', 'bookmark_delete', 'bookmark_folder', 'file_read', 'paper_search', 'paper_get', 'paper_library_stats', 'paper_save_to_project']) {
+  for (const name of ['project_list', 'project_save', 'source_add', 'asset_list', 'literature_save', 'literature_rename_attachment', 'note_save', 'chat_get', 'pdf_edit', 'pdf_open_editor', 'workbench_save', 'bookmark_list', 'bookmark_save', 'bookmark_delete', 'bookmark_folder', 'file_read', 'paper_search', 'paper_get', 'paper_library_stats', 'paper_save_to_project']) {
     assert.ok(names.has(name), `missing tool ${name}`)
   }
   const promptList = await client.listPrompts()
@@ -102,6 +102,10 @@ fs.writeFileSync(path.join(sourcePath, 'notes.md'), '# MCP source\n\nhello')
   assert.equal(literature.title, 'MCP Paper')
   assert.deepEqual((await call('literature_collections', { projectId: project.id, action: 'create', name: 'Methods' })).name, 'Methods')
   assert.equal((await call('literature_list', { projectId: project.id, query: 'paper' })).total, 1)
+  const attached = await call('literature_attach', { projectId: project.id, itemId: literature.id, filePath: path.join(sourcePath, 'mcp-paper.pdf') })
+  assert.equal(attached.attachments.length, 1)
+  const renamedAttachment = await call('literature_rename_attachment', { projectId: project.id, itemId: literature.id, attachmentId: attached.attachments[0].id, name: 'renamed-paper' })
+  assert.equal(renamedAttachment.attachments[0].name, 'renamed-paper.pdf')
 
   const paperStats = await call('paper_library_stats')
   assert.equal(typeof paperStats.papers, 'number')

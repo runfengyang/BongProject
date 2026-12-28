@@ -845,6 +845,76 @@ async function main() {
       svc.dispose?.()
     }
 
+    // TeXCraft 原生视图可见性守卫：非 LaTeX 路由一律不可见；hide 无条件生效并阻止在途 open 结束后重新弹出。
+    {
+      const dir = path.join(tmp, 'overlay-guard')
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, 'main.tex'), '\\documentclass{article}\n')
+      let currentUrl = 'file:///app/index.html#/projects/7/chat'
+      const visibleCalls = []
+      let releaseLoad = null
+      const loadGate = new Promise(resolve => { releaseLoad = resolve })
+      const fakeWin = {
+        isDestroyed: () => false,
+        getContentSize: () => [1380, 868],
+        webContents: { getURL: () => currentUrl, send: () => {} }
+      }
+      const svc = new TexcraftService({
+        dataDir: path.join(tmp, 'data-overlay-guard'),
+        appRoot: path.resolve(__dirname, '..'),
+        getWindow: () => fakeWin,
+        getMainWindow: () => fakeWin
+      })
+      svc.startServer = async () => 'http://127.0.0.1:0'
+      svc.ensureDiskWatch = () => {}
+      svc.ensureReviewWatch = () => {}
+      svc.script = async () => null
+      svc.refreshReviewUiQuiet = async () => {}
+      const view = {
+        setBounds: () => {},
+        setVisible: value => { visibleCalls.push(Boolean(value)) }
+      }
+      svc.entry = {
+        view, current: { bongProjectId: 7, root: dir }, visible: true, loaded: true,
+        bounds: { x: 57, y: 0, width: 1323, height: 868 }, layout: 'split'
+      }
+      svc.syncVisibility(svc.entry)
+      assert.equal(visibleCalls.at(-1), false, 'non-latex route must keep native TeXCraft view hidden')
+
+      currentUrl = 'file:///app/index.html#/projects/7/latex?file=main.tex'
+      svc.syncVisibility(svc.entry)
+      assert.equal(visibleCalls.at(-1), true, 'matching project latex route allows native view')
+
+      currentUrl = 'file:///app/index.html#/projects/8/latex'
+      svc.show({ projectId: 7 })
+      assert.equal(visibleCalls.at(-1), false, 'project 7 editor must not show while route is on project 8')
+
+      svc.hide({ projectId: 999 })
+      assert.equal(svc.entry.visible, false, 'hide with mismatched projectId still hides shared native view')
+      assert.equal(visibleCalls.at(-1), false)
+
+      // 在途 open（loadURL 未完成）期间用户切走触发 hide：open 完成后也不得重新 activate。
+      svc.entry.visible = false
+      svc.entry.loaded = false
+      svc.entry.current = null
+      svc.entry.contents = {
+        isDestroyed: () => false,
+        isLoading: () => false,
+        loadURL: async () => { await loadGate; svc.entry.loaded = true },
+        executeJavaScript: async () => null,
+        send: () => {}
+      }
+      const pendingOpen = svc.open({ projectId: 7, sourceRoot: dir, file: '', bounds: { x: 57, y: 0, width: 1323, height: 868 } })
+      await new Promise(resolve => setTimeout(resolve, 20))
+      svc.hide()
+      currentUrl = 'file:///app/index.html#/projects/7/chat'
+      releaseLoad()
+      await pendingOpen
+      assert.equal(svc.entry.visible, false, 'open finishing after hide must not re-activate native view')
+      assert.equal(visibleCalls.at(-1), false)
+      svc.dispose?.()
+    }
+
     // walkProject：广度优先 + 预算限制（根目录优先、边遍历边限量）+ 过滤 TeXCraft ProjectPath 不接受的路径（含 ':'）。
     const bigDir = path.join(tmp, 'big-tree')
     fs.mkdirSync(path.join(bigDir, 'sub'), { recursive: true })

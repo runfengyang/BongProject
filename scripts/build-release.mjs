@@ -54,6 +54,6 @@ try {
   fs.rmSync(staging, { recursive: true, force: true })
 }
 
-// 工作区 dist/ 恢复为个人版前端，避免随后手动打个人包时误带公开版（无 BongMaster）渲染层
+// 工作区 dist/ 恢复为个人版前端（公开版构建注入了 VITE_BONGPROJECT_OPENCODE_ONLY=1）
 run('npm', ['run', 'build:vite'])
 console.log(`[build-release] done (variant=${argVariant})`)

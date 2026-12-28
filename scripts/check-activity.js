@@ -34,39 +34,24 @@ const localTasks = new LocalTaskService(database.db, tmp)
 const localTask = localTasks.create(project.id, { title: '本地任务', is_completed: true })
 database.db.prepare('UPDATE project_tasks SET updated_at = ? WHERE id = ?').run(`${dayOne} 12:00:00`, localTask.id)
 
+// 活动统计只读本地库，绝不访问 BongMaster 数据库。
 const bongmaster = {
-  listProjectTasks: () => [
-    { is_completed: true, completed_at: `${dayOne}T09:00:00`, updated_at: '' },
-    { is_completed: true, completed_at: `${dayTwo}T09:00:00`, updated_at: '' }
-  ],
-  listFormalTasks: () => []
+  listProjectTasks: () => { throw new Error('activity must not read BongMaster') },
+  listFormalTasks: () => { throw new Error('activity must not read BongMaster') }
 }
-
 const activity = new ActivityService(database, bongmaster)
 const result = activity.projectActivity(project.id, 30)
 assert.equal(result.partial, false)
 assert.equal(result.totals.files, 1)
 assert.equal(result.totals.chats, 1)
-assert.equal(result.totals.tasks, 3)
-assert.equal(result.totals.count, 5)
+assert.equal(result.totals.tasks, 1)
+assert.equal(result.totals.count, 3)
 const first = result.data.find(row => row.date === dayOne)
 assert.ok(first)
 assert.equal(first.files, 1)
 assert.equal(first.chats, 1)
-assert.equal(first.tasks, 2)
-assert.equal(first.count, 4)
-const second = result.data.find(row => row.date === dayTwo)
-assert.ok(second)
-assert.equal(second.tasks, 1)
-
-const partial = new ActivityService(database, {
-  listProjectTasks: () => { throw new Error('offline') },
-  listFormalTasks: () => { throw new Error('offline') }
-}).projectActivity(project.id, 30)
-assert.equal(partial.partial, true)
-assert.equal(partial.totals.files, 1)
-assert.equal(partial.totals.chats, 1)
-assert.equal(partial.totals.tasks, 1)
+assert.equal(first.tasks, 1)
+assert.equal(first.count, 3)
 
 // 本地提醒与日程回退（无 BongMaster / release 模式使用）：与本地任务表隔离、不混入任务统计。
 const reminder = localTasks.create(project.id, { title: '本地提醒', list_id: 1, date: dayOne, is_completed: true })
@@ -81,7 +66,7 @@ assert.equal(localTasks.get(project.id, reminder.id).subtasks.length, 1, 'remind
 localTasks.setCompleted(project.id, reminder.id, true)
 localTasks.update(project.id, reminder.id, { is_flagged: true, priority: '高' })
 assert.equal(localTasks.get(project.id, reminder.id).task.priority, '高')
-assert.equal(activity.projectActivity(project.id, 30).totals.tasks, 3, 'completed local reminder is not counted as a completed task')
+assert.equal(activity.projectActivity(project.id, 30).totals.tasks, 1, 'completed local reminder is not counted as a completed task')
 
 const ev = localTasks.createEvent(project.id, { title: '组会', start_date: dayOne, end_date: dayOne, all_day: true })
 assert.equal(ev.source, 'calendar')

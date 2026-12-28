@@ -184,3 +184,9 @@ Its Python runtime dependencies keep their own licenses.
 
 Upstream project: https://github.com/Abomination81/magic-scraper
 License: MIT
+
+## Planner & Habit modules (migrated from BongMaster, MIT) — additional runtime packages
+- `date-fns` (MIT) — date arithmetic/formatting for calendar, reminders and habits.
+- `vuedraggable` (MIT) and `sortablejs` (MIT) — drag-and-drop lists/boards/habit sorting.
+- `tyme4ts` (MIT) — lunar calendar / solar terms / almanac helpers.
+- `@fortawesome/fontawesome-free` (CC BY 4.0 icons / MIT code, Font Awesome 6.4.0) — locally bundled line icons (`fas`/`far`) replacing BongMaster's CDN stylesheet.

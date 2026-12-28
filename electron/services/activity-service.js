@@ -73,21 +73,7 @@ class ActivityService {
     `).all(project.id)
     for (const task of localTasks) add(task.updated_at, 'tasks')
 
-    let partial = false
-    if (project.bongmaster_id) {
-      try {
-        const bmTasks = [
-          ...this.bongmaster.listProjectTasks(project),
-          ...this.bongmaster.listFormalTasks(project)
-        ]
-        for (const task of bmTasks) {
-          if (!task.is_completed) continue
-          add(task.completed_at || task.updated_at, 'tasks')
-        }
-      } catch {
-        partial = true
-      }
-    }
+    const partial = false
 
     const data = [...rows.values()].sort((a, b) => a.date.localeCompare(b.date))
     const totals = data.reduce((sum, row) => ({

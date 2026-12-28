@@ -1131,7 +1131,9 @@ async function restartKernel() {
               </div>
               <div v-for="item in learningInfo.learned" :key="item.dir" class="bp-oc-cred-row">
                 <span :title="item.description">{{ item.name }}<small v-if="item.description"> · {{ item.description }}</small><small v-if="item.findings?.length" class="bp-oc-learning-warn" :title="item.findings.map(finding => finding.message).join('\n')"> · 可改进 {{ item.findings.length }}</small></span>
-                <button type="button" class="bm-btn" :disabled="learningBusy" @click="removeLearnedSkill(item.dir)">删除</button>
+                <button type="button" class="bp-oc-icon-x" title="删除" :aria-label="`删除 ${item.name}`" :disabled="learningBusy" @click="removeLearnedSkill(item.dir)">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+                </button>
               </div>
             </div>
             <p v-else-if="learningInfo" class="bp-kimi-settings-note">还没有学到新技能，持续使用后会自动出现在这里。</p>
@@ -1187,6 +1189,9 @@ async function restartKernel() {
 .bp-oc-divider { display: flex; align-items: center; gap: 8px; color: var(--bm-text-muted); font-size: 10.5px; }
 .bp-oc-divider::before, .bp-oc-divider::after { content: ''; height: 1px; flex: 1; background: var(--bm-border-subtle); }
 .bp-oc-cred-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+.bp-oc-icon-x { width: 24px; height: 24px; flex: none; display: inline-grid; place-items: center; padding: 0; margin: 0; border: 0; border-radius: 999px; background: transparent; color: var(--bm-text-muted); cursor: pointer; transition: background 140ms ease, color 140ms ease; }
+.bp-oc-icon-x:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-accent-red); }
+.bp-oc-icon-x:disabled { opacity: .4; cursor: default; }
 .bp-oc-cred-row small { color: var(--bm-text-muted); font-weight: 400; }
 .bp-oc-learning-toggle { display: inline-flex; align-items: center; gap: 8px; color: var(--bm-text-secondary); font-size: 11.5px; cursor: pointer; }
 .bp-oc-learning-toggle input { width: 14px; height: 14px; margin: 0; accent-color: var(--bm-accent-blue); }

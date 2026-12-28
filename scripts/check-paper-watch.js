@@ -79,6 +79,10 @@ function call(cmd, args = {}) {
   assert.match(emptyBatch.error, /没有指定期刊/)
   const unknown = await call('does_not_exist')
   assert.match(unknown.error, /未知命令/)
+  // Renderer guard: Electron does not support window.prompt (throws synchronously), so 忽略 must use inline Modal + confirmReject.
+  const reviewVue = fs.readFileSync(path.join(__dirname, '..', 'src', 'paper-watch', 'views', 'ReviewView.vue'), 'utf8')
+  assert.ok(!reviewVue.includes('window.prompt('), 'ReviewView must not call window.prompt (unsupported in Electron)')
+  assert.ok(reviewVue.includes('confirmReject') && reviewVue.includes('api.rejectCandidate'), 'ReviewView ignore uses Modal + confirmReject -> api.rejectCandidate')
   console.log('paper watch check passed')
 })().catch(error => {
   console.error(error)

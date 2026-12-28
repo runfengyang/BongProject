@@ -2,6 +2,7 @@
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { openInLatex } from '../utils/latex-file.mjs'
+import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
 import { dateTime, errorMessage } from '../stores/project-store'
 import { useWorkbenchStore } from '../stores/workbench-store'
 import { useUndoStore } from '../stores/undo-store'
@@ -30,22 +31,79 @@ const COLUMN_DEFS = [
   { key: 'journal', label: '期刊 / 出版方', min: 0.10 },
   { key: 'updated', label: '最新更新', min: 0.08 }
 ]
+const COLUMN_KEYS = COLUMN_DEFS.map(column => column.key)
 const DEFAULT_COLUMN_WIDTHS = { title: 0.38, authors: 0.20, year: 0.08, journal: 0.17, updated: 0.17 }
-const COLUMN_WIDTH_KEY = 'bongproject-literature-columns-v1'
-function loadColumnWidths() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(COLUMN_WIDTH_KEY) || 'null')
-    if (!saved || typeof saved !== 'object') return { ...DEFAULT_COLUMN_WIDTHS }
-    const entries = COLUMN_DEFS.map(column => [column.key, Number(saved[column.key])])
-    if (entries.some(([, value]) => !Number.isFinite(value) || value <= 0)) return { ...DEFAULT_COLUMN_WIDTHS }
-    const sum = entries.reduce((total, [, value]) => total + value, 0)
-    return Object.fromEntries(entries.map(([key, value]) => [key, value / sum]))
-  } catch {
-    return { ...DEFAULT_COLUMN_WIDTHS }
+const LEGACY_COLUMN_WIDTH_KEY = 'bongproject-literature-columns-v1'
+const columnStorageKey = projectId => `bongproject:literature-columns:${projectId}`
+function normalizeColumnWidths(raw) {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_COLUMN_WIDTHS }
+  const entries = COLUMN_DEFS.map(column => [column.key, Number(raw[column.key])])
+  if (entries.some(([, value]) => !Number.isFinite(value) || value <= 0)) return { ...DEFAULT_COLUMN_WIDTHS }
+  const sum = entries.reduce((total, [, value]) => total + value, 0)
+  return Object.fromEntries(entries.map(([key, value]) => [key, value / sum]))
+}
+function normalizeColumnOrder(raw) {
+  const valid = Array.isArray(raw) ? [...new Set(raw.filter(key => COLUMN_KEYS.includes(key)))] : []
+  for (const key of COLUMN_KEYS) if (!valid.includes(key)) valid.push(key)
+  return valid
+}
+function loadColumnConfig(projectId) {
+  let saved = null
+  try { saved = JSON.parse(localStorage.getItem(columnStorageKey(projectId)) || 'null') } catch { saved = null }
+  let legacyWidths = null
+  if (!saved?.widths) {
+    try { legacyWidths = JSON.parse(localStorage.getItem(LEGACY_COLUMN_WIDTH_KEY) || 'null') } catch { legacyWidths = null }
+  }
+  return {
+    order: normalizeColumnOrder(saved?.order),
+    widths: normalizeColumnWidths(saved?.widths || legacyWidths)
   }
 }
-const columnWidths = ref(loadColumnWidths())
-const columnTemplate = computed(() => COLUMN_DEFS.map(column => `minmax(0, ${(columnWidths.value[column.key] * 100).toFixed(3)}fr)`).join(' '))
+const initialColumnConfig = loadColumnConfig(props.projectId)
+const columnOrder = ref(initialColumnConfig.order)
+const columnWidths = ref(initialColumnConfig.widths)
+const headRowEl = ref(null)
+let columnDrag = null
+const columnTemplate = computed(() => columnOrder.value.map(key => `minmax(0, ${(columnWidths.value[key] * 100).toFixed(3)}fr)`).join(' '))
+function columnDef(key) {
+  return COLUMN_DEFS.find(column => column.key === key) || null
+}
+function applyColumnConfig(projectId) {
+  const config = loadColumnConfig(projectId)
+  columnOrder.value = config.order
+  columnWidths.value = config.widths
+}
+function saveColumnConfig() {
+  try {
+    localStorage.setItem(columnStorageKey(props.projectId), JSON.stringify({ order: columnOrder.value, widths: columnWidths.value }))
+  } catch { /* 本地存储不可用时仅保留本次布局 */ }
+}
+// 列宽不同，按各列实际宽度 + 列间距推算重排后的位置（工作台标签等宽，直接按槽位平移即可）。
+function columnLayoutPositions(slots, index, ins) {
+  const gap = slots.length > 1 ? Math.max(0, slots[1].left - slots[0].left - slots[0].width) : 0
+  const order = slots.map((_, i) => i).filter(i => i !== index)
+  order.splice(Math.max(0, Math.min(order.length, ins)), 0, index)
+  const positions = new Map()
+  let x = slots[0].left
+  for (const i of order) {
+    positions.set(i, x)
+    x += slots[i].width + gap
+  }
+  return positions
+}
+function columnShiftTargets(slots, index, ins) {
+  const positions = columnLayoutPositions(slots, index, ins)
+  return slots.map((slot, i) => i === index ? 0 : (positions.get(i) ?? slot.left) - slot.left)
+}
+function columnSettleSlot(slots, index, ins) {
+  const positions = columnLayoutPositions(slots, index, ins)
+  return { left: positions.get(index) ?? slots[index].left, top: slots[index].top }
+}
+function reorderLiteratureColumns(keys) {
+  columnOrder.value = normalizeColumnOrder(keys)
+  saveColumnConfig()
+  return nextTick()
+}
 const sortKey = ref('title')
 const sortDir = ref('asc')
 const selectedId = ref(null)
@@ -73,6 +131,9 @@ const collectionError = ref('')
 const detailError = ref('')
 const pdfTools = ref(null)
 const pdfTarget = ref(null)
+const renamingAttachment = ref('')
+const renameAttachmentDraft = ref('')
+const renameAttachmentBusy = ref(false)
 let noticeTimer = null
 let loadSeq = 0
 let lastSignature = ''
@@ -83,7 +144,7 @@ let viewActive = true
 
 function listSignature(nextCollections, nextItems) {
   const collectionsPart = nextCollections.map(collection => [collection.id, collection.name, collection.item_count].join('\u0001')).join('\u0002')
-  const itemsPart = nextItems.map(item => [item.id, item.title, item.authors, item.year, item.journal, item.doi, item.url, item.updated_at, item.abstract, item.notes, item.tags, item.attachment_name, (item.collection_ids || []).join(',')].join('\u0001')).join('\u0002')
+  const itemsPart = nextItems.map(item => [item.id, item.title, item.authors, item.year, item.journal, item.doi, item.url, item.updated_at, item.abstract, item.notes, item.tags, item.attachment_name, (item.attachments || []).map(attachment => `${attachment.id || ''}:${attachment.name || ''}`).join(';'), (item.collection_ids || []).join(',')].join('\u0001')).join('\u0002')
   return `${collectionsPart}\u0003${itemsPart}`
 }
 
@@ -156,7 +217,7 @@ function toggleAttachmentFilter(kind) {
   attachmentFilter.value = attachmentFilter.value === target ? '' : target
 }
 function sortBy(key) {
-  if (!COLUMN_DEFS.some(column => column.key === key)) return
+  if (!columnDef(key)) return
   if (sortKey.value === key) {
     sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
     return
@@ -167,15 +228,17 @@ function sortBy(key) {
 function startColumnResize(key, event) {
   const table = event.currentTarget?.closest?.('.bp-lit-headrow, table')
   if (!table) return
-  const index = COLUMN_DEFS.findIndex(column => column.key === key)
-  const neighbor = COLUMN_DEFS[index + 1] || COLUMN_DEFS[index - 1]
+  const order = columnOrder.value
+  const index = order.indexOf(key)
+  const neighborKey = order[index + 1] || order[index - 1]
+  const neighbor = columnDef(neighborKey)
   if (!neighbor) return
   const startX = event.clientX
   const tableWidth = table.getBoundingClientRect().width
   if (!tableWidth) return
   const start = { ...columnWidths.value }
   const total = start[key] + start[neighbor.key]
-  const min = COLUMN_DEFS.find(column => column.key === key)?.min || 0.05
+  const min = columnDef(key)?.min || 0.05
   const neighborMin = neighbor.min || 0.05
   const previousUserSelect = document.body.style.userSelect
   document.body.style.userSelect = 'none'
@@ -438,12 +501,55 @@ function menuAttachmentAction(action) {
   } else if (action === 'clone') {
     selectedId.value = item.id
     openInCloneWorkbench(item, attachment)
+  } else if (action === 'rename') {
+    startAttachmentRename(item, attachment)
   } else if (action === 'pdf') {
     openPdfAttachmentFor(item, attachment)
   } else if (action === 'remove') {
     detachAttachmentFor(item, attachment)
   }
-}async function openAttachmentFor(item, attachment = null) {
+}
+function attachmentKey(item, attachment) {
+  return `${item?.id ?? ''}:${attachment?.id || attachment?.path || ''}`
+}
+function isRenamingAttachment(item, attachment) {
+  return Boolean(renamingAttachment.value) && renamingAttachment.value === attachmentKey(item, attachment)
+}
+function startAttachmentRename(item, attachment) {
+  if (!item || !attachment || renameAttachmentBusy.value) return
+  renamingAttachment.value = attachmentKey(item, attachment)
+  renameAttachmentDraft.value = attachment.name || ''
+  nextTick(() => {
+    const input = document.querySelector('.bp-lit-rename-input')
+    input?.focus()
+    input?.select()
+  })
+}
+function cancelAttachmentRename() {
+  if (renameAttachmentBusy.value) return
+  renamingAttachment.value = ''
+  renameAttachmentDraft.value = ''
+}
+async function commitAttachmentRename(item, attachment) {
+  if (renameAttachmentBusy.value || !isRenamingAttachment(item, attachment)) return
+  const name = renameAttachmentDraft.value.trim()
+  if (!name || name === attachment.name) return cancelAttachmentRename()
+  renameAttachmentBusy.value = true
+  detailError.value = ''
+  try {
+    await api.renameLiteratureAttachment(props.projectId, item.id, attachment.id || 0, name)
+    renamingAttachment.value = ''
+    renameAttachmentDraft.value = ''
+    await load({ silent: true })
+    flash('已重命名附件。')
+  } catch (failure) {
+    detailError.value = errorMessage(failure)
+    flash(errorMessage(failure))
+  } finally {
+    renameAttachmentBusy.value = false
+  }
+}
+async function openAttachmentFor(item, attachment = null) {
   detailError.value = ''
   try {
     await api.openLiteratureAttachment(props.projectId, item.id, 'open', attachment?.id || 0)
@@ -1216,10 +1322,19 @@ watch(tagCounts, list => {
   if (activeTag.value && !list.some(tag => tag.name === activeTag.value)) activeTag.value = ''
 })
 watch(selectedId, () => { detailError.value = ''; detailMoreOpen.value = false })
-watch(columnWidths, value => {
-  try { localStorage.setItem(COLUMN_WIDTH_KEY, JSON.stringify(value)) } catch { /* 本地存储不可用时仅保留本次布局 */ }
-}, { deep: true })
-watch(() => props.projectId, () => { resetState(); load() })
+watch([columnOrder, columnWidths], saveColumnConfig, { deep: true })
+watch(headRowEl, el => {
+  columnDrag?.destroy()
+  columnDrag = el ? createFloatingTabDrag(el, {
+    itemSelector: '.bp-lit-hcell',
+    ignoreSelector: '.bp-lit-col-resize',
+    accent: '#2e6e8e',
+    getShiftTargets: columnShiftTargets,
+    getSettleSlot: columnSettleSlot,
+    onReorder: reorderLiteratureColumns
+  }) : null
+})
+watch(() => props.projectId, () => { resetState(); applyColumnConfig(props.projectId); load() })
 onMounted(() => {
   load()
   unsubscribeLive = api.onProjectDbChange?.(scheduleLiveReload) || null
@@ -1241,6 +1356,8 @@ onDeactivated(() => {
 onBeforeUnmount(() => {
   loadSeq += 1
   viewActive = false
+  columnDrag?.destroy()
+  columnDrag = null
   unsubscribeLive?.()
   unsubscribeLiveChange?.()
   unsubscribeLiveChange = null
@@ -1338,35 +1455,40 @@ onBeforeUnmount(() => {
         <button type="button" class="bp-lit-filter-clear" @click="clearFilters">清除筛选</button>
       </div>
       <div v-if="filtered.length" class="bp-lit-list-body" :style="{ '--lit-cols': columnTemplate }" tabindex="0" role="region" aria-labelledby="lit-list-title">
-        <div class="bp-lit-headrow">
-          <div v-for="column in COLUMN_DEFS" :key="column.key" class="bp-lit-hcell" :class="[`bp-lit-col-${column.key}`, { 'is-sorted': sortKey === column.key }]">
-            <button type="button" class="bp-lit-hcell-btn" :aria-sort="sortKey === column.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'" @click="sortBy(column.key)">
-              {{ column.label }}
-              <span v-if="sortKey === column.key" class="bp-lit-sort-mark" aria-hidden="true">{{ sortDir === 'asc' ? '▲' : '▼' }}</span>
+        <div ref="headRowEl" class="bp-lit-headrow">
+          <div v-for="key in columnOrder" :key="key" class="bp-lit-hcell" :class="[`bp-lit-col-${key}`, { 'is-sorted': sortKey === key }]" :data-drag-key="key">
+            <button type="button" class="bp-lit-hcell-btn" :title="`点击排序；拖拽表头调整列顺序`" :aria-sort="sortKey === key ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none'" @click="sortBy(key)">
+              {{ columnDef(key)?.label || key }}
+              <span v-if="sortKey === key" class="bp-lit-sort-mark" aria-hidden="true">{{ sortDir === 'asc' ? '▲' : '▼' }}</span>
             </button>
-            <span class="bp-lit-col-resize" role="separator" aria-orientation="vertical" title="拖动调整列宽" @pointerdown.stop.prevent="startColumnResize(column.key, $event)" @click.stop></span>
+            <span class="bp-lit-col-resize" role="separator" aria-orientation="vertical" title="拖动调整列宽" @pointerdown.stop.prevent="startColumnResize(key, $event)" @click.stop></span>
           </div>
         </div>
         <div class="bp-lit-rows">
           <div v-for="(item, index) in filtered" :key="item.id" class="bp-lit-lgroup" :style="{ '--i': index }">
             <div class="bp-lit-lrow" :class="{ selected: selectedId === item.id, 'multi-selected': selectedIds.has(item.id), 'drag-target': dragTargetId === item.id, 'is-dragging': litDragIds.includes(item.id) }" draggable="true" tabindex="0" @click="onItemClick($event, item)" @keydown.enter="onItemClick($event, item)" @contextmenu.prevent="openItemMenu($event, item)" @dragstart="onLiteratureDragStart($event, item)" @dragend="onLiteratureDragEnd" @dragover.stop="onRowDragOver($event, item)" @dragleave="onRowDragLeave($event, item)" @drop.stop.prevent="onRowDrop($event, item)">
-              <div class="bp-lit-lc bp-lit-lc-title">
-                <button v-if="attachmentsOf(item).length" type="button" class="bp-lit-chev" :class="{ open: isExpanded(item.id) }" :aria-expanded="isExpanded(item.id)" :aria-label="isExpanded(item.id) ? '折叠附件' : '展开附件'" @click.stop="toggleExpanded(item)">
-                  <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
-                </button>
-                <span v-else class="bp-lit-chev is-ghost" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
-                </span>
-                <span class="bp-lit-title" :title="item.title">{{ item.title }}</span>
-              </div>
-              <div class="bp-lit-lc bp-lit-lc-authors" :title="item.authors || '—'">{{ item.authors || '—' }}</div>
-              <div class="bp-lit-lc bp-lit-lc-year bp-mono">{{ item.year || '—' }}</div>
-              <div class="bp-lit-lc bp-lit-lc-journal" :title="item.journal || '—'">{{ item.journal || '—' }}</div>
-              <div class="bp-lit-lc bp-lit-lc-updated bp-mono">{{ updatedDate(item.updated_at) }}</div>
+              <template v-for="key in columnOrder" :key="key">
+                <div v-if="key === 'title'" class="bp-lit-lc bp-lit-lc-title">
+                  <button v-if="attachmentsOf(item).length" type="button" class="bp-lit-chev" :class="{ open: isExpanded(item.id) }" :aria-expanded="isExpanded(item.id)" :aria-label="isExpanded(item.id) ? '折叠附件' : '展开附件'" @click.stop="toggleExpanded(item)">
+                    <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                  </button>
+                  <span v-else class="bp-lit-chev is-ghost" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+                  </span>
+                  <span class="bp-lit-title" :title="item.title">{{ item.title }}</span>
+                </div>
+                <div v-else-if="key === 'authors'" class="bp-lit-lc bp-lit-lc-authors" :title="item.authors || '—'">{{ item.authors || '—' }}</div>
+                <div v-else-if="key === 'year'" class="bp-lit-lc bp-lit-lc-year bp-mono">{{ item.year || '—' }}</div>
+                <div v-else-if="key === 'journal'" class="bp-lit-lc bp-lit-lc-journal" :title="item.journal || '—'">{{ item.journal || '—' }}</div>
+                <div v-else-if="key === 'updated'" class="bp-lit-lc bp-lit-lc-updated bp-mono">{{ updatedDate(item.updated_at) }}</div>
+              </template>
             </div>
             <div v-if="isExpanded(item.id)" class="bp-lit-lattach">
               <div class="bp-lit-attach-strip">
-                <button v-for="attachment in attachmentsOf(item)" :key="attachment.id || attachment.path" type="button" class="bp-lit-attach-file" :title="`打开 ${attachment.name}`" @click.stop="openAttachmentFor(item, attachment)" @contextmenu.prevent.stop="openAttachmentMenu($event, item, attachment)">{{ attachment.name }}</button>
+                <template v-for="attachment in attachmentsOf(item)" :key="attachment.id || attachment.path">
+                  <input v-if="isRenamingAttachment(item, attachment)" v-model="renameAttachmentDraft" class="bp-finder-rename-input bp-lit-rename-input" maxlength="255" :disabled="renameAttachmentBusy" :aria-label="`重命名附件 ${attachment.name}`" @click.stop @keydown.enter.prevent="commitAttachmentRename(item, attachment)" @keydown.esc.prevent.stop="cancelAttachmentRename" @blur="commitAttachmentRename(item, attachment)">
+                  <button v-else type="button" class="bp-lit-attach-file" :title="`打开 ${attachment.name}`" @click.stop="openAttachmentFor(item, attachment)" @contextmenu.prevent.stop="openAttachmentMenu($event, item, attachment)">{{ attachment.name }}</button>
+                </template>
               </div>
             </div>
           </div>
@@ -1425,7 +1547,8 @@ onBeforeUnmount(() => {
               <h3>附件</h3>
               <template v-if="attachmentsOf(selected).length">
                 <div v-for="attachment in attachmentsOf(selected)" :key="attachment.id || attachment.path" class="bp-lit-filecard" @contextmenu.prevent.stop="openAttachmentMenu($event, selected, attachment)">
-                  <span class="bp-lit-file-name" :title="attachment.name">{{ attachment.name }}</span>
+                  <input v-if="isRenamingAttachment(selected, attachment)" v-model="renameAttachmentDraft" class="bp-finder-rename-input bp-lit-rename-input" maxlength="255" :disabled="renameAttachmentBusy" :aria-label="`重命名附件 ${attachment.name}`" @click.stop @keydown.enter.prevent="commitAttachmentRename(selected, attachment)" @keydown.esc.prevent.stop="cancelAttachmentRename" @blur="commitAttachmentRename(selected, attachment)">
+                  <span v-else class="bp-lit-file-name" :title="attachment.name">{{ attachment.name }}</span>
                 </div>
                 <div class="bp-lit-attach-actions">
                   <button type="button" class="bp-lit-btn is-primary" :disabled="!!busy" @click="openInWorkbench()">工作台</button>
@@ -1521,6 +1644,7 @@ onBeforeUnmount(() => {
       <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('workbench')">在工作台打开</button>
       <button v-if="attachmentExtension(menu.attachment.name).toLowerCase() === 'pdf'" type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('clone')">在分身中打开</button>
       <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('preview')">快速预览</button>
+      <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('rename')">重命名…</button>
       <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('reveal')">在 Finder 显示</button>
       <button v-if="attachmentExtension(menu.attachment.name).toLowerCase() === 'pdf'" type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('pdf')">PDF 工具</button>
       <div class="bp-overview-menu-divider"></div>

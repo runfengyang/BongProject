@@ -217,12 +217,12 @@
           <div v-if="loading" class="empty-content"><p>正在读取便签…</p></div>
           <div v-else-if="!status.available" class="empty-content">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h12v16H6z"/><path d="M9 8h6M9 12h6M9 16h4"/></svg></i>
-            <p>没有找到 BongMaster 数据库</p>
+            <p>便签暂时不可用</p>
             <span>{{ status.error }}</span>
           </div>
           <div v-else-if="!status.linked && !status.local" class="empty-content">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h12v16H6z"/><path d="M9 8h6M9 12h6M9 16h4"/></svg></i>
-            <p>这个项目还没有关联 BongMaster 项目</p>
+            <p>便签暂时不可用</p>
           </div>
           <div v-else class="empty-content">
             <i class="np-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4h12v16H6z"/><path d="M9 8h6M9 12h6M9 16h4"/></svg></i>
@@ -419,7 +419,7 @@
             <button type="button" class="note-notice-close" aria-label="关闭提示" @click="notice = ''">×</button>
           </p>
           <div v-if="conflict" class="note-conflict" role="alert">
-            <span>{{ status.local ? '这条便签已被其他窗口修改。' : 'BongMaster 里的这条便签已被修改。' }}</span>
+            <span>这条便签已被其他窗口修改。</span>
             <button type="button" class="note-btn" @click="loadRemote">载入新版</button>
             <button type="button" class="note-btn is-primary" @click="overwriteRemote">用我的覆盖</button>
           </div>
@@ -774,8 +774,8 @@ let listResizeObserver = null
 
 const canUseNotes = computed(() => status.value.available && (status.value.local || status.value.linked))
 const sidebarStatusText = computed(() => {
-  if (!status.value.available) return status.value.error || '未找到 BongMaster 数据库'
-  if (!status.value.linked && !status.value.local) return '项目未关联 BongMaster'
+  if (!status.value.available) return status.value.error || '便签暂时不可用'
+  if (!status.value.linked && !status.value.local) return '便签暂时不可用'
   return ''
 })
 const allCategories = computed(() => {
@@ -818,8 +818,8 @@ const filteredNotes = computed(() => {
 })
 
 const sidebarEmptyText = computed(() => {
-  if (!status.value.available) return '没有找到 BongMaster 数据库'
-  if (!status.value.linked && !status.value.local) return '这个项目还没有关联 BongMaster 项目'
+  if (!status.value.available) return '便签暂时不可用'
+  if (!status.value.linked && !status.value.local) return '便签暂时不可用'
   if (searchQuery.value) return '没有找到匹配的便签'
   return noteArchiveMode.value === 'archived' ? '归档箱是空的' : '还没有便签'
 })

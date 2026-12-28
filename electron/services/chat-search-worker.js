@@ -19,17 +19,22 @@ parentPort.on('message', message => {
   try {
     const projectId = Number(message.projectId)
     const needle = String(message.query || '').toLowerCase()
-    if (!Number.isSafeInteger(projectId) || projectId <= 0 || !needle) {
+    if (!Number.isSafeInteger(projectId) || projectId < 0 || !needle) {
       parentPort.postMessage({ id, ok: true, result: { sessionIds: [] } })
       return
     }
     // 消息正文搜索是同步全表 LIKE（大项目 100ms–500ms）：在 worker 里跑，主进程只负责标题匹配。
+    // projectId = 0 表示全局模式：搜索所有项目及大总管会话。
+    const scopeSql = projectId > 0 ? 'cs.project_id = ? AND COALESCE(cs.is_hub, 0) = 0' : 'cs.is_hub = 1'
+    const params = projectId > 0
+      ? [projectId, CHAT_PARSER_VERSION, needle, MAX_SESSION_IDS]
+      : [CHAT_PARSER_VERSION, needle, MAX_SESSION_IDS]
     const rows = connection().prepare(`
       SELECT DISTINCT m.session_id AS id FROM chat_messages m JOIN chat_sessions cs ON cs.id = m.session_id
-      WHERE cs.project_id = ? AND cs.parser_version = ? AND m.role IN ('user', 'assistant')
+      WHERE ${scopeSql} AND cs.parser_version = ? AND m.role IN ('user', 'assistant')
         AND instr(lower(m.content), ?) > 0
       LIMIT ?
-    `).all(projectId, CHAT_PARSER_VERSION, needle, MAX_SESSION_IDS)
+    `).all(...params)
     parentPort.postMessage({ id, ok: true, result: { sessionIds: rows.map(row => row.id) } })
   } catch (error) {
     parentPort.postMessage({ id, ok: false, error: String(error?.message || error) })

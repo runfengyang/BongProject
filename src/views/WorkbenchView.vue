@@ -95,7 +95,7 @@ const settingsOpen = ref(false)
 const browserSettings = ref(null)
 const chromeState = ref({ profile: '', bookmarks: [], tree: [], settingsManaged: false, importedAt: 0, syncedAt: 0 })
 const savingLiterature = ref(false)
-const savePopover = ref({ open: false, loading: false, error: '', meta: null, hasPdf: false, collections: [], collectionId: '', attachPdf: true, saving: false, key: '' })
+const savePopover = ref({ open: false, loading: false, error: '', meta: null, hasPdf: false, collections: [], collectionId: '', attachPdf: true, saving: false, key: '', mode: 'web', ref: null })
 const toast = ref('')
 function clearChromeHideTimer() {
   if (chromeHideTimer) { clearTimeout(chromeHideTimer); chromeHideTimer = null }
@@ -161,6 +161,17 @@ const activeBookmarked = computed(() => Boolean(activeFile.value && bookmarks.va
 const addressDropVisible = computed(() => addressDropOpen.value && Boolean(activeFile.value) && ['blank', 'web'].includes(activeFile.value.type) && addressSuggestions.value.length > 0)
 const browserPaused = computed(() => settingsOpen.value || themeMenuOpen.value || addressMenu.value.visible || addressDropVisible.value || bookmarksOpen.value || moreOpen.value || savePopover.value.open)
 const activeWebState = computed(() => activeFile.value?.type === 'web' ? (webStates.value[activeFile.value.key] || {}) : null)
+const activePdfFile = computed(() => {
+  const file = activeFile.value
+  if (!file || !['asset', 'local'].includes(file.type)) return null
+  return /\.pdf$/i.test(file.name || file.path || '') ? file : null
+})
+const canSaveToLiterature = computed(() => activeFile.value?.type === 'web' || Boolean(activePdfFile.value))
+function literaturePdfRef(file) {
+  if (!file) return null
+  if (file.type === 'asset') return { type: 'asset', assetId: file.assetId }
+  return { type: 'local', path: file.path }
+}
 const displayPath = computed(() => {
   if (!activeFile.value) return '从资产或文献打开文件'
   if (activeFile.value.type === 'blank') return '新标签页 · 打开文件或网页'
@@ -549,12 +560,16 @@ function closeSavePopover() {
 }
 async function openSavePopover() {
   const file = activeFile.value
-  if (!file || file.type !== 'web') return
+  if (!file || !canSaveToLiterature.value) return
   if (savePopover.value.open && savePopover.value.key === file.key) { closeSavePopover(); return }
-  savePopover.value = { open: true, loading: true, error: '', meta: null, hasPdf: false, collections: [], collectionId: '', attachPdf: true, saving: false, key: file.key }
+  const mode = file.type === 'web' ? 'web' : 'pdf'
+  const ref = mode === 'pdf' ? literaturePdfRef(file) : null
+  savePopover.value = { open: true, loading: true, error: '', meta: null, hasPdf: mode === 'pdf', collections: [], collectionId: '', attachPdf: true, saving: false, key: file.key, mode, ref }
   try {
     const [preview, collections] = await Promise.all([
-      window.electronAPI.browser.previewLiterature(props.projectId, file.key),
+      mode === 'web'
+        ? window.electronAPI.browser.previewLiterature(props.projectId, file.key)
+        : window.electronAPI.previewLiteraturePdfFile(props.projectId, ref),
       window.electronAPI.listLiteratureCollections(props.projectId).catch(() => [])
     ])
     if (!savePopover.value.open || savePopover.value.key !== file.key) return
@@ -562,9 +577,9 @@ async function openSavePopover() {
     savePopover.value.hasPdf = Boolean(preview?.hasPdf)
     savePopover.value.collections = Array.isArray(collections) ? collections : []
   } catch (failure) {
-    if (savePopover.value.open) savePopover.value.error = cleanError(failure)
+    if (savePopover.value.open && savePopover.value.key === file.key) savePopover.value.error = cleanError(failure)
   } finally {
-    if (savePopover.value.open) savePopover.value.loading = false
+    if (savePopover.value.open && savePopover.value.key === file.key) savePopover.value.loading = false
   }
 }
 async function confirmSavePopover() {
@@ -573,10 +588,15 @@ async function confirmSavePopover() {
   pop.saving = true
   pop.error = ''
   try {
-    const result = await window.electronAPI.browser.saveLiterature(props.projectId, pop.key, {
-      collectionId: pop.collectionId || undefined,
-      attachPdf: pop.attachPdf
-    })
+    const result = pop.mode === 'pdf'
+      ? await window.electronAPI.saveLiteraturePdfFile(props.projectId, pop.ref, {
+          collectionId: pop.collectionId || undefined,
+          attachPdf: true
+        })
+      : await window.electronAPI.browser.saveLiterature(props.projectId, pop.key, {
+          collectionId: pop.collectionId || undefined,
+          attachPdf: pop.attachPdf
+        })
     const title = result?.item?.title || pop.meta.title
     if (result?.duplicate) showToast(result.attached ? `文献库已有《${title}》，已补充 PDF` : `文献库已有《${title}》`)
     else showToast(`已存入文献库《${title}》${result?.attached ? '（含 PDF）' : ''}`)
@@ -1482,6 +1502,11 @@ function onWorkbenchKeydown(event) {
   if (!props.visible) return
   if (event.key === 'Escape') { closeTabMenu(); closeBookmarkMenu(); closeBarMenu(); closeFolderMenu(); closeBarFolder(); barOverflowOpen.value = false }
   if (handlePaneZoomShortcut(event)) return
+  if ((event.metaKey || event.ctrlKey) && event.shiftKey && String(event.key).toLowerCase() === 's' && activePdfFile.value) {
+    event.preventDefault()
+    openSavePopover()
+    return
+  }
   if (event.key !== 'F5' || event.altKey || event.ctrlKey || event.metaKey) return
   event.preventDefault()
   reloadActive()
@@ -1709,6 +1734,7 @@ watch(() => [activeFile.value?.key, activeFile.value?.url], () => {
   addressDraft.value = activeFile.value?.type === 'web' ? activeFile.value.url : ''
 }, { immediate: true })
 watch(() => [activeFile.value?.key, activeFile.value?.type], () => {
+  if (savePopover.value.open && savePopover.value.key !== activeFile.value?.key) closeSavePopover()
   bookmarksOpen.value = activeFile.value?.type === 'blank'
   barOverflowOpen.value = false
   closeBarMenu()
@@ -1789,7 +1815,7 @@ watch(activeFile, async file => {
         </div>
       </div>
       <div class="wb-chrome-actions">
-        <button v-if="activeFile?.type === 'web'" type="button" class="wb-chrome-icon" :disabled="savingLiterature" data-tip="保存到文献库（⌘⇧S）" aria-label="保存到文献库" @click="openSavePopover" data-save-literature><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6H2v14a2 2 0 0 0 2 2h14v-2H4V6Zm16-4H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm-1 9h-4v4h-2v-4H9V9h4V5h2v4h4v2Z"/></svg></button>
+        <button v-if="canSaveToLiterature" type="button" class="wb-chrome-icon" :disabled="savingLiterature" data-tip="保存到文献库（⌘⇧S）" aria-label="保存到文献库" @click="openSavePopover" data-save-literature><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6H2v14a2 2 0 0 0 2 2h14v-2H4V6Zm16-4H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm-1 9h-4v4h-2v-4H9V9h4V5h2v4h4v2Z"/></svg></button>
         <button type="button" class="wb-chrome-icon" data-tip="在 Finder 中显示" aria-label="在 Finder 中显示" :disabled="!activeFile || !['asset', 'literature', 'local', 'dir'].includes(activeFile.type)" @click="systemAction('reveal')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></button>
         <button type="button" class="wb-chrome-icon" :data-tip="activeFile?.type === 'web' ? '在 Google Chrome 中打开' : '用系统应用打开'" :aria-label="activeFile?.type === 'web' ? '在 Google Chrome 中打开' : '用系统应用打开'" :disabled="!activeFile || activeFile.type === 'blank'" @click="systemAction('open')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 4h6v6M20 4l-8 8M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg></button>
         <div class="wb-more-wrap">
@@ -1893,7 +1919,7 @@ watch(activeFile, async file => {
         <span>保存到文献库</span>
         <button type="button" aria-label="关闭" @click="closeSavePopover">×</button>
       </header>
-      <div v-if="savePopover.loading" class="wb-save-loading">正在读取页面信息…</div>
+      <div v-if="savePopover.loading" class="wb-save-loading">{{ savePopover.mode === 'pdf' ? '正在读取 PDF 信息…' : '正在读取页面信息…' }}</div>
       <div v-else-if="savePopover.error" class="wb-save-error">{{ savePopover.error }}</div>
       <template v-else-if="savePopover.meta">
         <div class="wb-save-preview">
@@ -1913,7 +1939,7 @@ watch(activeFile, async file => {
             <option v-for="collection in savePopover.collections" :key="collection.id" :value="String(collection.id)">{{ collection.name }}</option>
           </select>
         </label>
-        <label v-if="savePopover.hasPdf" class="wb-save-check"><input v-model="savePopover.attachPdf" type="checkbox"> 同时保存 PDF 附件</label>
+        <label v-if="savePopover.hasPdf" class="wb-save-check"><input v-model="savePopover.attachPdf" type="checkbox" :disabled="savePopover.mode === 'pdf'"> 同时保存 PDF 附件</label>
         <footer class="wb-save-actions">
           <button type="button" class="wb-save-cancel" @click="closeSavePopover">取消</button>
           <button type="button" class="wb-save-ok" :disabled="savePopover.saving" @click="confirmSavePopover">{{ savePopover.saving ? '保存中…' : '保存到文献库' }}</button>

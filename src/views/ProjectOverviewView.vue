@@ -8,7 +8,7 @@ import { dateTime, errorMessage, STATUS_COLORS, useProjectStore } from '../store
 import { EMPTY_TASK_SUMMARY, shortTaskDate as shortDate, summarizeTasks } from '../utils/task-summary.mjs'
 import { formatTokens, tokenSeries } from '../utils/token-usage.mjs'
 import { useTabsStore } from '../stores/tab-store'
-import { OPENCODE_ONLY } from '../utils/release-mode'
+import WorkClockHubCard from '../hub/components/WorkClockHubCard.vue'
 
 // package.json 的 submissionTracking 由 vite.config.js 在构建时注入；为 false 时投稿进展组件整个不打包。
 const SUBMISSION_TRACKING = import.meta.env.VITE_BONGPROJECT_SUBMISSION_TRACKING === '1'
@@ -20,13 +20,24 @@ const router = useRouter()
 const dialog = ref(null)
 const exploreRef = ref(null)
 const rowMenu = ref({ visible: false, x: 0, y: 0, project: null })
-const view = ref('project')
+// 主页视图/搜索/展开分组持久化到 sessionStorage：即使 KeepAlive 在高频切换多项目时被逐出，回来也不重置。
+const HOME_UI_KEY = 'bongproject:home-view-state'
+function readHomeUi() {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(HOME_UI_KEY) || 'null')
+    return raw && typeof raw === 'object' ? raw : null
+  } catch { return null }
+}
+const savedHomeUi = readHomeUi()
+const view = ref(savedHomeUi?.view === 'explore' ? 'explore' : 'project')
 const viewSwitchRef = ref(null)
 const viewButtons = ref({})
 const viewGliderStyle = ref({ opacity: 0, width: '0px', height: '0px', transform: 'translate(0px, 0px)' })
-const search = ref('')
-const expandedGroups = ref({ 进行中: true })
-const pending = ref(false)
+const search = ref(typeof savedHomeUi?.search === 'string' ? savedHomeUi.search : '')
+const expandedGroups = ref(savedHomeUi?.expandedGroups && typeof savedHomeUi.expandedGroups === 'object' ? { ...savedHomeUi.expandedGroups } : { 进行中: true })
+watch([view, search, expandedGroups], () => {
+  try { sessionStorage.setItem(HOME_UI_KEY, JSON.stringify({ view: view.value, search: search.value, expandedGroups: expandedGroups.value })) } catch { /* ignore */ }
+}, { deep: true })
 const focusPending = ref(0)
 const taskSummaries = ref({})
 let summaryToken = 0
@@ -90,9 +101,7 @@ async function loadTaskSummaries(projects) {
   const token = ++summaryToken
   const entries = await Promise.all(projects.map(async project => {
     try {
-      const rows = project.bongmaster_id
-        ? (await window.electronAPI.listBongmasterFormalTasks(project.id)).tasks || []
-        : await window.electronAPI.listLocalTasks(project.id)
+      const rows = await window.electronAPI.listLocalTasks(project.id)
       return [project.id, summarizeTasks(rows)]
     } catch {
       return [project.id, summarizeTasks([])]
@@ -225,23 +234,6 @@ function showNotice(text, ms = 5000) {
 async function load() {
   try { await store.load() } catch (failure) { error.value = errorMessage(failure) } finally { loading.value = false }
 }
-async function syncProjects() {
-  if (OPENCODE_ONLY) return
-  pending.value = true
-  error.value = ''
-  showNotice('')
-  try {
-    const result = await store.syncProjects()
-    if (result) {
-      search.value = ''
-      showNotice(`同步完成：拉取 ${result.pulled} 个（新增 ${result.pulledNew}、更新 ${result.pulledUpdated}），推送 ${result.pushed} 个（新建 ${result.pushedNew}、更新 ${result.pushedUpdated}）；跳过 ${result.skippedExploring} 个探索中项目。${result.notesMigrated ? `迁移便签 ${result.notesMigrated} 条。` : ''}`, 6000)
-    }
-  } catch (failure) {
-    error.value = errorMessage(failure)
-  } finally {
-    pending.value = false
-  }
-}
 function onSaved(project, created) {
   tabs.update(project)
   if (!created) return
@@ -255,7 +247,6 @@ onMounted(() => {
   document.fonts?.ready.then(scheduleViewGlider)
   const api = window.electronAPI
   unsubscribeLive = [
-    api?.onBongmasterChange?.(() => refreshLive()),
     api?.onChatIndex?.(() => refreshLive()),
     api?.onProjectDbChange?.(() => refreshLive())
   ].filter(Boolean)
@@ -301,7 +292,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="view === 'project'" class="bp-actions">
-          <button v-if="!OPENCODE_ONLY" type="button" class="bm-btn bm-btn-ghost bp-overview-sync" :disabled="pending" :title="pending ? '正在同步…' : '与 BongMaster 同步'" :aria-label="pending ? '正在同步' : '与 BongMaster 同步'" @click="syncProjects"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9h12l-3.5-3.5M20 15H8l3.5 3.5"/></svg><span>{{ pending ? '同步中…' : '同步' }}</span></button>
           <button type="button" class="bm-btn bm-btn-primary" @click="dialog.open()">新建项目</button>
         </div>
         <div v-else class="bp-actions">
@@ -309,6 +299,10 @@ onBeforeUnmount(() => {
           <button type="button" class="bm-btn bm-btn-primary" @click="exploreRef?.openCreate()">新建探索项目</button>
         </div>
       </header>
+
+      <div v-if="view === 'project'" class="bp-home-habit-slot">
+        <WorkClockHubCard />
+      </div>
 
       <div v-show="view === 'project'" class="bp-overview-project-view">
       <div class="bp-overview-top">
@@ -458,6 +452,8 @@ onBeforeUnmount(() => {
 .bp-focus-section-head .bp-mono { font-size: 12.5px; }
 .bp-overview-page .bp-overview-menu-item { font-size: 13.5px; }
 .bp-overview-page { padding-top: 12px; }
+.bp-home-habit-slot { margin: 16px 0; }
+.bp-overview-head { margin-bottom: 0; }
 .bp-overview-head { padding: 2px 0 8px; }
 .bp-overview-heading { display: flex; align-items: center; gap: 14px; min-width: 0; }
 .bp-overview-sync { display: inline-flex; align-items: center; gap: 5px; height: 29px; padding: 0 11px; }

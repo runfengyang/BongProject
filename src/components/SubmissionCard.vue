@@ -400,6 +400,7 @@ function toast(text) {
 const PERIOD = [4.7, 5.9, 6.7, 5.3, 7.1, 6.1]
 const CAR = { pull: 118, toss: 150, most: 2, base: 520 }
 const turn = ref(0)
+watch(statusRows, () => { turn.value = clampTurn(turn.value) })
 let turnRaf = 0
 let dragState = null
 let dragEndAt = 0
@@ -412,15 +413,14 @@ const still = () => typeof matchMedia === 'function' && matchMedia('(prefers-red
 
 function slotStyle(i) {
   const n = statusRows.value.length || 1
-  let d = n === 1 ? 0 : (i - turn.value) % n
-  if (n !== 1) d = ((d % n) + n * 1.5) % n - n / 2
+  // 不取模回绕：第一张左边、最后一张右边都不再出现卡片，两端就是尽头。
+  const d = i - turn.value
   const ad = Math.abs(d)
   const x = d * 44
   const y = ad * 4
   const s = Math.max(0.82, 1 - ad * 0.045)
   const deg = d * 2.1
-  const half = n / 2
-  const fadeEnd = Math.max(0.5, Math.min(3.35, half - 0.15))
+  const fadeEnd = Math.max(0.5, Math.min(3.35, n - 0.15))
   const fadeStart = fadeEnd * 0.72
   const op = ad >= fadeEnd ? 0 : Math.max(0, Math.min(1, (fadeEnd - ad) / Math.max(0.01, fadeEnd - fadeStart)))
   return {
@@ -433,7 +433,16 @@ function slotStyle(i) {
     '--play': op < 0.05 ? 'paused' : 'running'
   }
 }
+const turnMax = () => Math.max(0, statusRows.value.length - 1)
+// 转盘到首尾即停：拖过头只给一点阻尼位移（最多 0.35 张），不能一直朝一个方向无限转。
+function clampTurn(raw) {
+  const max = turnMax()
+  if (raw < 0) return -Math.min(0.35, Math.sqrt(-raw) * 0.12)
+  if (raw > max) return max + Math.min(0.35, Math.sqrt(raw - max) * 0.12)
+  return raw
+}
 function glide(to) {
+  to = clamp(Math.round(to), 0, turnMax())
   cancelAnimationFrame(turnRaf)
   const from = turn.value
   if (still() || from === to) { turn.value = to; return }
@@ -463,7 +472,7 @@ function onStagePointerMove(e) {
   dragState.vx = (dragState.vx + (e.clientX - dragState.last) / dt) / 2
   dragState.last = e.clientX
   dragState.t = e.timeStamp
-  turn.value = dragState.t0 - dx / CAR.pull
+  turn.value = clampTurn(dragState.t0 - dx / CAR.pull)
 }
 function onStagePointerUp() {
   if (!dragState) return
@@ -520,7 +529,7 @@ async function openFly(entry, sourceEl) {
   flySourceEl = sourceEl || null
   flySourceId = entry.id
   const src = sourceEl?.getBoundingClientRect?.()
-  const from = src && src.width ? src : { left: innerWidth / 2 - 88, top: innerHeight / 2 - 82, width: 176, height: 164 }
+  const from = src && src.width ? src : { left: innerWidth / 2 - 88, top: innerHeight / 2 - 98, width: 176, height: 197 }
   flyAnim.value = false
   Object.assign(flyStyle, { display: 'flex', left: `${from.left}px`, top: `${from.top}px`, width: `${from.width}px`, height: `${from.height}px`, borderRadius: '13px' })
   await nextTick()
@@ -979,11 +988,11 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
 .bp-submission-card .subs-flip.flipped .subs-face-front { pointer-events: none; }
 .bp-submission-card .subs-flip.flipped .subs-face-back { pointer-events: auto; }
 
-.bp-submission-card .car-stage { position: relative; width: 100%; max-width: 384px; height: 206px; flex: none; cursor: grab; touch-action: pan-y; user-select: none; outline: none; }
+.bp-submission-card .car-stage { position: relative; width: 100%; max-width: 384px; height: 239px; flex: none; cursor: grab; touch-action: pan-y; user-select: none; outline: none; }
 .bp-submission-card .car-stage:active { cursor: grabbing; }
 .bp-submission-card .car-stage:focus-visible { outline: 2px solid #2231dd; outline-offset: 2px; border-radius: 14px; }
 .bp-submission-card .car-track { position: absolute; inset: 0; }
-.bp-submission-card .car-slot { position: absolute; left: 50%; top: 47%; width: 176px; height: 164px; will-change: transform; }
+.bp-submission-card .car-slot { position: absolute; left: 50%; top: 47%; width: 176px; height: 197px; will-change: transform; }
 .bp-submission-card .car-float { width: 100%; height: 100%; animation: subsCardFloat var(--dur, 6s) ease-in-out var(--delay, 0s) infinite alternate; animation-play-state: var(--play, running); }
 .bp-submission-card .car-stage:active .car-float { animation-play-state: paused; }
 @keyframes subsCardFloat { from { transform: translateY(-3px); } to { transform: translateY(5px); } }
@@ -1074,7 +1083,7 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
 }
 
 .bp-spine-scope .sp-card{ --jc:#545e68;--jc-soft:rgba(84,94,104,.1);
-  display:flex;width:176px;height:164px;overflow:hidden;
+  display:flex;width:176px;height:197px;overflow:hidden;
   border:1px solid color-mix(in srgb,var(--jc) 26%,rgba(23,24,26,.14));
   border-radius:13px;background:var(--paper);
   box-shadow:0 1px 2px rgba(23,24,26,.05),0 12px 24px -16px rgba(23,24,26,.28);
@@ -1092,7 +1101,7 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
 .bp-spine-scope .sp-stamp.is-revise{ background:rgba(63,79,196,.08);color:#3a48b0 }
 .bp-spine-scope .sp-stamp.is-accepted{ background:rgba(21,128,61,.09);color:#12763a }
 .bp-spine-scope .sp-stamp.is-rejected{ background:rgba(184,67,28,.09);color:#a83d19 }
-.bp-spine-scope .sp-title{ display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;min-height:3.84em;margin-top:6px;color:#1d1c19;font-family:var(--serif);font-size:.78rem;line-height:1.28;font-weight:600;letter-spacing:-.01em;overflow-wrap:anywhere;text-wrap:pretty }
+.bp-spine-scope .sp-title{ display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;min-height:5.12em;margin-top:6px;color:#1d1c19;font-family:var(--serif);font-size:.78rem;line-height:1.28;font-weight:600;letter-spacing:-.01em;overflow-wrap:anywhere;text-wrap:pretty }
 .bp-spine-scope .sp-stage{ display:flex;align-items:center;gap:7px;min-height:44px;margin-top:7px;padding:5px 7px;border-left:2px solid var(--jc);border-radius:0 7px 7px 0;background:color-mix(in srgb,var(--jc) 8%,#f7f5ef) }
 .bp-spine-scope .sp-stage-num{ min-width:24px;color:var(--jc);font:600 1.5rem/1 var(--serif);letter-spacing:-.05em;font-variant-numeric:lining-nums tabular-nums }
 .bp-spine-scope .sp-stage.is-rejected .sp-stage-num{ color:var(--rust) }
@@ -1102,7 +1111,7 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
 .bp-spine-scope .sp-stage-copy em{ overflow:hidden;color:var(--ink-4);font:500 .58rem/1.2 var(--mono);font-style:normal;white-space:nowrap;text-overflow:ellipsis }
 .bp-spine-scope .sp-stage.is-rejected .sp-stage-copy b, .bp-spine-scope .sp-stage.is-rejected .sp-stage-copy em{ color:#a83d19 }
 .bp-spine-scope .sp-stage.is-accepted .sp-stage-copy b, .bp-spine-scope .sp-stage.is-accepted .sp-stage-copy em{ color:#12763a }
-.bp-spine-scope .sp-meta{ display:flex;align-items:center;justify-content:space-between;gap:4px;margin-top:7px;color:var(--ink-5);font:500 .6rem/1.2 var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap }
+.bp-spine-scope .sp-meta{ display:flex;align-items:center;justify-content:space-between;gap:4px;margin-top:auto;padding-top:7px;color:var(--ink-5);font:500 .6rem/1.2 var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap }
 .bp-spine-scope .sp-spine{ position:relative;flex:none;width:32px;height:100%;overflow:hidden;border-right:1px solid rgba(23,24,26,.15);background:#4b5563 }
 .bp-spine-scope .v-lbl{ writing-mode:vertical-rl;transform:rotate(180deg);display:block;white-space:nowrap }
 .bp-spine-scope .sp-spine[data-j=jfe]{ background:#f62f2e;padding:6px 3px;display:flex }

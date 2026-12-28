@@ -104,7 +104,65 @@ async function waitFor(fn, timeout = 10000, interval = 100) {
   return false
 }
 
+async function checkSkillScopeIsolation() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bong-learning-scope-'))
+  try {
+    const projSkillDir = path.join(root, 'profile', 'config', 'opencode', 'skill')
+    const hubSkillDir = path.join(root, 'hub-ai', 'learned', 'skill')
+    let lastCwd = ''
+    const mockKernel = {
+      isHubSession: id => id === 'hub-sess',
+      skillSources: () => ({ user: projSkillDir }),
+      getTurns: async () => ({ turns: [{ ordinal: 1, turn_id: 't1', items: [{ type: 'user_message', text: 'TOPIC_SAMPLE' }] }] }),
+      getSession: async () => ({ model: '' }),
+      startLearningSession: async ({ directory }) => { lastCwd = directory; return { id: `review-${Math.random().toString(36).slice(2)}` } },
+      subscribe: async () => {},
+      unsubscribe: () => {},
+      deleteSession: async () => {},
+      submitPrompt: async (learnId, body) => {
+        const text = body.content?.[0]?.text || ''
+        const skillName = text.includes('HUB_MARKER') ? 'hub-skill' : 'proj-skill'
+        const dir = path.join(lastCwd, 'skill', skillName)
+        fs.mkdirSync(dir, { recursive: true })
+        fs.writeFileSync(path.join(dir, 'SKILL.md'), GOOD_SKILL.replace(/zh-short-style/g, skillName))
+        const memDir = path.join(lastCwd, 'skill', '.learning')
+        fs.mkdirSync(memDir, { recursive: true })
+        fs.writeFileSync(path.join(memDir, 'USER.md'), `memory-for-${skillName}\n`)
+        setImmediate(() => svc.handleEvent(learnId, { type: 'turn.ended', turn: { turn_id: 'rt', outcome: 'completed' } }))
+      }
+    }
+    const svc = new LearningService({
+      kernel: mockKernel,
+      hubSkillsDir: hubSkillDir,
+      dataDir: path.join(root, 'learning-state'),
+      config: { turnsInterval: 1, toolIterInterval: 99, minIntervalMinutes: 0, maxPerDay: 50, consolidate: false }
+    })
+    mockKernel.getTurns = async id => ({ turns: [{ ordinal: 1, turn_id: 't1', items: [{ type: 'user_message', text: id === 'hub-sess' ? 'HUB_MARKER' : 'PROJ_MARKER' }] }] })
+
+    await svc.runReview('hub-sess')
+    assert.ok(fs.existsSync(path.join(hubSkillDir, 'hub-skill', 'SKILL.md')), 'hub review writes into hub learned skill dir')
+    assert.ok(!fs.existsSync(path.join(projSkillDir, 'hub-skill')), 'hub review never writes into project learned skill dir')
+    assert.ok(fs.existsSync(path.join(hubSkillDir, '.learning', 'USER.md')), 'hub review writes hub memory file')
+
+    await svc.runReview('proj-sess')
+    assert.ok(fs.existsSync(path.join(projSkillDir, 'proj-skill', 'SKILL.md')), 'project review writes into project learned skill dir')
+    assert.ok(!fs.existsSync(path.join(hubSkillDir, 'proj-skill')), 'project review never writes into hub learned skill dir')
+
+    assert.ok(svc.sessionContext({ hub: true }).includes('memory-for-hub-skill'), 'hub sessionContext returns hub memory only')
+    assert.ok(!svc.sessionContext({ hub: true }).includes('memory-for-proj-skill'))
+    assert.ok(svc.sessionContext().includes('memory-for-proj-skill'), 'default sessionContext returns project memory only')
+    assert.deepEqual(svc.listLearned().map(r => r.dir), ['proj-skill'], 'project listLearned lists only project learned skills')
+    assert.deepEqual(svc.listLearned(hubSkillDir).map(r => r.dir), ['hub-skill'], 'hub listLearned(root) lists only hub learned skills')
+    svc.deleteSkill('hub-skill', { hub: true })
+    assert.ok(!fs.existsSync(path.join(hubSkillDir, 'hub-skill')))
+    assert.ok(fs.existsSync(path.join(projSkillDir, 'proj-skill', 'SKILL.md')), 'deleting hub learned skill leaves project learned skills untouched')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+}
+
 async function main() {
+  await checkSkillScopeIsolation()
   const server = await startMockProvider()
   const port = server.address().port
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bong-learning-check-'))

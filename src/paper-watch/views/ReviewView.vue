@@ -211,16 +211,31 @@ async function aiReviewAll() {
   }
 }
 
-async function reject(row: ReviewRow) {
-  const note = window.prompt('忽略原因（可留空）', '')
-  if (note === null) return
+const rejectTarget = ref<ReviewRow | null>(null)
+const rejectNote = ref('')
+const rejectBusy = ref(false)
+const rejectError = ref('')
+
+function reject(row: ReviewRow) {
+  rejectTarget.value = row
+  rejectNote.value = ''
+  rejectError.value = ''
+}
+
+async function confirmReject() {
+  if (!rejectTarget.value || rejectBusy.value) return
+  rejectBusy.value = true
+  rejectError.value = ''
   try {
-    const result = await api.rejectCandidate(row.id, note)
+    const result = await api.rejectCandidate(rejectTarget.value.id, rejectNote.value.trim())
     store.notify(result.message, 'success')
+    rejectTarget.value = null
     await load()
     await store.loadDashboard()
   } catch (caught) {
-    store.notify(String(caught), 'error')
+    rejectError.value = String(caught)
+  } finally {
+    rejectBusy.value = false
   }
 }
 
@@ -396,6 +411,19 @@ onMounted(async () => {
         />
       </div>
     </section>
+
+    <Modal :open="Boolean(rejectTarget)" title="忽略候选" @close="rejectTarget = null">
+      <p style="margin: 0 0 12px; font-size: 12px; color: var(--bm-text-secondary)">{{ rejectTarget?.title }}</p>
+      <label class="pw-field">
+        <span>忽略原因（可留空）</span>
+        <input v-model="rejectNote" class="pw-inp" placeholder="填写原因可直接回车确认" autofocus @keydown.enter.prevent="confirmReject" />
+      </label>
+      <div v-if="rejectError" class="pw-notice error pw-form-error">{{ rejectError }}</div>
+      <template #footer>
+        <button type="button" class="pw-btn" @click="rejectTarget = null">取消</button>
+        <button type="button" class="pw-btn primary" :disabled="rejectBusy" @click="confirmReject">{{ rejectBusy ? '处理中…' : '确认忽略' }}</button>
+      </template>
+    </Modal>
 
     <Modal :open="modalOpen" :title="'编辑候选 #' + form.id" wide @close="modalOpen = false">
       <div v-if="formError" class="pw-notice error pw-form-error">{{ formError }}</div>

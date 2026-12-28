@@ -684,6 +684,7 @@ class TexcraftService {
     // 切换项目 = 把新项目的文件快照写进 IndexedDB 并让 TeXCraft 重新载入（切换「打开的索引」）。
     // 不再为每个项目各开一个实例——同时开几个项目时那样内存会暴涨甚至崩溃。
     this.entry = null
+    this.hideSeq = 0
     this.openChain = Promise.resolve()
     this.localCompileChains = new Map()
     this.aiSessions = new Map()
@@ -918,6 +919,7 @@ class TexcraftService {
   }
 
   async openNow({ projectId, file, sourceRoot, bounds, layout } = {}) {
+    const hideSeqAtStart = this.hideSeq
     const runtimeError = this.runtimeError()
     if (runtimeError) throw new Error(runtimeError)
     const id = Number(projectId)
@@ -936,7 +938,7 @@ class TexcraftService {
     // 编辑器里已经是这个项目的这个入口（切走 tab 又切回来、或同一页面 resize/滚动）：不重新载入。
     if (entry.current && entry.current.bongProjectId === id && entry.current.requested === requested && entry.loaded) {
       if (layout && entry.layout !== wantedLayout) this.setLayoutMode(wantedLayout)
-      this.activate(entry)
+      if (this.hideSeq === hideSeqAtStart) this.activate(entry)
       return {
         root: entry.current.root,
         name: entry.current.name,
@@ -1036,8 +1038,8 @@ class TexcraftService {
     entry.loaded = false
     this.overleafRootsAt = 0
     await entry.contents.loadURL(`${this.origin}/index.html`)
-    // did-finish-load 后页面自带 #loading 进度条，再显示原生视图；LatexView 随后还会调 api.show 对齐 bounds。
-    this.activate(entry)
+    // did-finish-load 后页面自带 #loading 进度条，再显示原生视图；若加载期间收到过 hide（用户已切走）则保持隐藏。
+    if (this.hideSeq === hideSeqAtStart && Number(entry.current?.bongProjectId) === id && entry.current?.root === root) this.activate(entry)
     const context = { root, name, main, file: projectFile, papilotId, relative, layout: wantedLayout, ...(localOnly ? { localOnly: true } : {}), ...(boundPapilotId ? { boundPapilotId } : {}) }
     this.emitContext(entry, context)
     // 载入完成后把该文件夹的 Overleaf 审阅/修订状态推给侧栏审阅面板（后台拉取，不阻塞打开）。
@@ -1077,6 +1079,22 @@ class TexcraftService {
     return true
   }
 
+  // TeXCraft 是浮在 DOM 之上的原生 WebContentsView：只有主窗口确实停在对应项目的 LaTeX 路由时才允许显示，
+  // 否则切到主页 / Paper Watch / 其他项目 / 其他分区后一旦晚到的 show/activate 落地就会盖住主页面。
+  isHostLatexRoute(projectId) {
+    const window = this.getWindow()
+    if (!window || window.isDestroyed?.()) return true
+    const contents = window.webContents
+    if (!contents || contents.isDestroyed?.() || typeof contents.getURL !== 'function') return true
+    const url = String(contents.getURL() || '')
+    if (!url) return true
+    const hashIndex = url.indexOf('#')
+    const hash = hashIndex >= 0 ? url.slice(hashIndex + 1) : ''
+    if (!hash.startsWith('/')) return false
+    const match = hash.split('?')[0].match(/^\/projects\/(\d+)\/([a-z]+)$/)
+    return Boolean(match && Number(match[1]) === Number(projectId) && match[2] === 'latex')
+  }
+
   syncVisibility(entry) {
     if (!entry || !entry.view) return
     const window = this.getWindow()
@@ -1087,7 +1105,7 @@ class TexcraftService {
       bounds.height = Math.min(bounds.height, Math.max(0, height - bounds.y))
     }
     entry.view.setBounds(bounds)
-    const visible = entry.visible && bounds.width > 0 && bounds.height > 0
+    const visible = entry.visible && bounds.width > 0 && bounds.height > 0 && this.isHostLatexRoute(entry.current?.bongProjectId)
     entry.view.setVisible(visible)
   }
 
@@ -1100,12 +1118,11 @@ class TexcraftService {
     return true
   }
 
-  hide(input) {
+  hide() {
+    // 共享编辑器只有一个原生视图：任何调用方要求隐藏都立即隐藏并推进 hideSeq，取消在途 open 的自动弹出。
+    this.hideSeq += 1
     const entry = this.entry
     if (!entry) return false
-    const only = Number(input?.projectId)
-    // 切到别的项目后，旧页面迟到的 hide({projectId: 旧项目}) 不能把新项目的编辑器藏掉。
-    if (Number.isSafeInteger(only) && only > 0 && Number(entry.current?.bongProjectId) !== only) return false
     entry.visible = false
     try { entry.view.setVisible(false) } catch { /* ignore */ }
     return true

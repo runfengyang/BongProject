@@ -6,7 +6,8 @@ const Database = require('better-sqlite3')
 const { DatabaseService } = require('../electron/services/database-service')
 const { LocalNotesService } = require('../electron/services/local-notes-service')
 const { BongMasterService } = require('../electron/services/bongmaster-service')
-const { syncProjects, migrateProjectNotes } = require('../electron/services/project-sync-service')
+const { PlannerHubService } = require('../electron/services/planner-hub-service')
+const { LocalTaskService } = require('../electron/services/local-task-service')
 
 const database = new DatabaseService(':memory:')
 const project = database.saveProject({ name: '探索便签', status: '探索中' })
@@ -52,127 +53,90 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bong-notes-'))
 const bmPath = path.join(tmp, 'bongmaster.db')
 const bmDb = new Database(bmPath)
 bmDb.exec(`
-  CREATE TABLE projects (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    description TEXT,
-    status TEXT DEFAULT '未开始',
-    priority TEXT DEFAULT '中',
-    start_date DATE,
-    due_date DATE,
-    is_ongoing BOOLEAN DEFAULT 0,
-    overview TEXT,
-    progress TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    uuid TEXT,
-    deleted_at TEXT
-  );
+  CREATE TABLE projects (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, deleted_at TEXT);
   CREATE TABLE desktop_notes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT,
-    content TEXT NOT NULL,
-    category TEXT DEFAULT '',
-    is_pinned BOOLEAN DEFAULT 0,
-    is_archived BOOLEAN DEFAULT 0,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    uuid TEXT,
-    deleted_at TEXT
+    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, content TEXT NOT NULL, category TEXT DEFAULT '',
+    is_pinned BOOLEAN DEFAULT 0, is_archived BOOLEAN DEFAULT 0, created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP, uuid TEXT, deleted_at TEXT
   );
-  CREATE TABLE note_project_links (
-    note_id INTEGER NOT NULL,
-    project_id INTEGER NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    uuid TEXT,
-    deleted_at TEXT,
-    PRIMARY KEY (note_id, project_id)
+  CREATE TABLE note_project_links (note_id INTEGER NOT NULL, project_id INTEGER NOT NULL, deleted_at TEXT, PRIMARY KEY (note_id, project_id));
+  CREATE TABLE reminder_lists (id INTEGER PRIMARY KEY, name TEXT, color TEXT, icon TEXT, icon_type TEXT, kind TEXT, sort_order INTEGER, is_pinned INTEGER, deleted_at TEXT);
+  CREATE TABLE reminder_sections (id INTEGER PRIMARY KEY, list_id INTEGER, name TEXT, sort_order INTEGER, is_collapsed INTEGER, deleted_at TEXT);
+  CREATE TABLE daily_tasks (
+    id INTEGER PRIMARY KEY, title TEXT, date TEXT, is_completed INTEGER DEFAULT 0, priority TEXT, sort_order INTEGER DEFAULT 0,
+    is_pinned INTEGER DEFAULT 0, is_flagged INTEGER DEFAULT 0, tags TEXT, notes TEXT, url TEXT, completed_at TEXT,
+    due_time TEXT, remind_time TEXT, recurrence_type TEXT, recurrence_value TEXT, recurrence_end_date TEXT,
+    repeat_from_completion INTEGER DEFAULT 0, recurrence_source_id INTEGER, list_id INTEGER, section_id INTEGER,
+    project_id INTEGER, created_at TEXT, updated_at TEXT, deleted_at TEXT
   );
-  CREATE TABLE categories (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE NOT NULL,
-    uuid TEXT,
-    deleted_at TEXT,
-    sync_version INTEGER DEFAULT 1,
-    last_modified_at TEXT,
-    sync_state TEXT DEFAULT 'clean'
+  CREATE TABLE daily_task_subtasks (id INTEGER PRIMARY KEY, daily_task_id INTEGER, title TEXT, is_completed INTEGER DEFAULT 0, sort_order INTEGER DEFAULT 0, is_pinned INTEGER DEFAULT 0, deleted_at TEXT);
+  CREATE TABLE tasks (
+    id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, status TEXT, priority TEXT, assignee TEXT, due_date TEXT,
+    description TEXT, tags TEXT, sort_order INTEGER DEFAULT 0, is_archived INTEGER DEFAULT 0,
+    estimated_minutes INTEGER DEFAULT 0, time_spent_minutes INTEGER DEFAULT 0, completed_at TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT
   );
+  CREATE TABLE calendar_calendars (id INTEGER PRIMARY KEY, name TEXT, color TEXT, is_visible INTEGER DEFAULT 1, sort_order INTEGER DEFAULT 0);
+  CREATE TABLE calendar_events (
+    id INTEGER PRIMARY KEY, calendar_id INTEGER, title TEXT, kind TEXT DEFAULT 'event', start_date TEXT, end_date TEXT,
+    start_time TEXT, end_time TEXT, all_day INTEGER DEFAULT 1, location TEXT, notes TEXT, recurrence_type TEXT DEFAULT 'none',
+    recurrence_value TEXT, recurrence_end_date TEXT, created_at TEXT, updated_at TEXT
+  );
+  CREATE TABLE calendar_event_overrides (id INTEGER PRIMARY KEY, event_id INTEGER, occurrence_date TEXT, is_cancelled INTEGER DEFAULT 0, calendar_id INTEGER, title TEXT, kind TEXT, start_date TEXT, end_date TEXT, start_time TEXT, end_time TEXT, all_day INTEGER, location TEXT, notes TEXT);
+  CREATE TABLE habits (id INTEGER PRIMARY KEY, name TEXT, color TEXT, icon TEXT, sort_order INTEGER DEFAULT 0, is_archived INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT);
+  CREATE TABLE habit_checkins (id INTEGER PRIMARY KEY, habit_id INTEGER, checkin_date TEXT, level INTEGER, note TEXT, created_at TEXT, updated_at TEXT);
+  CREATE TABLE work_attendance (id INTEGER PRIMARY KEY, work_date TEXT UNIQUE, check_in_at TEXT, check_out_at TEXT, note TEXT, created_at TEXT, updated_at TEXT, pauses TEXT);
+  CREATE TABLE work_attendance_settings (id INTEGER PRIMARY KEY, work_start TEXT, work_end TEXT, workdays TEXT, grace_minutes INTEGER, lunch_break_minutes INTEGER);
+  INSERT INTO projects (id, name) VALUES (701, '历史关联项目');
+  INSERT INTO desktop_notes (id, title, content, category, is_pinned, uuid) VALUES (801, 'BM历史便签A', '历史正文A', '旧分类', 1, 'bm-note-uuid-1');
+  INSERT INTO note_project_links (note_id, project_id) VALUES (801, 701);
+  INSERT INTO reminder_lists (id, name, color, icon, sort_order) VALUES (501, '历史提醒列表', 'blue', 'list', 1);
+  INSERT INTO reminder_sections (id, list_id, name) VALUES (502, 501, '历史分区');
+  INSERT INTO daily_tasks (id, title, date, is_completed, priority, list_id, section_id, project_id, recurrence_type) VALUES (601, 'BM历史提醒', '2026-12-29', 0, '中', 501, 502, 701, 'none');
+  INSERT INTO daily_task_subtasks (id, daily_task_id, title) VALUES (701, 601, 'BM历史提醒子任务');
+  INSERT INTO tasks (id, project_id, name, status, priority, due_date) VALUES (611, 701, 'BM历史正式任务', '进行中', '高', '2026-12-30');
+  INSERT INTO calendar_calendars (id, name, color, sort_order) VALUES (601, '历史日历', '#3b82f6', 2);
+  INSERT INTO calendar_events (id, calendar_id, title, kind, start_date, end_date, all_day, recurrence_type, notes) VALUES (621, 601, 'BM历史日程', 'event', '2026-12-30', '2026-12-30', 1, 'none', '#历史关联项目');
+  INSERT INTO habits (id, name, color) VALUES (701, '早睡', '#10b981');
+  INSERT INTO habit_checkins (id, habit_id, checkin_date, level) VALUES (701, 701, '2026-12-27', 2);
+  INSERT INTO work_attendance (id, work_date, check_in_at, pauses) VALUES (701, '2026-12-27', '09:00', '[]');
+  INSERT INTO work_attendance_settings (id, work_start, work_end, workdays) VALUES (1, '09:00', '18:00', '1,2,3,4,5');
 `)
 bmDb.close()
 const bongmaster = new BongMasterService(bmPath)
 
-const promoted = database.saveProject({ name: '准备转正', status: '探索中' })
-notes.createNote(promoted.id, { title: '转正笔记', content: '转正后的正式内容', category: '结论' })
-const pushed = bongmaster.createProjectWithNotes({
-  name: promoted.name,
-  description: promoted.description,
-  status: '进行中',
-  priority: promoted.priority,
-  start_date: promoted.start_date,
-  due_date: promoted.due_date,
-  overview: promoted.overview,
-  progress: promoted.progress,
-  is_ongoing: Boolean(promoted.focus)
-}, notes.listNotes(promoted.id))
-assert.ok(pushed.projectId > 0)
-assert.equal(pushed.noteIds.length, 1)
-const linked = database.exploreProject(promoted.id, 'promote', '', pushed.projectId)
-assert.equal(linked.bongmaster_id, pushed.projectId)
-assert.equal(linked.status, '进行中')
-assert.deepEqual(notes.listNotes(promoted.id), [])
-const formal = bongmaster.listNotes(pushed.projectId)
-assert.equal(formal.length, 1)
-assert.equal(formal[0].title, '转正笔记')
-assert.equal(formal[0].content, '转正后的正式内容')
-assert.equal(formal[0].category, '结论')
+// 探索转正保留本地便签，不向 BongMaster 推送也不清空 local_notes。
+const keepPromote = database.saveProject({ name: '保留便签转正', status: '探索中' })
+notes.createNote(keepPromote.id, { title: '转正保留的便签', content: '保留在本地库' })
+const graduated = database.exploreProject(keepPromote.id, 'promote')
+assert.equal(graduated.status, '进行中')
+assert.equal(graduated.bongmaster_id, null)
+assert.equal(notes.listNotes(keepPromote.id).length, 1, 'promote must keep local notes')
+assert.equal(bongmaster.listNotes(701).length, 1, 'no BM note pushed')
 
-const updatedFormal = bongmaster.updateProject(pushed.projectId, {
-  name: '准备转正（改名）',
-  description: '新描述',
-  status: '已暂停',
-  priority: '高',
-  start_date: '2026-12-01',
-  due_date: '2026-12-31',
-  overview: '新概览',
-  progress: '50%',
-  is_ongoing: 1
-})
-assert.equal(updatedFormal.name, '准备转正（改名）')
-assert.equal(updatedFormal.description, '新描述')
-assert.equal(updatedFormal.status, '已暂停')
-assert.equal(updatedFormal.priority, '高')
-assert.equal(updatedFormal.start_date, '2026-12-01')
-assert.equal(updatedFormal.due_date, '2026-12-31')
-assert.equal(updatedFormal.overview, '新概览')
-assert.equal(updatedFormal.progress, '50%')
-assert.equal(updatedFormal.is_ongoing, 1)
-assert.throws(() => bongmaster.updateProject(999999, { name: '不存在' }), /不存在/)
+const linkedLegacy = database.saveProject({ name: '历史关联项目', status: '进行中' })
+database.linkBongmasterProject(linkedLegacy.id, 701)
+const localTasks = new LocalTaskService(database.db, tmp)
+const migrator = new PlannerHubService(database, { bongmaster, localTasks, userData: tmp, onChange: () => {} })
+const migrated = migrator.migrateLocalFromBongMasterOnce({ localNotes: notes })
+assert.ok(migrated.notes === 1 && migrated.reminders === 1 && migrated.tasks === 1 && migrated.events === 1 && migrated.lists === 1 && migrated.subtasks === 1, `migration copied rows: ${JSON.stringify(migrated)}`)
+const localRows = notes.listNotes(linkedLegacy.id)
+assert.ok(localRows.some(n => n.title === 'BM历史便签A' && n.content === '历史正文A' && n.category === '旧分类' && n.is_pinned), 'BM note copied into local_notes')
+assert.ok(bongmaster.listNotes(701).some(n => n.title === 'BM历史便签A'), 'BongMaster source note is untouched (read-only)')
+assert.ok(localTasks.listReminders(linkedLegacy.id).some(r => r.title === 'BM历史提醒'), 'migrated reminder visible in local task store')
+assert.ok(localTasks.list(linkedLegacy.id).some(t => t.title === 'BM历史正式任务'), 'migrated formal task visible in local task store')
+assert.ok(localTasks.listEvents(linkedLegacy.id).some(e => e.title === 'BM历史日程'), 'migrated calendar event visible in local task store')
+assert.equal(migrator.migrateLocalFromBongMasterOnce({ localNotes: notes }).skipped, true, 'second migration run is skipped')
+assert.equal(notes.listNotes(linkedLegacy.id).length, 1, 'no duplicate notes after repeat call')
 
-bongmaster.deleteProject(pushed.projectId, pushed.noteIds)
-assert.deepEqual(bongmaster.listNotes(pushed.projectId), [])
-assert.equal(bongmaster.ensure().prepare('SELECT id FROM projects WHERE id = ?').get(pushed.projectId), undefined)
-
-// 同步推送新项目时，本地便签必须跟着一起迁移到 BongMaster，否则关联后便签页读不到。
-const syncResult = syncProjects(database, bongmaster)
-assert.ok(syncResult.notesMigrated >= 2)
-for (const local of [database.getProject(edited.id), database.getProject(failed.id)]) {
-  assert.ok(local.bongmaster_id > 0)
-  assert.deepEqual(notes.listNotes(local.id), [])
-}
-assert.equal(bongmaster.listNotes(database.getProject(edited.id).bongmaster_id)[0].content, '编辑状态不迁移')
-assert.equal(bongmaster.listNotes(database.getProject(failed.id).bongmaster_id)[0].title, '探索笔记')
-
-// 老数据：项目已在 BongMaster 关联但便签还留在 local_notes，打开便签页时迁移且不重复导入。
-const legacyRemote = bongmaster.insertProject({ name: '已关联项目', status: '进行中' })
-const legacyLocal = database.saveProject({ name: '已关联项目', status: '进行中' })
-database.linkBongmasterProject(legacyLocal.id, legacyRemote)
-notes.createNote(legacyLocal.id, { title: '旧本地便签', content: '同步 bug 修复', category: '研究资料' })
-const linkedLegacy = database.getProject(legacyLocal.id)
-assert.equal(migrateProjectNotes(database, bongmaster, linkedLegacy), 1)
-assert.deepEqual(notes.listNotes(legacyLocal.id), [])
-assert.deepEqual(bongmaster.listNotes(legacyRemote).map(note => note.title), ['旧本地便签'])
-assert.equal(migrateProjectNotes(database, bongmaster, linkedLegacy), 0)
-assert.equal(bongmaster.listNotes(legacyRemote).length, 1)
+// 运行期纯本地 PlannerHubService（bongmaster: null）能读到刚迁入的数据（含列表/分区映射）。
+const pureLocalHub = new PlannerHubService(database, { bongmaster: null, localTasks, userData: tmp, onChange: () => {} })
+const hubRem = pureLocalHub.getReminders().find(r => r.title === 'BM历史提醒')
+assert.ok(hubRem && hubRem.list_name === '历史提醒列表' && hubRem.section_name === '历史分区', `reminder list/section mapped: ${JSON.stringify(hubRem)}`)
+assert.equal(pureLocalHub.getDailySubtasks(hubRem.id).length, 1)
+assert.ok(pureLocalHub.getAllTasks().some(t => t.name === 'BM历史正式任务' && t.project_id === linkedLegacy.id))
+assert.ok(pureLocalHub.getCalendarData('2026-12-01', '2026-12-31').events.some(e => e.title === 'BM历史日程'))
+assert.equal(pureLocalHub.getAllHabits().filter(h => h.name === '早睡').length, 1)
+migrator.bongmaster = null
 
 // 便签导出 PDF：打印 HTML 需要转义标题、保留正文并内联 KaTeX（字体改为 file:// 绝对路径）
 const { buildNotePrintHtml, sanitizePdfFilename } = require('../electron/services/note-pdf-service')

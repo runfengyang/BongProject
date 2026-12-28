@@ -11,6 +11,8 @@ import './styles/workspace.css'
 import './styles/kimi-motion.css'
 import './styles/context-menu.css'
 import './styles/paper-watch.css'
+import '@fortawesome/fontawesome-free/css/all.min.css'
+import './hub/styles/scope-tokens.css'
 
 const i18n = createI18n({
   legacy: false,

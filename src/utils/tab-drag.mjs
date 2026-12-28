@@ -75,6 +75,8 @@ export function createFloatingTabDrag(container, options = {}) {
     getAccent = () => accent,
     canDrag = () => true,
     isDisabled = () => false,
+    getShiftTargets = tabShiftTargets,
+    getSettleSlot = (slots, _index, ins) => slots[ins],
     onDragStart,
     onReorder,
     onCleanup
@@ -223,7 +225,7 @@ export function createFloatingTabDrag(container, options = {}) {
     if (!d) return
     const center = d.gx + d.base.width / 2
     d.ins = tabInsertionIndex(d.slots, d.index, center)
-    const targets = tabShiftTargets(d.slots, d.index, d.ins)
+    const targets = getShiftTargets(d.slots, d.index, d.ins)
     for (let i = 0; i < d.items.length; i++) {
       if (i === d.index) continue
       const spring = d.springs.get(d.items[i])
@@ -235,7 +237,7 @@ export function createFloatingTabDrag(container, options = {}) {
     const d = drag
     if (!d) return
     drag = null
-    const target = d.slots[d.ins]
+    const target = getSettleSlot(d.slots, d.index, d.ins) || d.slots[d.ins]
     d.gx = target.left
     d.gy = target.top
     renderGhost(d, 0)

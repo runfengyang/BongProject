@@ -1,6 +1,30 @@
 const assert = require('node:assert/strict')
 const { DatabaseService } = require('../electron/services/database-service')
 
+function samplePdf(title, author) {
+  // fetchPdf 拒绝小于 1KB 的文件，样例 PDF 用注释补足大小
+  const stream = `BT /F1 24 Tf 72 720 Td (Sample) Tj ET\n% ${'p'.repeat(2048)}`
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Title (${title}) /Author (${author}) >>`
+  ]
+  let pdf = '%PDF-1.4\n'
+  const offsets = [0]
+  objects.forEach((object, index) => {
+    offsets.push(pdf.length)
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (let index = 1; index <= objects.length; index += 1) pdf += `${String(offsets[index]).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R /Info 6 0 R >>\nstartxref\n${xref}\n%%EOF`
+  return Buffer.from(pdf, 'latin1')
+}
+
 async function modelCheck() {
   const { normalizeWebUrl, createWebFile, normalizeWebHistory, updateWebHistory } = await import('../src/utils/web-tab.mjs')
   assert.equal(normalizeWebUrl(' example.com '), 'https://example.com/')
@@ -76,9 +100,13 @@ async function chromiumCheck() {
   await app.whenReady()
   const { BrowserService } = require('../electron/services/browser-service')
   const requests = []
+  const pdfBytes = samplePdf('Browser Check Paper', 'Ada Lovelace')
   const server = http.createServer((request, response) => {
     requests.push({ url: request.url, userAgent: request.headers['user-agent'] || '' })
-    if (request.url === '/download') {
+    if (request.url === '/paper.pdf' || request.url === '/view?id=1') {
+      response.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': pdfBytes.length })
+      response.end(pdfBytes)
+    } else if (request.url === '/download') {
       response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': 'attachment; filename="browser-check.txt"' })
       response.end('browser download check')
     } else if (request.url === '/one') {
@@ -139,6 +167,30 @@ async function chromiumCheck() {
     await popupContents.executeJavaScript("document.querySelector('#open').click()")
     await waitFor(() => opened.length === 1)
     assert.deepEqual(opened[0], { projectId: 1, url: `${origin}/two`, scope: 'clone' })
+
+    // 通过网页链接打开 PDF：.pdf 结尾与不带扩展名的 PDF 查看器链接都要能识别元数据并取到 PDF 附件。
+    await service.navigate({ ...shown, url: `${origin}/paper.pdf` })
+    await waitFor(() => current('web:first').url === `${origin}/paper.pdf` && !current('web:first').loading)
+    const pdfMeta = await service.captureLiterature(1, 'web:first')
+    assert.equal(pdfMeta.title, 'Browser Check Paper')
+    assert.equal(pdfMeta.authors, 'Ada Lovelace')
+    assert.equal(pdfMeta.isPdf, true)
+    assert.equal(pdfMeta.pdfUrl, `${origin}/paper.pdf`)
+    assert.equal(pdfMeta.pdfName, 'paper.pdf')
+    const pdfFile = await service.fetchPdf(1, 'web:first', pdfMeta.pdfUrl)
+    assert.ok(pdfFile?.path && fs.existsSync(pdfFile.path))
+    assert.equal(fs.readFileSync(pdfFile.path).subarray(0, 5).toString(), '%PDF-')
+
+    await service.navigate({ ...shown, url: `${origin}/view?id=1` })
+    await waitFor(() => current('web:first').url === `${origin}/view?id=1` && !current('web:first').loading)
+    const viewerMeta = await service.captureLiterature(1, 'web:first')
+    assert.equal(viewerMeta.title, 'Browser Check Paper', '不带 .pdf 的链接应从 PDF 元数据取标题')
+    assert.equal(viewerMeta.authors, 'Ada Lovelace')
+    assert.equal(viewerMeta.isPdf, true)
+    assert.equal(viewerMeta.pdfUrl, `${origin}/view?id=1`)
+    assert.equal(viewerMeta.pdfName, 'Browser Check Paper.pdf')
+    const viewerPdf = await service.fetchPdf(1, 'web:first', viewerMeta.pdfUrl)
+    assert.ok(viewerPdf?.path && fs.existsSync(viewerPdf.path), '不带扩展名的 PDF 链接也应能取到 PDF 文件')
 
     await service.navigate({ ...shown, url: `${origin}/check` })
     await waitFor(() => current('web:first').url === `${origin}/check` && !current('web:first').loading)

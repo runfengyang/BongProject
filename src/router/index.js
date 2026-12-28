@@ -17,6 +17,12 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'Projects', component: ProjectOverviewView },
     { path: '/explore', redirect: '/' },
+    { path: '/hub/calendar', name: 'HubCalendar', component: () => import('../hub/views/CalendarView.vue'), meta: { hub: true } },
+    { path: '/hub/reminders', name: 'HubReminders', component: () => import('../hub/views/RemindersView.vue'), meta: { hub: true } },
+    { path: '/hub/tasks', name: 'HubTasks', component: () => import('../hub/views/TaskBoardView.vue'), meta: { hub: true } },
+    { path: '/hub/ai', name: 'HubAi', component: () => import('../views/GlobalAiModuleView.vue'), meta: { hub: true } },
+    { path: '/hub/tools', redirect: '/hub/ai' },
+    { path: '/habit', name: 'HabitHub', component: () => import('../hub/views/HabitHubView.vue'), meta: { hub: true } },
     { path: '/projects/:id(\\d+)/:section(workbench|assets|detail|literature|notes|chat|tasks|latex)?', name: 'Project', component: ProjectWorkspaceView, props: route => ({ projectId: Number(route.params.id), section: route.params.section || 'assets' }) },
     {
       path: '/paper-watch',

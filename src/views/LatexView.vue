@@ -64,6 +64,7 @@ const folderPicker = ref(null)
 let observer = null
 let scheduled = false
 let token = 0
+let active = true
 let openedKey = ''
 let opening = null
 let failedKey = ''
@@ -116,11 +117,19 @@ function boundsFor() {
   }
 }
 
+function shouldShowNative() {
+  if (!active || !props.visible || overleafOpen.value || !(props.file || props.sourceRoot)) return false
+  const el = host.value
+  if (!el || !el.isConnected) return false
+  const rect = el.getBoundingClientRect()
+  return rect.width > 0 && rect.height > 0
+}
+
 async function sync() {
   // The Overleaf dialog is renderer DOM: the native TeXCraft view would cover it, so hide the
   // view while the dialog is open.
   const hasTarget = Boolean(props.file || props.sourceRoot)
-  if (!api || !props.visible || !host.value || overleafOpen.value || !hasTarget) {
+  if (!api || !shouldShowNative()) {
     // 无明确目标时停留在开始界面，绝不调用 api.open 触发后端的目录兜底。
     // 切走（别的项目、别的分区、Overleaf 视图）后，编辑器由别的页面接管；回来时要重新让宿主打开本项目。
     openedKey = ''
@@ -133,7 +142,7 @@ async function sync() {
   }
   const current = ++token
   await nextTick()
-  if (current !== token || !props.visible || !host.value) return
+  if (current !== token || !shouldShowNative()) return
   const bounds = boundsFor()
   if (!bounds || bounds.width <= 0 || bounds.height <= 0) { api.hide({ projectId: props.projectId }).catch(() => {}); return }
   const key = `${props.projectId}:${props.file || props.sourceRoot}`
@@ -154,7 +163,11 @@ async function sync() {
         mine.promise.then(clear, clear)
       }
       const result = await opening.promise
-      if (current !== token || !props.visible || overleafOpen.value) return
+      if (current !== token) return
+      if (!shouldShowNative()) {
+        api.hide({ projectId: props.projectId }).catch(() => {})
+        return
+      }
       openedKey = key
       failedKey = ''
       if (!context.value || context.value.root !== result.root || context.value.main !== result.main || context.value.papilotId !== result.papilotId || (context.value.boundPapilotId || '') !== (result.boundPapilotId || '') || context.value.name !== result.name || (context.value.relative || '') !== (result.relative || '')) {
@@ -162,8 +175,12 @@ async function sync() {
       }
       status.value = 'ready'
     }
+    if (current !== token || !shouldShowNative()) return
+    const freshBounds = boundsFor()
+    if (!freshBounds || freshBounds.width <= 0 || freshBounds.height <= 0) { api.hide({ projectId: props.projectId }).catch(() => {}); return }
+    await api.setBounds(freshBounds, { projectId: props.projectId }).catch(() => {})
+    if (current !== token || !shouldShowNative()) return
     await api.show({ projectId: props.projectId }).catch(() => {})
-    await api.setBounds(bounds, { projectId: props.projectId }).catch(() => {})
   } catch (failure) {
     if (opening?.key === key) opening = null
     if (current !== token) return
@@ -328,12 +345,19 @@ onMounted(() => {
   }) || null
   schedule()
 })
-onActivated(schedule)
+onActivated(() => {
+  active = true
+  schedule()
+})
 onDeactivated(() => {
+  active = false
+  token += 1
   openedKey = ''
   api?.hide?.({ projectId: props.projectId }).catch(() => {})
 })
 onBeforeUnmount(() => {
+  active = false
+  token += 1
   api?.hide?.({ projectId: props.projectId }).catch(() => {})
   observer?.disconnect()
   window.removeEventListener('resize', schedule)

@@ -76,7 +76,8 @@ function createServices(config = resolveConfig()) {
   const literature = new LiteratureService(database, config.userData)
   const bongmaster = new BongMasterService(config.bongmasterPath)
   const localNotes = new LocalNotesService(database.db)
-  const bongmasterEnabled = require('../package.json').releaseMode !== 'opencode' && process.env.BONGPROJECT_OPENCODE_ONLY !== '1'
+  // 便签统一存 BongProject 本地库（个人版与公开版一致，不再连接 BongMaster 数据库）。
+  const bongmasterEnabled = false
   const kimiKernelEnabled = require('../package.json').kimiKernel === true
   const chats = new ChatService(database, { dataDir: config.userData, excludeKimiUsage: !kimiKernelEnabled, skipKimiScan: !kimiKernelEnabled })
   const pdfEngine = new PdfEngineService({ binary: config.pdfEngineBinary })

@@ -374,6 +374,18 @@ const database = new DatabaseService(dbPath)
   assert.equal(opencodeUsage.total, 150, 'OpenCode 会话的 token 用量应计入统计')
   assert.equal(opencodeUsage.today, 150)
   assert.ok(opencodeUsage.models.some(model => model.model === 'deepseek/deepseek-flash' && model.tokens === 150))
+  // 主页 AI 对话（is_hub = 1）的用量单独通过 tokenUsage(0) 统计，不应混进项目统计。
+  service.upsertOpenCodeSession({ id: 'oc-hub-check', title: '主页 AI 对话', cwd: sourceDir, created_at: new Date().toISOString(), updated_at: ocStamp, archived: false, metadata: { bongproject: { hub: true } } }, [
+    { role: 'user', content: '主页问题', createdAt: Date.now(), metadata: { turnId: 'h1' } },
+    { role: 'assistant', content: '主页回答', createdAt: Date.now() + 1000, metadata: { turnId: 'h1' } }
+  ], [
+    { day: usageDayKey, model: 'deepseek/deepseek-flash', input: 40, output: 10, cacheRead: 0, cacheWrite: 0 }
+  ])
+  const hubUsage = service.tokenUsage(0)
+  assert.equal(hubUsage.today, 50, '主页 AI 对话的今日用量应可通过 tokenUsage(0) 读取')
+  assert.equal(hubUsage.total, 50)
+  assert.equal(service.tokenUsage(project.id).today, 150, '主页 AI 对话不应计入项目统计')
+  service.db.prepare('DELETE FROM chat_sessions WHERE id = ?').run('opencode:oc-hub-check')
   assert.equal(service.listSessions(project.id)[0].id, opencodeId)
   assert.equal(service.projectForSource('oc-check'), project.id)
   assert.equal(service.needsOpenCodeSync('oc-check', Date.parse(ocStamp)), false)

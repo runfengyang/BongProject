@@ -54,6 +54,7 @@ class LocalTaskService {
     `)
     const columns = this.db.prepare('PRAGMA table_info(project_tasks)').all().map(col => col.name)
     if (!columns.includes('list_id')) this.db.exec('ALTER TABLE project_tasks ADD COLUMN list_id INTEGER')
+    if (!columns.includes('deleted_at')) this.db.exec('ALTER TABLE project_tasks ADD COLUMN deleted_at TEXT')
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS project_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -110,7 +111,7 @@ class LocalTaskService {
     return this.db.prepare(`SELECT t.*,
         (SELECT count(*) FROM project_task_subtasks s WHERE s.task_id = t.id) AS subtask_count,
         (SELECT count(*) FROM project_task_attachments a WHERE a.task_id = t.id) AS attachment_count
-      FROM project_tasks t WHERE t.project_id = ? ${extraWhere}
+      FROM project_tasks t WHERE t.project_id = ? AND t.deleted_at IS NULL ${extraWhere}
       ORDER BY t.is_completed ASC, CASE WHEN t.date = '' THEN 1 ELSE 0 END, t.date ASC, t.id DESC`)
       .all(Number(projectId)).map(row => this.taskRow(row))
   }

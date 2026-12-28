@@ -694,6 +694,11 @@ function createMcpServer(context, options = {}) {
   registerTool(server, 'literature_attach', {
     title: '挂接文献附件', description: '把本机文件挂到一条文献上。', inputSchema: { projectId, itemId: id('文献 ID'), filePath: z.string() }, annotations: write
   }, ({ projectId, itemId, filePath }) => context.literature.attachPath(projectId, itemId, filePath))
+  registerTool(server, 'literature_rename_attachment', {
+    title: '重命名文献附件', description: '修改文献附件的显示文件名，可指定附件 ID；省略时重命名第一篇附件。', inputSchema: {
+      projectId, itemId: id('文献 ID'), attachmentId: id('附件 ID').optional(), name: z.string().min(1).max(300)
+    }, annotations: write
+  }, ({ projectId, itemId, attachmentId, name }) => context.literature.renameAttachment(projectId, itemId, attachmentId ?? 0, name))
   registerTool(server, 'literature_resolve_attachment', {
     title: '解析文献附件', description: '返回文献附件的绝对路径和文件名。', inputSchema: { projectId, itemId: id('文献 ID') }, annotations: read
   }, async ({ projectId, itemId }) => context.literature.resolveAttachment(projectId, itemId))

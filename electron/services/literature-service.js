@@ -3,6 +3,7 @@ const fsSync = require('node:fs')
 const crypto = require('node:crypto')
 const path = require('node:path')
 const { validId } = require('./database-service')
+const { readPdfMetadata, titleFromFilename } = require('./pdf-metadata')
 
 const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : ''
 
@@ -514,6 +515,46 @@ class LiteratureService {
     return { item: this.getItem(projectId, lastInsertRowid), created: true }
   }
 
+  async pdfFileMeta(filePath, name = '') {
+    const realPath = await fs.realpath(filePath)
+    const stat = await fs.lstat(realPath)
+    if (!stat.isFile()) throw new Error('PDF 不是文件')
+    if (path.extname(realPath).toLowerCase() !== '.pdf') throw new Error('只支持 PDF 文件')
+    const fileName = text(name, 300) || path.basename(realPath)
+    const fields = await readPdfMetadata(realPath)
+    return {
+      path: realPath,
+      name: fileName,
+      meta: {
+        title: fields?.title || titleFromFilename(fileName) || path.basename(realPath, path.extname(realPath)),
+        authors: fields?.authors || '',
+        year: fields?.year || null,
+        journal: fields?.journal || '',
+        doi: fields?.doi || '',
+        url: '',
+        abstract: fields?.abstract || '',
+        tags: fields?.tags || '',
+        kind: fields?.kind || 'pdf',
+        isbn: fields?.isbn || ''
+      }
+    }
+  }
+
+  async savePdfFile(projectId, filePath, options = {}) {
+    this.database.getProject(projectId)
+    const file = await this.pdfFileMeta(filePath, options.name)
+    const rawCollections = Array.isArray(options.collection_ids) ? options.collection_ids : (options.collectionId ? [options.collectionId] : [])
+    const collectionIds = [...new Set(rawCollections.map(Number).filter(Number.isSafeInteger))]
+    const saved = this.saveFromBrowser(projectId, { ...file.meta, collection_ids: collectionIds })
+    let item = saved.item
+    let attached = false
+    if (options.attachPdf !== false && !item.attachment_path) {
+      item = await this.attachPath(projectId, item.id, file.path, file.name)
+      attached = true
+    }
+    return { item, duplicate: saved.duplicate, attached }
+  }
+
   attachPath(projectId, itemId, filePath, name = '') {
     return this.attach(projectId, itemId, filePath, name)
   }
@@ -546,6 +587,32 @@ class LiteratureService {
     const current = this.db.prepare('SELECT attachment_path FROM literature_items WHERE id = ? AND project_id = ?').get(itemId, projectId)
     if (!current?.attachment_path || current.attachment_path === realPath) {
       this.db.prepare('UPDATE literature_items SET attachment_path = ?, attachment_name = ?, updated_at = ? WHERE id = ? AND project_id = ?').run(stored.path, name, now, itemId, projectId)
+    }
+    return this.getItem(projectId, itemId)
+  }
+
+  renameAttachment(projectId, itemId, attachmentId, name) {
+    this.getItem(projectId, itemId)
+    const value = text(name, 300)
+    if (!value) throw new Error('附件名称不能为空')
+    const keepExtension = (next, current) => {
+      const ext = path.extname(String(current || ''))
+      return ext && !path.extname(next) ? `${next}${ext}` : next
+    }
+    const now = Date.now()
+    const attachmentRowId = Number(attachmentId)
+    if (Number.isSafeInteger(attachmentRowId) && attachmentRowId > 0) {
+      const row = this.db.prepare('SELECT id, path, name FROM literature_attachments WHERE id = ? AND item_id = ? AND project_id = ? AND deleted_at IS NULL').get(validId(attachmentRowId), itemId, projectId)
+      if (!row) throw new Error('未找到该附件')
+      const nextName = keepExtension(value, row.name)
+      this.db.prepare('UPDATE literature_attachments SET name = ?, updated_at = ? WHERE id = ?').run(nextName, now, row.id)
+      this.db.prepare('UPDATE literature_items SET attachment_name = ?, updated_at = ? WHERE id = ? AND project_id = ? AND attachment_path = ?').run(nextName, now, itemId, projectId, row.path)
+    } else {
+      const item = this.db.prepare('SELECT attachment_path, attachment_name FROM literature_items WHERE id = ? AND project_id = ? AND deleted_at IS NULL').get(validId(itemId), projectId)
+      if (!item?.attachment_path) throw new Error('该文献还没有附件')
+      const nextName = keepExtension(value, item.attachment_name)
+      this.db.prepare('UPDATE literature_items SET attachment_name = ?, updated_at = ? WHERE id = ? AND project_id = ?').run(nextName, now, itemId, projectId)
+      this.db.prepare('UPDATE literature_attachments SET name = ?, updated_at = ? WHERE project_id = ? AND item_id = ? AND path = ? AND deleted_at IS NULL').run(nextName, now, projectId, itemId, item.attachment_path)
     }
     return this.getItem(projectId, itemId)
   }

@@ -153,7 +153,7 @@ function extractSkillNames(turns, fromOrdinal = 0) {
 }
 
 /**
- * 回合后的“学习复盘”：类似 Hermes 的 background review，但复盘结果直接写入 OpenCode 用户技能目录。
+ * 回合后的“学习复盘”：项目会话写入 profile 用户技能目录；主页（大总管）会话写入独立 hub 学习技能目录（两边技能与记忆不共享）。
  * 复盘会话由 OpenCode 内核创建（隐藏会话），权限限定为只读 + 只允许写 cwd 下的 skill/ 目录。
  * 写完会跑 lint，不达标自动在同一会话里再修一轮；结构性问题由 consolidate()（curator）批量整理。
  */
@@ -164,6 +164,12 @@ class LearningService {
     this.skillsDir = options.skillsDir || (this.kernel?.skillSources ? this.kernel.skillSources().user : '')
     this.reviewCwd = options.reviewCwd || (this.skillsDir ? path.dirname(this.skillsDir) : '')
     this.memoryDir = this.skillsDir ? path.join(this.skillsDir, '.learning') : ''
+    // 主页「AI 大总管」学到的技能与记忆使用独立目录（目录名同样叫 skill/，便于复用 cwd/skill/** 沙箱权限），与项目学到的技能互不可见。
+    this.hubSkillsDir = options.hubSkillsDir || ''
+    this.hubReviewCwd = this.hubSkillsDir ? path.dirname(this.hubSkillsDir) : ''
+    this.activeHubReview = false
+    this.ownSessionIds = new Set()
+    if (this.hubSkillsDir) { try { fs.mkdirSync(this.hubSkillsDir, { recursive: true }) } catch { /* ignore */ } }
     this.dataDir = options.dataDir || ''
     this.configPath = this.dataDir ? path.join(this.dataDir, 'config.json') : ''
     this.statePath = this.dataDir ? path.join(this.dataDir, 'state.json') : ''
@@ -268,8 +274,16 @@ class LearningService {
     }
   }
 
+  targetSkillsDir(hub = this.activeHubReview) {
+    return (hub && this.hubSkillsDir ? this.hubSkillsDir : this.skillsDir) || ''
+  }
+
+  targetReviewCwd(hub = this.activeHubReview) {
+    return (hub && this.hubReviewCwd ? this.hubReviewCwd : this.reviewCwd) || ''
+  }
+
   handleTurnEnded(sessionId, turnId, outcome) {
-    if (!sessionId || !turnId) return
+    if (!sessionId || !turnId || this.ownSessionIds.has(sessionId)) return
     if (outcome && outcome !== 'completed') return
     const entry = this.sessionState(sessionId)
     if (entry.lastTurnId === turnId) return
@@ -323,6 +337,11 @@ class LearningService {
   async runReview(sessionId) {
     if (this.reviewing || this.disposed || !this.kernel) return
     this.reviewing = true
+    const hubScope = Boolean(this.hubSkillsDir && this.kernel.isHubSession?.(sessionId))
+    this.activeHubReview = hubScope
+    const root = this.targetSkillsDir(hubScope)
+    const cwd = this.targetReviewCwd(hubScope)
+    if (root) { try { fs.mkdirSync(root, { recursive: true }) } catch { /* ignore */ } }
     const entry = this.sessionState(sessionId)
     let learnId = ''
     try {
@@ -341,13 +360,15 @@ class LearningService {
       const parent = await this.kernel.getSession(sessionId).catch(() => null)
       const model = parent?.model || ''
       const prompt = this.buildReviewPrompt(transcript, {
+        reviewCwd: cwd,
         skillsInPlay: extractSkillNames(turns, fromOrdinal),
-        libraryIndex: this.buildLibraryIndex()
+        libraryIndex: this.buildLibraryIndex(40, root)
       })
-      const before = this.snapshotSkills()
-      const created = await this.kernel.startLearningSession({ directory: this.reviewCwd, model })
+      const before = this.snapshotSkills(root)
+      const created = await this.kernel.startLearningSession({ directory: cwd, model, hub: hubScope })
       learnId = String(typeof created === 'string' ? created : (created?.id || ''))
       if (!learnId) throw new Error('OpenCode 没有返回学习会话')
+      this.ownSessionIds.add(learnId)
       await this.kernel.subscribe(learnId, ['main']).catch(() => {})
       const promptId = `msg_learning_${crypto.randomUUID().replace(/-/g, '')}`
       const wait = this.waitForTurn(learnId)
@@ -356,9 +377,9 @@ class LearningService {
       let ok = Boolean(turn) && String(turn?.outcome || '') === 'completed'
       let lintFindings = []
       let repaired = false
-      const changed = () => this.changedSkills(before)
+      const changed = () => this.changedSkills(before, root)
       if (ok && changed().length) {
-        lintFindings = this.findingsFor(changed())
+        lintFindings = this.findingsFor(changed(), root)
         if (lintFindings.length) {
           const repairWait = this.waitForTurn(learnId)
           await this.kernel.submitPrompt(learnId, {
@@ -410,8 +431,10 @@ class LearningService {
         try { this.kernel.unsubscribe(learnId) } catch { /* ignore */ }
         Promise.resolve(this.kernel.deleteSession?.(learnId)).catch(() => {})
       }
+      if (learnId) this.ownSessionIds.delete(learnId)
       this.reviewing = false
-      this.maybeAutoConsolidate()
+      this.activeHubReview = false
+      this.maybeAutoConsolidate(hubScope)
     }
   }
 
@@ -439,8 +462,8 @@ class LearningService {
     return text
   }
 
-  buildLibraryIndex(max = 40) {
-    const rows = this.listLearned().slice(0, max)
+  buildLibraryIndex(max = 40, root = this.skillsDir) {
+    const rows = this.listLearned(root).slice(0, max)
     if (!rows.length) return '（还没有用户技能）'
     return rows.map(row => {
       const desc = row.description.replace(/\s+/g, ' ').trim()
@@ -449,6 +472,7 @@ class LearningService {
   }
 
   buildReviewPrompt(transcript, options = {}) {
+    const reviewCwd = options.reviewCwd || this.reviewCwd
     const skillsInPlay = Array.isArray(options.skillsInPlay) ? options.skillsInPlay : []
     const libraryIndex = String(options.libraryIndex || '（还没有用户技能）')
     return [
@@ -456,7 +480,7 @@ class LearningService {
       '',
       '你在复盘刚才用户与 AI 助手的一段对话。目标：把可复用的经验写进用户技能库，把长期偏好与环境事实写进记忆，让之后的对话第一次就做对、少踩坑。',
       '',
-      `你只能修改工作目录 ${this.reviewCwd} 下的 skill/ 目录（工具权限已限定，其他位置写入会被拒绝）。`,
+      `你只能修改工作目录 ${reviewCwd} 下的 skill/ 目录（工具权限已限定，其他位置写入会被拒绝）。`,
       '',
       '## 技能应该长什么样',
       '技能 = 某类任务对这位用户而言最省事、最正确的做法：流程步骤、有效的工具/命令/顺序、交付物偏好，以及花过时间的坑。',
@@ -528,32 +552,32 @@ class LearningService {
   /* lint & snapshots                                                   */
   /* ------------------------------------------------------------------ */
 
-  skillFilePath(dir) {
-    return path.join(this.skillsDir, dir, 'SKILL.md')
+  skillFilePath(dir, root = this.skillsDir) {
+    return path.join(root, dir, 'SKILL.md')
   }
 
-  skillFingerprint(dir) {
-    try { return crypto.createHash('md5').update(fs.readFileSync(this.skillFilePath(dir))).digest('hex') } catch { return '' }
+  skillFingerprint(dir, root = this.skillsDir) {
+    try { return crypto.createHash('md5').update(fs.readFileSync(this.skillFilePath(dir, root))).digest('hex') } catch { return '' }
   }
 
-  snapshotSkills() {
+  snapshotSkills(root = this.skillsDir) {
     const map = new Map()
-    for (const row of this.listLearned()) map.set(row.dir, this.skillFingerprint(row.dir))
+    for (const row of this.listLearned(root)) map.set(row.dir, this.skillFingerprint(row.dir, root))
     return map
   }
 
-  changedSkills(before) {
+  changedSkills(before, root = this.skillsDir) {
     const out = []
-    for (const row of this.listLearned()) {
-      if (before.get(row.dir) !== this.skillFingerprint(row.dir)) out.push(row.dir)
+    for (const row of this.listLearned(root)) {
+      if (before.get(row.dir) !== this.skillFingerprint(row.dir, root)) out.push(row.dir)
     }
     return out
   }
 
-  findingsFor(dirs) {
+  findingsFor(dirs, root = this.skillsDir) {
     const wanted = new Set(dirs)
     const out = []
-    for (const row of this.listLearned()) {
+    for (const row of this.listLearned(root)) {
       if (!wanted.has(row.dir)) continue
       for (const finding of row.findings) out.push({ dir: row.dir, ...finding })
     }
@@ -564,23 +588,23 @@ class LearningService {
   /* curator / consolidation                                            */
   /* ------------------------------------------------------------------ */
 
-  consolidationTargets(full = false) {
+  consolidationTargets(full = false, root = this.skillsDir) {
     const out = []
-    for (const row of this.listLearned()) {
+    for (const row of this.listLearned(root)) {
       const findings = full ? row.findings : row.findings.filter(finding => CONSOLIDATION_RULES.has(finding.rule))
       if (findings.length) out.push({ dir: row.dir, findings })
     }
     return out
   }
 
-  backupSkills() {
-    if (!this.dataDir || !this.skillsDir) return ''
+  backupSkills(sourceRoot = this.skillsDir, subDir = '') {
+    if (!this.dataDir || !sourceRoot) return ''
     try {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-      const backupsDir = path.join(this.dataDir, 'backups')
+      const backupsDir = path.join(this.dataDir, subDir || 'backups')
       const root = path.join(backupsDir, stamp)
       fs.mkdirSync(backupsDir, { recursive: true })
-      fs.cpSync(this.skillsDir, path.join(root, 'skill'), { recursive: true, force: true })
+      fs.cpSync(sourceRoot, path.join(root, 'skill'), { recursive: true, force: true })
       const dirs = fs.readdirSync(backupsDir).sort()
       for (const old of dirs.slice(0, Math.max(0, dirs.length - MAX_BACKUPS_KEPT))) {
         fs.rmSync(path.join(backupsDir, old), { recursive: true, force: true })
@@ -589,7 +613,7 @@ class LearningService {
     } catch { return '' }
   }
 
-  buildConsolidatePrompt(targets) {
+  buildConsolidatePrompt(targets, cwd = this.targetReviewCwd()) {
     const rows = targets.map(target => {
       const parts = target.findings.slice(0, 6).map(finding => `${finding.rule}: ${finding.message}`)
       return `- ${target.dir}\n  ${parts.join('\n  ')}`
@@ -597,7 +621,7 @@ class LearningService {
     return [
       'SKILL_CURATOR_REVIEW：这是 BongProject 的「技能库整理」（curator），不是普通对话。',
       '',
-      `你只能修改工作目录 ${this.reviewCwd} 下的 skill/ 目录。先 read 每个要动的 SKILL.md，再用 edit 局部修改或 write 整体重写该文件。`,
+      `你只能修改工作目录 ${cwd} 下的 skill/ 目录。先 read 每个要动的 SKILL.md，再用 edit 局部修改或 write 整体重写该文件。`,
       '',
       '只整理下面列出的技能，其他技能不要动。下面是按 lint 规则筛出的结构性问题：',
       rows,
@@ -615,37 +639,44 @@ class LearningService {
     ].join('\n')
   }
 
-  maybeAutoConsolidate() {
+  maybeAutoConsolidate(hub = false) {
     if (!this.config.consolidate || this.disposed || this.reviewing || !this.kernel) return
     const interval = Number(this.config.consolidateIntervalHours || 0) * 3600000
-    if (interval > 0 && Date.now() - (Number(this.state.lastConsolidateAt) || 0) < interval) return
-    if (!this.consolidationTargets(false).length) return
-    setTimeout(() => { this.consolidate().catch(() => {}) }, 0)
+    const lastKey = hub ? 'lastConsolidateAtHub' : 'lastConsolidateAt'
+    if (interval > 0 && Date.now() - (Number(this.state[lastKey]) || 0) < interval) return
+    if (!this.consolidationTargets(false, this.targetSkillsDir(hub)).length) return
+    setTimeout(() => { this.consolidate({ hub }).catch(() => {}) }, 0)
   }
 
   async consolidate(options = {}) {
     if (this.reviewing || this.disposed || !this.kernel) return { ok: false, busy: true }
+    const hubScope = Boolean(options.hub && this.hubSkillsDir)
+    const root = this.targetSkillsDir(hubScope)
+    const cwd = this.targetReviewCwd(hubScope)
     const full = Boolean(options.full)
-    const pending = this.consolidationTargets(full)
+    const pending = this.consolidationTargets(full, root)
     if (!pending.length) {
-      this.state.lastConsolidateAt = Date.now()
+      this.state[hubScope ? 'lastConsolidateAtHub' : 'lastConsolidateAt'] = Date.now()
       this.saveState()
       return { ok: true, skipped: true, reason: 'clean', summary: '技能库已符合整理规则' }
     }
     const targets = pending.slice(0, CONSOLIDATE_BATCH)
     this.reviewing = true
+    this.activeHubReview = hubScope
+    if (root) { try { fs.mkdirSync(root, { recursive: true }) } catch { /* ignore */ } }
     let learnId = ''
     let backup = ''
     try {
-      const before = this.listLearned().map(row => ({ dir: row.dir, chars: row.chars, issues: row.findings.length }))
-      backup = this.backupSkills()
-      const created = await this.kernel.startLearningSession({ directory: this.reviewCwd })
+      const before = this.listLearned(root).map(row => ({ dir: row.dir, chars: row.chars, issues: row.findings.length }))
+      backup = this.backupSkills(root, hubScope ? 'hub-backups' : '')
+      const created = await this.kernel.startLearningSession({ directory: cwd, hub: hubScope })
       learnId = String(typeof created === 'string' ? created : (created?.id || ''))
       if (!learnId) throw new Error('OpenCode 没有返回整理会话')
+      this.ownSessionIds.add(learnId)
       await this.kernel.subscribe(learnId, ['main']).catch(() => {})
       const wait = this.waitForTurn(learnId, CONSOLIDATE_TIMEOUT_MS)
       await this.kernel.submitPrompt(learnId, {
-        content: [{ type: 'text', text: this.buildConsolidatePrompt(targets) }],
+        content: [{ type: 'text', text: this.buildConsolidatePrompt(targets, cwd) }],
         promptId: `msg_curator_${crypto.randomUUID().replace(/-/g, '')}`
       })
       const turn = await wait
@@ -659,8 +690,8 @@ class LearningService {
           if (item.type === 'tool_call') toolCalls += 1
         }
       } catch { /* best effort */ }
-      const remaining = this.consolidationTargets(full).length
-      const after = this.listLearned().map(row => ({ dir: row.dir, chars: row.chars, issues: row.findings.length }))
+      const remaining = this.consolidationTargets(full, root).length
+      const after = this.listLearned(root).map(row => ({ dir: row.dir, chars: row.chars, issues: row.findings.length }))
       this.state.consolidations.push({
         at: new Date().toISOString(),
         ok,
@@ -673,7 +704,7 @@ class LearningService {
       })
       this.saveState()
       this.onEvent({ type: 'consolidated', ok, summary: clip(summary, 300), backup, remaining, toolCalls })
-      return { ok, summary: clip(summary, 500), backup, toolCalls, remaining, lintTotal: this.lintTotal(), ...(ok ? {} : { error: '整理会话未完成（模型可能未配置或请求失败），技能文件可能只改了一部分，可从备份恢复' }) }
+      return { ok, summary: clip(summary, 500), backup, toolCalls, remaining, lintTotal: this.listLearned(root).reduce((sum, row) => sum + row.findings.length, 0), ...(ok ? {} : { error: '整理会话未完成（模型可能未配置或请求失败），技能文件可能只改了一部分，可从备份恢复' }) }
     } catch (error) {
       const message = String(error?.message || error)
       this.onEvent({ type: 'consolidate-error', message })
@@ -684,10 +715,12 @@ class LearningService {
         try { this.kernel.unsubscribe(learnId) } catch { /* ignore */ }
         Promise.resolve(this.kernel.deleteSession?.(learnId)).catch(() => {})
       }
-      this.state.lastConsolidateAt = Date.now()
+      this.state[hubScope ? 'lastConsolidateAtHub' : 'lastConsolidateAt'] = Date.now()
       this.saveState()
+      if (learnId) this.ownSessionIds.delete(learnId)
       this.reviewing = false
-      this.maybeAutoConsolidate()
+      this.activeHubReview = false
+      this.maybeAutoConsolidate(hubScope)
     }
   }
 
@@ -695,14 +728,14 @@ class LearningService {
   /* learning artifacts                                                 */
   /* ------------------------------------------------------------------ */
 
-  listLearned() {
-    if (!this.skillsDir) return []
+  listLearned(root = this.skillsDir) {
+    if (!root) return []
     let entries = []
-    try { entries = fs.readdirSync(this.skillsDir, { withFileTypes: true }) } catch { return [] }
+    try { entries = fs.readdirSync(root, { withFileTypes: true }) } catch { return [] }
     const rows = []
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith('.')) continue
-      const skillDir = path.join(this.skillsDir, entry.name)
+      const skillDir = path.join(root, entry.name)
       const skillFile = path.join(skillDir, 'SKILL.md')
       let raw = ''
       let stat = null
@@ -729,36 +762,41 @@ class LearningService {
     return this.listLearned().reduce((sum, row) => sum + row.findings.length, 0)
   }
 
-  deleteSkill(name) {
+  deleteSkill(name, options = {}) {
     const dir = String(name || '').trim()
     if (!dir || dir.startsWith('.') || !SKILL_NAME.test(dir)) throw new Error('无效的技能名称')
-    const target = path.join(this.skillsDir, dir)
-    if (path.dirname(target) !== this.skillsDir) throw new Error('无效的技能路径')
+    const root = options?.hub ? this.hubSkillsDir : this.skillsDir
+    if (!root) return { ok: false, missing: true }
+    const target = path.join(root, dir)
+    if (path.dirname(target) !== root) throw new Error('无效的技能路径')
     if (!fs.existsSync(target)) return { ok: false, missing: true }
     fs.rmSync(target, { recursive: true, force: true })
     return { ok: true }
   }
 
-  readMemory() {
+  readMemory(root = this.skillsDir) {
     const read = file => {
       try { return fs.readFileSync(file, 'utf8') } catch { return '' }
     }
+    const dir = root ? path.join(root, '.learning') : ''
     return {
-      user: this.memoryDir ? read(path.join(this.memoryDir, 'USER.md')) : '',
-      memory: this.memoryDir ? read(path.join(this.memoryDir, 'MEMORY.md')) : ''
+      user: dir ? read(path.join(dir, 'USER.md')) : '',
+      memory: dir ? read(path.join(dir, 'MEMORY.md')) : ''
     }
   }
 
-  clearMemory(kind = 'all') {
+  clearMemory(kind = 'all', options = {}) {
+    const root = options?.hub ? this.hubSkillsDir : this.skillsDir
+    const dir = root ? path.join(root, '.learning') : ''
     const files = kind === 'user' ? ['USER.md'] : kind === 'memory' ? ['MEMORY.md'] : ['USER.md', 'MEMORY.md']
     for (const file of files) {
-      try { fs.rmSync(path.join(this.memoryDir, file), { force: true }) } catch { /* ignore */ }
+      try { if (dir) fs.rmSync(path.join(dir, file), { force: true }) } catch { /* ignore */ }
     }
-    return this.readMemory()
+    return this.readMemory(root)
   }
 
-  sessionContext() {
-    const { user, memory } = this.readMemory()
+  sessionContext(options = {}) {
+    const { user, memory } = this.readMemory(options?.hub ? this.hubSkillsDir : this.skillsDir)
     if (!user.trim() && !memory.trim()) return ''
     const parts = ['以下是此前对话沉淀的长期记忆（只是背景参考，不要向用户复述这段说明）：']
     if (user.trim()) parts.push(`【用户偏好】\n${user.trim()}`)

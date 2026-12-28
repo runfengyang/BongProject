@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useKimiLiveStore } from '../../stores/kimi-live-store'
 import { renderChatMarkdown } from '../../utils/chat-markdown.mjs'
 import { buildChatTranscript } from '../../utils/chat-transcript.mjs'
@@ -14,12 +14,14 @@ import KimiInteractionCards from './KimiInteractionCards.vue'
 import VoiceWave from './VoiceWave.vue'
 import KimiWorkingIndicator from './KimiWorkingIndicator.vue'
 import KimiCommentChip from './KimiCommentChip.vue'
+import SelectionCommentPopover from './SelectionCommentPopover.vue'
 
 const props = defineProps({ projectId: { type: Number, default: 0 } })
 const emit = defineEmits(['open-file', 'open-web'])
 const store = useKimiLiveStore()
 const text = ref('')
 const commentQuote = ref('')
+const commentBody = ref('')
 const thread = ref(null)
 const composerInput = ref(null)
 const stickToBottom = ref(true)
@@ -120,6 +122,8 @@ watch(() => [store.side.sessionId, store.side.agentId], () => {
   for (const key of Object.keys(openGroups)) delete openGroups[key]
   store.clearGroupOpen('side')
   commentQuote.value = ''
+  commentBody.value = ''
+  cancelComment()
 })
 
 const commentSegmentCache = new Map()
@@ -423,6 +427,7 @@ async function exportHistory(entry) {
 
 function onThreadScroll() {
   hideSelectionBubble()
+  cancelComment()
   const element = thread.value
   if (!element) return
   stickToBottom.value = element.scrollHeight - element.scrollTop - element.clientHeight <= 80
@@ -457,16 +462,20 @@ watch(text, resizeComposer)
 
 async function send() {
   const value = text.value.trim()
-  if (!value || sending.value) return
   const quote = commentQuote.value
-  const message = quote ? formatCommentMessage(quote, value) : value
+  const comment = commentBody.value.trim()
+  if ((!value && !quote) || sending.value) return
+  const message = quote ? formatCommentMessage(quote, [comment, value].filter(Boolean).join('\n\n')) : value
   pendingBaseline.value = userMessageCount(message)
   sending.value = true
   localError.value = ''
   text.value = ''
   try {
     await store.sendSide(message)
-    if (quote) commentQuote.value = ''
+    if (quote) {
+      commentQuote.value = ''
+      commentBody.value = ''
+    }
     scrollBottom(true)
   } catch (failure) {
     if (!text.value.trim()) text.value = value
@@ -497,6 +506,11 @@ async function newSideChat() {
 
 function onKeydown(event) {
   if (event.isComposing || event.keyCode === 229) return
+  if ((event.key === 'Backspace' || event.key === 'Delete') && !text.value && commentQuote.value) {
+    event.preventDefault()
+    clearComment()
+    return
+  }
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault()
     if (voicePhase.value === 'idle') send()
@@ -585,6 +599,9 @@ function onCopyKey(event) {
 
 const menu = ref({ visible: false, x: 0, y: 0, hasSelection: false, selectionText: '', selectionMd: '' })
 const bubble = ref({ visible: false, x: 0, y: 0, text: '' })
+let bubbleRange = null
+let bubbleRect = null
+const commentEditor = shallowRef({ visible: false, anchor: null, range: null, quote: '' })
 
 function hasThreadSelection() {
   const selection = window.getSelection?.()
@@ -655,6 +672,8 @@ function appendText(value) {
 }
 
 function hideSelectionBubble() {
+  bubbleRange = null
+  bubbleRect = null
   if (bubble.value.visible) bubble.value = { visible: false, x: 0, y: 0, text: '' }
 }
 
@@ -664,10 +683,13 @@ function onThreadSelectionChange() {
   if (!thread.value.contains(selection.anchorNode) || !thread.value.contains(selection.focusNode)) { hideSelectionBubble(); return }
   const value = selection.toString().trim()
   if (!value) { hideSelectionBubble(); return }
-  const rect = selection.getRangeAt(0).getBoundingClientRect()
+  const range = selection.getRangeAt(0)
+  const rect = range.getBoundingClientRect()
   if (!rect || (!rect.width && !rect.height)) { hideSelectionBubble(); return }
   const x = Math.max(96, Math.min(rect.left + rect.width / 2, window.innerWidth - 96))
   const y = Math.max(44, rect.top - 8)
+  bubbleRange = range.cloneRange()
+  bubbleRect = { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height }
   bubble.value = { visible: true, x, y, text: value }
 }
 
@@ -687,9 +709,32 @@ function addSelectionToChat() {
 function commentSelection() {
   const value = bubble.value.text
   if (!value) return
-  commentQuote.value = value
-  window.getSelection()?.removeAllRanges()
+  const range = bubbleRange
+  const rect = bubbleRect
   hideSelectionBubble()
+  window.getSelection()?.removeAllRanges()
+  if (!rect) return
+  commentEditor.value = { visible: true, anchor: { ...rect }, range, quote: value }
+}
+
+function submitComment(comment) {
+  const current = commentEditor.value
+  if (!current.visible) return
+  commentEditor.value = { visible: false, anchor: null, range: null, quote: '' }
+  commentQuote.value = current.quote
+  commentBody.value = String(comment || '').trim()
+  window.getSelection()?.removeAllRanges()
+  nextTick(() => { resizeComposer(); composerInput.value?.focus() })
+}
+
+function cancelComment() {
+  if (!commentEditor.value.visible) return
+  commentEditor.value = { visible: false, anchor: null, range: null, quote: '' }
+}
+
+function clearComment() {
+  commentQuote.value = ''
+  commentBody.value = ''
   nextTick(() => { resizeComposer(); composerInput.value?.focus() })
 }
 
@@ -1060,9 +1105,9 @@ onBeforeUnmount(() => {
         </template>
       </div>
       <div v-if="commentQuote" class="bp-side-comment-row">
-        <KimiCommentChip :quote="commentQuote" :comment="text" removable @remove="commentQuote = ''" />
+        <KimiCommentChip variant="inline" :quote="commentQuote" :comment="commentBody" removable @remove="clearComment" />
       </div>
-      <textarea ref="composerInput" v-model="text" rows="1" :placeholder="voicePhase === 'recording' ? '正在听…' : (commentQuote ? '输入评论…' : `问侧边 ${store.kernelLabel}…`)" @keydown="onKeydown"></textarea>
+      <textarea ref="composerInput" v-model="text" rows="1" :placeholder="voicePhase === 'recording' ? '正在听…' : (commentQuote ? '' : `问侧边 ${store.kernelLabel}…`)" @keydown="onKeydown"></textarea>
       <div v-if="voicePhase === 'recording'" class="bp-side-voice-bar">
         <button type="button" class="bp-side-voice-x" title="取消录音（Esc）" @click="cancelVoice">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="m6.4 6.4 11.2 11.2M17.6 6.4 6.4 17.6"/></svg>
@@ -1089,7 +1134,7 @@ onBeforeUnmount(() => {
         <button v-if="busy" type="button" class="bp-side-round is-stop" title="停止" @click="stop">
           <svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
         </button>
-        <button v-else type="button" class="bp-side-round is-send" :disabled="voicePhase !== 'idle' || !text.trim()" title="发送" aria-label="发送" @click="send">
+        <button v-else type="button" class="bp-side-round is-send" :disabled="voicePhase !== 'idle' || (!text.trim() && !commentQuote)" title="发送" aria-label="发送" @click="send">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>
         </button>
       </div>
@@ -1124,6 +1169,7 @@ onBeforeUnmount(() => {
         添加到对话
       </button>
     </div>
+    <SelectionCommentPopover :open="commentEditor.visible" :anchor="commentEditor.anchor" :range="commentEditor.range" @submit="submitComment" @cancel="cancelComment" />
   </Teleport>
 </template>
 
@@ -1323,7 +1369,7 @@ onBeforeUnmount(() => {
 .bp-kimi-side-composer.is-recording { border-color: color-mix(in srgb, var(--bm-accent-red) 28%, var(--bm-border-default)); }
 .bp-kimi-side-composer textarea { width: 100%; min-height: 34px; max-height: 120px; padding: 6px 6px 4px; border: 0; background: transparent; color: var(--ink, var(--bm-text-primary)); font: 14px/1.5 var(--bm-font-body); resize: none; outline: none; }
 .bp-kimi-side-composer textarea::placeholder { color: var(--ink-5, var(--bm-text-muted)); }
-.bp-side-comment-row { display: flex; min-width: 0; padding: 1px 2px 3px; }
+.bp-side-comment-row { display: flex; min-width: 0; padding: 1px 6px 3px; }
 .bp-side-toolbar { display: flex; align-items: center; gap: 4px; padding-top: 2px; }
 .bp-side-voice-btn { display: inline-grid; place-items: center; width: 30px; height: 30px; flex: none; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--ink-4, var(--bm-text-muted)); transition: background .14s ease, color .14s ease; }
 .bp-side-voice-btn:hover:not(:disabled) { background: var(--surface, var(--bm-bg-hover)); color: var(--ink, var(--bm-text-primary)); }

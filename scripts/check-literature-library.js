@@ -11,6 +11,28 @@ const libraryDir = path.join(userData, 'literature')
 const sourceA = path.join(tmp, 'paper.pdf')
 const sourceB = path.join(tmp, 'paper-copy.pdf')
 const sourceC = path.join(tmp, 'extra.pdf')
+function samplePdf(title, author) {
+  const stream = 'BT /F1 24 Tf 72 720 Td (Sample) Tj ET'
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Title (${title}) /Author (${author}) >>`
+  ]
+  let pdf = '%PDF-1.4\n'
+  const offsets = [0]
+  objects.forEach((object, index) => {
+    offsets.push(pdf.length)
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  for (let index = 1; index <= objects.length; index += 1) pdf += `${String(offsets[index]).padStart(10, '0')} 00000 n \n`
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R /Info 6 0 R >>\nstartxref\n${xref}\n%%EOF`
+  return Buffer.from(pdf, 'latin1')
+}
 const bytes = Buffer.from(`%PDF-1.4\n${'x'.repeat(4096)}`)
 fs.writeFileSync(sourceA, bytes)
 fs.writeFileSync(sourceB, bytes)
@@ -87,6 +109,37 @@ const db = database.db
   assert.deepEqual(moved[0].collection_ids, [])
   assert.throws(() => service.setCollections(project.id, [999999], [collectionA.id], 'add'), /未找到/)
   assert.throws(() => service.setCollections(other.id, [item.id], [collectionA.id], 'add'), /分类不存在|未找到/)
+
+  const workbenchPdf = path.join(tmp, 'workbench-save.pdf')
+  fs.writeFileSync(workbenchPdf, samplePdf('Saved From Workbench', 'Ada Lovelace'))
+  const pdfMeta = await service.pdfFileMeta(workbenchPdf, 'workbench-save.pdf')
+  assert.equal(pdfMeta.meta.title, 'Saved From Workbench')
+  assert.equal(pdfMeta.meta.authors, 'Ada Lovelace')
+  const savedPdf = await service.savePdfFile(project.id, workbenchPdf, { collectionId: collectionA.id })
+  assert.equal(savedPdf.duplicate, false)
+  assert.equal(savedPdf.attached, true)
+  assert.equal(savedPdf.item.title, 'Saved From Workbench')
+  assert.equal(savedPdf.item.attachments.length, 1)
+  assert.equal(savedPdf.item.attachments[0].name, 'workbench-save.pdf')
+  assert.ok(savedPdf.item.attachments[0].path.startsWith(`${libraryDir}${path.sep}`), '保存到文献库时应同时复制 PDF 到库内')
+  assert.deepEqual(savedPdf.item.collection_ids, [collectionA.id])
+  const savedAgain = await service.savePdfFile(project.id, workbenchPdf)
+  assert.equal(savedAgain.duplicate, true)
+  assert.equal(savedAgain.item.id, savedPdf.item.id)
+  assert.equal(savedAgain.attached, false)
+
+  const attachmentId = savedPdf.item.attachments[0].id
+  const renamedAttachment = service.renameAttachment(project.id, savedPdf.item.id, attachmentId, 'Renamed Paper')
+  assert.equal(renamedAttachment.attachments[0].name, 'Renamed Paper.pdf', '未填写扩展名时应沿用原扩展名')
+  assert.equal(renamedAttachment.attachment_name, 'Renamed Paper.pdf')
+  const renamedWithExt = service.renameAttachment(project.id, savedPdf.item.id, attachmentId, 'Another.pdf')
+  assert.equal(renamedWithExt.attachments[0].name, 'Another.pdf')
+  assert.equal(service.getItem(project.id, savedPdf.item.id).attachments[0].name, 'Another.pdf')
+  assert.throws(() => service.renameAttachment(project.id, savedPdf.item.id, attachmentId, '   '), /不能为空/)
+  assert.throws(() => service.renameAttachment(project.id, savedPdf.item.id, 999999, 'x.pdf'), /未找到该附件/)
+  const legacyRenamed = service.renameAttachment(project.id, legacy.id, 0, 'legacy renamed')
+  assert.equal(legacyRenamed.attachments[0].name, 'legacy renamed.pdf')
+  assert.equal(legacyRenamed.attachment_name, 'legacy renamed.pdf')
   console.log('literature library check passed')
 })().catch(error => {
   console.error(error)

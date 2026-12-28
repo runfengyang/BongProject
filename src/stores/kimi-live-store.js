@@ -125,7 +125,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
   const runningProjects = reactive({})
   const sessionProjectCache = reactive(new Map())
   const taskOutput = reactive({})
-  const draft = reactive({ active: false, cwd: '', roots: [], projectId: null, title: '', model: '', thinking: '', permissionMode: '', planMode: false, swarmMode: false, owner: '' })
+  const draft = reactive({ active: false, hub: false, cwd: '', roots: [], projectId: null, title: '', model: '', thinking: '', permissionMode: '', planMode: false, swarmMode: false, owner: '' })
   const listeners = new Set()
 
   let timer = null
@@ -1076,11 +1076,12 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     const mode = kernelMode.value
     const target = String(id || '')
     const workspace = workspaceId.value
+    const hubDraft = Boolean(draft.active && draft.hub)
     const stillCurrent = () => kernelMode.value === mode && (target ? sessionId.value === target : workspaceId.value === workspace)
     try {
       let next = []
       if (target) next = await api.skills(target)
-      else if (workspace) next = await api.workspaceSkills(workspace)
+      else if (workspace) next = await api.workspaceSkills(workspace, { hub: hubDraft })
       else if (mode === 'opencode') next = await api.skills('')
       if (!stillCurrent()) return skills.value
       skills.value = Array.isArray(next) ? next : []
@@ -1451,6 +1452,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     await closeSession()
     await stopDraftSession()
     draft.active = true
+    draft.hub = Boolean(options.hub)
     draft.cwd = String(options.cwd || options.roots?.[0] || '')
     draft.roots = Array.isArray(options.roots) ? options.roots : []
     draft.projectId = Number.isInteger(Number(options.projectId)) && Number(options.projectId) > 0 ? Number(options.projectId) : null
@@ -1473,6 +1475,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
 
   async function stopDraftSession() {
     draft.active = false
+    draft.hub = false
     draft.cwd = ''
     draft.roots = []
     draft.projectId = null
@@ -1484,7 +1487,15 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     if (!api) throw new Error('Kimi 集成不可用')
     if (!draft.cwd) throw new Error('请先选择项目目录')
     const config = draftAgentConfig()
-    const session = await api.createSession({ cwd: draft.cwd, workspaceId: workspaceId.value || undefined, projectId: draft.projectId || undefined, title: draft.title || undefined, agentConfig: config })
+    const session = await api.createSession({
+      cwd: draft.cwd,
+      workspaceId: workspaceId.value || undefined,
+      projectId: draft.projectId || undefined,
+      hub: Boolean(draft.hub),
+      metadata: draft.hub ? { bongproject: { hub: true } } : undefined,
+      title: draft.title || undefined,
+      agentConfig: config
+    })
     if (!session?.id) throw new Error('Kimi 没有返回新会话')
     const owner = draft.owner
     draft.active = false

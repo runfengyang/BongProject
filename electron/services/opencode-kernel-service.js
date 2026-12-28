@@ -10,6 +10,21 @@ const Database = require('better-sqlite3')
 const START_TIMEOUT = 30000
 const REQUEST_TIMEOUT = 20000
 const UPLOAD_LIMIT = 200 * 1024 * 1024
+// 与 chat-service.js 的 OPENCODE_SYNC_VERSION 保持一致；v3 修复未完成消息被重复追加。
+const OPENCODE_SYNC_VERSION = 3
+// 全局技能清单瘦身（skill-listing.json 可关闭）：OpenCode 每个会话都会把已注册技能的
+// name+description 注入 system prompt，用户 ~/.agents/skills 等目录里的几百个通用技能约 3 万 tokens。
+// 把它们镜像到 profile/skill-index/，仅在 frontmatter 加 metadata.opencode/autoinvoke: false（不进自动清单，
+// 但仍在 /api/skill 与 skill 工具里可加载），只保留常用白名单自动列出。
+const SKILL_LISTING_VERSION = 1
+const DEFAULT_SKILL_AUTO_LIST = [
+  'using-superpowers', 'bongproject', 'writing-style-english', 'verification-before-completion',
+  'pdf', 'brainstorming', 'plot-style', 'data_coding_style', 'get-available-resources',
+  'test-driven-development', 'latex-document-skill', 'parallel-web', 'finance-library',
+  'my-chinese-style', 'latex-table', 'blocked-page-recovery', 'paper-taste', 'docx',
+  'improve-writing', 'bencho-ui', 'statistical-analysis', 'grounded-citations', 'writing-skills',
+  'ponytail', 'matlab', 'citation-management', 'audit-paper', 'systematic-debugging'
+]
 const MEDIA_TYPES = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
   '.webp': 'image/webp', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.mov': 'video/quicktime',
@@ -19,6 +34,73 @@ const MEDIA_TYPES = {
 
 function normalizeRoot(value) {
   return String(value || '').replace(/\/+$/, '') || '/'
+}
+
+// 已落定的原始消息才能写进本地索引：流式中的 assistant 还没有 time.completed，内容会继续增长。
+function isSettledMessage(message) {
+  if (!message?.id) return false
+  const type = String(message.type || '')
+  if (type === 'assistant') return Boolean(message.time?.completed)
+  return type === 'user' || type === 'idle' || type === 'compaction' || type === 'error'
+}
+
+// 去掉末尾仍在流式的 assistant：写了会留半截，留到下一轮从旧断点重发又会在本地追加出第二份整段重复。
+// 等它完成（带 completed 时间戳）后再随下一次同步一次性写入。
+function settledSyncMessages(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  const last = list[list.length - 1]
+  if (last && String(last.type || '') === 'assistant' && !last.time?.completed) return list.slice(0, -1)
+  return list
+}
+
+// 目录下带 SKILL.md 的一级子目录（OpenCode 的 skill 扫描规则：遇到 SKILL.md 就不再往下钻）。
+function skillDirsIn(root) {
+  const found = new Map()
+  if (!root) return found
+  let entries = []
+  try { entries = fs.readdirSync(root, { withFileTypes: true }) } catch { return found }
+  for (const entry of entries) {
+    const id = String(entry.name || '')
+    if (!id || id.startsWith('.')) continue
+    const dir = path.join(root, id)
+    try {
+      if (fs.statSync(dir).isDirectory() && fs.statSync(path.join(dir, 'SKILL.md')).isFile()) found.set(id, dir)
+    } catch { /* 不是技能目录 */ }
+  }
+  return found
+}
+
+// 给 SKILL.md frontmatter 加 metadata.opencode/autoinvoke: false（不进技能自动清单，仍可按 id 加载）。
+function markSkillAutoinvoke(text) {
+  const source = String(text || '')
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(source)
+  if (!match) return source
+  const fm = match[1].replace(/\r\n?/g, '\n')
+  if (/^[ \t]*opencode\/autoinvoke\s*:/m.test(fm)) return source
+  if (/^disable-model-invocation\s*:/m.test(fm)) return source
+  if (/^metadata:[ \t]*\S/m.test(fm)) return source
+  const lines = fm.split('\n')
+  const metaIndex = lines.findIndex(line => /^metadata:[ \t]*$/.test(line))
+  let next = ''
+  if (metaIndex >= 0) {
+    let cursor = metaIndex + 1
+    let last = metaIndex
+    let indent = ''
+    while (cursor < lines.length) {
+      const line = lines[cursor]
+      if (!line.trim()) { cursor += 1; continue }
+      if (!/^[ \t]/.test(line)) break
+      if (!indent) indent = /^[ \t]+/.exec(line)[0]
+      last = cursor
+      cursor += 1
+    }
+    if (!indent) indent = '  '
+    lines.splice(last + 1, 0, `${indent}opencode/autoinvoke: false`)
+    next = lines.join('\n')
+  } else {
+    next = `${fm}\nmetadata:\n  opencode/autoinvoke: false`
+  }
+  return source.replace(match[0], `---\n${next}\n---`)
 }
 
 function mediaTypeOf(name, fallback) {
@@ -279,6 +361,12 @@ class OpenCodeKernelService {
   constructor(options = {}) {
     this.home = options.home || process.env.HOME || os.homedir()
     this.profileDir = options.profileDir || path.join(this.home, '.bongproject', 'opencode-kernel')
+    this.hubSkillsDir = options.hubSkillsDir || ''
+    this.hubLearningSkillsDir = options.hubLearningSkillsDir || ''
+    this.hubSkillProvider = typeof options.hubSkillProvider === 'function' ? options.hubSkillProvider : null
+    this.hubToolsetProvider = typeof options.hubToolsetProvider === 'function' ? options.hubToolsetProvider : null
+    this.hubSessionsPath = path.join(this.profileDir, 'hub-sessions.json')
+    this.hubSessions = new Set(this.loadHubSessions())
     this.mediaDir = options.mediaDir || path.join(this.profileDir, 'media')
     this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : () => {}
     this.mcpServer = options.mcpServer && Array.isArray(options.mcpServer.command) ? options.mcpServer : null
@@ -345,6 +433,63 @@ class OpenCodeKernelService {
     } catch { /* permission mode persistence is best effort */ }
   }
 
+  loadHubSessions() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.hubSessionsPath, 'utf8'))
+      return Array.isArray(parsed) ? parsed.map(String) : []
+    } catch { return [] }
+  }
+
+  saveHubSessions() {
+    try {
+      fs.mkdirSync(path.dirname(this.hubSessionsPath), { recursive: true })
+      fs.writeFileSync(this.hubSessionsPath, JSON.stringify([...this.hubSessions].slice(-5000)), 'utf8')
+    } catch { /* best effort */ }
+  }
+
+  isHubSession(sessionId, sessionData = null) {
+    const id = String(sessionId || '')
+    if (!id) return false
+    if (this.hubSessions.has(id)) return true
+    const meta = sessionData?.metadata || this.sessionCache.get(id)?.metadata
+    if (meta?.bongproject?.hub) {
+      this.hubSessions.add(id)
+      return true
+    }
+    return false
+  }
+
+  skillRulesForSession(sessionId = '', isHubOverride = null) {
+    const isHub = isHubOverride !== null ? Boolean(isHubOverride) : this.isHubSession(sessionId)
+    const provider = this.hubSkillProvider ? this.hubSkillProvider() : { allHubIds: [], allHubLearnIds: [], allowedIds: [] }
+    if (isHub) {
+      return [
+        { action: 'skill', resource: '*', effect: 'deny' },
+        ...(provider.allowedIds || []).map(id => ({ action: 'skill', resource: id, effect: 'allow' }))
+      ]
+    }
+    // 项目会话禁止使用主页市场/导入技能与主页学到的技能；项目自己的学习技能（profile/config/opencode/skill）不受影响。
+    const denied = [...new Set([...(provider.allHubIds || []), ...(provider.allHubLearnIds || [])])]
+    return denied.map(id => ({ action: 'skill', resource: id, effect: 'deny' }))
+  }
+
+  filterSkillRowsForSession(sessionId, rows, { isHub = null } = {}) {
+    const list = Array.isArray(rows) ? rows : []
+    const hubFlag = isHub !== null ? Boolean(isHub) : (sessionId ? this.isHubSession(sessionId) : false)
+    const provider = this.hubSkillProvider ? this.hubSkillProvider() : { allHubIds: [], allHubLearnIds: [], allowedIds: [] }
+    if (hubFlag) {
+      const allowed = new Set(provider.allowedIds || [])
+      return list.filter(row => allowed.has(String(row.id || row.name || '')))
+    }
+    const hubIds = new Set([...(provider.allHubIds || []), ...(provider.allHubLearnIds || [])])
+    return list.filter(row => !hubIds.has(String(row.id || row.name || '')))
+  }
+
+  sidePermissionsFor(parentId = '', sessionId = '') {
+    const isHub = parentId ? this.isHubSession(parentId) : this.isHubSession(sessionId)
+    return [...sideChatPermissions(), ...this.skillRulesForSession('', isHub)]
+  }
+
   permissionModeOf(sessionId) {
     return this.permissionModes.get(String(sessionId || '')) || ''
   }
@@ -358,10 +503,38 @@ class OpenCodeKernelService {
     this.savePermissionModes()
   }
 
+  hubToolsetRules() {
+    if (!this.hubToolsetProvider) return []
+    try {
+      const rules = this.hubToolsetProvider()
+      return (Array.isArray(rules) ? rules : [])
+        .filter(rule => rule && rule.action && ['allow', 'ask', 'deny'].includes(rule.effect))
+        .map(rule => ({ action: String(rule.action), resource: String(rule.resource || '*'), effect: rule.effect }))
+    } catch { return [] }
+  }
+
+  // 大总管会话完整权限：mode 基础规则 + 大总管工具集规则 + 大总管 skill 隔离规则（后匹配优先，skill 隔离不被工具集 allow 覆盖）。
+  hubSessionPermissions(mode = '') {
+    return [...permissionsForMode(mode), ...this.hubToolsetRules(), ...this.skillRulesForSession('', true)]
+  }
+
+  async reapplyHubToolsetPermissions() {
+    const ids = [...this.hubSessions]
+    for (const id of ids) {
+      const meta = this.sessionCache.get(id)?.metadata?.bongproject
+      if (this.sideParents.has(id) || meta?.side || meta?.learning) continue
+      const mode = this.permissionModeOf(id) || 'auto'
+      const rules = [...permissionsForMode(mode), ...this.hubToolsetRules(), ...this.skillRulesForSession(id, true)]
+      await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { permissions: rules } }).then(() => this.permissionSynced.add(id)).catch(() => {})
+    }
+    return { ok: true, count: ids.length }
+  }
+
   async applySessionPermissions(sessionId, mode) {
     const id = String(sessionId || '')
     if (!id) return
-    const rules = permissionsForMode(mode)
+    const isHub = this.isHubSession(id)
+    const rules = isHub ? [...permissionsForMode(mode), ...this.hubToolsetRules(), ...this.skillRulesForSession(id, true)] : [...permissionsForMode(mode), ...this.skillRulesForSession(id, false)]
     await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { permissions: rules } })
     this.permissionSynced.add(id)
   }
@@ -371,7 +544,7 @@ class OpenCodeKernelService {
     if (!id || this.permissionSynced.has(id)) return
     this.permissionSynced.add(id)
     try {
-      await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { permissions: sideChatPermissions() } })
+      await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { permissions: this.sidePermissionsFor(this.sideParents.get(id) || '', id) } })
       this.setPermissionMode(id, 'auto')
     } catch (failure) {
       this.permissionSynced.delete(id)
@@ -523,12 +696,142 @@ class OpenCodeKernelService {
     return changed
   }
 
+  skillListingOptions() {
+    let options = {}
+    try {
+      const parsed = JSON.parse(fs.readFileSync(path.join(this.profileDir, 'skill-listing.json'), 'utf8'))
+      if (parsed && typeof parsed === 'object') options = parsed
+    } catch { options = {} }
+    if (options.enabled === false) return null
+    const autoList = Array.isArray(options.autoList) ? options.autoList.map(String) : DEFAULT_SKILL_AUTO_LIST
+    return { autoList }
+  }
+
+  // 把全局技能（~/.agents/skills、~/.config/opencode/skill 等）镜像到 profile/skill-index/：
+  // 白名单里的原样复制（仍自动列出），其余加 autoinvoke: false；其余文件用软链接指回原目录，
+  // 这样 skill 工具 / 斜杠命令仍能按原内容加载。返回镜像目录；无全局技能时返回空串。
+  ensureSkillIndex(listing) {
+    const indexDir = path.join(this.profileDir, 'skill-index')
+    const globalMap = new Map()
+    for (const item of this.systemSkillDirs()) {
+      for (const [id, dir] of skillDirsIn(item.path)) globalMap.set(id, dir)
+    }
+    const profileIds = new Set(skillDirsIn(path.join(this.profileDir, 'config', 'opencode', 'skill')).keys())
+    const entries = []
+    for (const [id, srcDir] of globalMap) {
+      if (!profileIds.has(id)) entries.push({ id, srcDir })
+    }
+    if (!entries.length) return ''
+    const autoList = new Set(listing.autoList)
+    const signature = entries
+      .map(item => {
+        let stamp = null
+        try { const st = fs.statSync(path.join(item.srcDir, 'SKILL.md')); stamp = `${item.srcDir}|${Math.round(st.mtimeMs)}|${st.size}` } catch { stamp = '' }
+        return `${item.id}|${autoList.has(item.id) ? 1 : 0}|${stamp}`
+      })
+      .sort()
+    const manifestPath = path.join(indexDir, '.manifest.json')
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+      if (manifest?.version === SKILL_LISTING_VERSION && Array.isArray(manifest.signature) && manifest.signature.join('\n') === signature.join('\n') && fs.existsSync(indexDir)) return indexDir
+    } catch { /* 需要重建 */ }
+    fs.mkdirSync(indexDir, { recursive: true })
+    const keep = new Set(entries.map(item => item.id))
+    for (const name of fs.readdirSync(indexDir)) {
+      if (name === '.manifest.json' || keep.has(name)) continue
+      try { fs.rmSync(path.join(indexDir, name), { recursive: true, force: true }) } catch { /* ignore */ }
+    }
+    for (const item of entries) {
+      const target = path.join(indexDir, item.id)
+      fs.mkdirSync(target, { recursive: true })
+      const sourceDir = item.srcDir
+      const wanted = new Set()
+      let names = []
+      try { names = fs.readdirSync(sourceDir) } catch { continue }
+      let content = ''
+      try {
+        const raw = fs.readFileSync(path.join(sourceDir, 'SKILL.md'), 'utf8')
+        content = autoList.has(item.id) ? raw : markSkillAutoinvoke(raw)
+      } catch { continue }
+      const outFile = path.join(target, 'SKILL.md')
+      let previous = null
+      try { previous = fs.readFileSync(outFile, 'utf8') } catch { previous = null }
+      if (previous !== content) fs.writeFileSync(outFile, content)
+      for (const name of names) {
+        if (name === 'SKILL.md') continue
+        wanted.add(name)
+        const source = path.join(sourceDir, name)
+        const link = path.join(target, name)
+        try {
+          const stat = fs.lstatSync(link)
+          if (stat.isSymbolicLink() && fs.readlinkSync(link) === source) continue
+          fs.rmSync(link, { recursive: true, force: true })
+        } catch { /* 不存在 */ }
+        try { fs.symlinkSync(source, link) } catch { /* ignore */ }
+      }
+      let current = []
+      try { current = fs.readdirSync(target) } catch { current = [] }
+      for (const name of current) {
+        if (name === 'SKILL.md' || wanted.has(name)) continue
+        try { fs.rmSync(path.join(target, name), { recursive: true, force: true }) } catch { /* ignore */ }
+      }
+    }
+    try { fs.writeFileSync(manifestPath, JSON.stringify({ version: SKILL_LISTING_VERSION, signature })) } catch { /* ignore */ }
+    return indexDir
+  }
+
+  // 影子 home：让 OpenCode 的配置发现看不到 ~/.agents 与 ~/.claude（compat 插件会无条件把
+  // ~/.agents/skills 下的全部技能注册进自动清单），其余 home 条目用软链接保留。
+  prepareShadowHome() {
+    const shadow = path.join(this.profileDir, 'home')
+    const skip = new Set(['.agents', '.claude', '.DS_Store'])
+    fs.mkdirSync(shadow, { recursive: true })
+    let names = []
+    try { names = fs.readdirSync(this.home) } catch { names = [] }
+    const wanted = new Set()
+    for (const name of names) {
+      if (skip.has(name)) continue
+      wanted.add(name)
+      const source = path.join(this.home, name)
+      const link = path.join(shadow, name)
+      let stat = null
+      try { stat = fs.lstatSync(link) } catch { stat = null }
+      if (stat?.isSymbolicLink()) {
+        try { if (fs.readlinkSync(link) === source) continue } catch { /* 重建 */ }
+        try { fs.unlinkSync(link) } catch { /* ignore */ }
+      } else if (stat) continue
+      try { fs.symlinkSync(source, link) } catch { /* ignore */ }
+    }
+    try {
+      for (const name of fs.readdirSync(shadow)) {
+        if (wanted.has(name)) continue
+        const link = path.join(shadow, name)
+        try { if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link) } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    return shadow
+  }
+
   profileEnv() {
     const base = this.profileDir
     const config = {}
     const skillsDir = this.bundledSkillsDir()
-    const skillDirs = [skillsDir, ...this.systemSkillDirs().map(item => item.path)].filter(Boolean)
-    if (skillDirs.length) config.skills = [...new Set(skillDirs)]
+    const listing = this.skillListingOptions()
+    let compact = false
+    let indexDir = ''
+    if (listing) {
+      try { indexDir = this.ensureSkillIndex(listing) } catch { indexDir = '' }
+    }
+    compact = Boolean(indexDir)
+    // 镜像目录放最后：与之前「系统技能目录排在 bundled/hub 之后」的覆盖顺序一致。
+    const skillDirs = compact
+      ? [skillsDir, this.hubSkillsDir, this.hubLearningSkillsDir, indexDir]
+      : [skillsDir, this.hubSkillsDir, this.hubLearningSkillsDir, ...this.systemSkillDirs().map(item => item.path)]
+    if (skillDirs.filter(Boolean).length) config.skills = [...new Set(skillDirs.filter(Boolean))]
+    let shadowHome = ''
+    if (compact) {
+      try { shadowHome = this.prepareShadowHome() } catch { shadowHome = '' }
+    }
     return {
       ...process.env,
       XDG_CONFIG_HOME: path.join(base, 'config'),
@@ -536,6 +839,7 @@ class OpenCodeKernelService {
       XDG_STATE_HOME: path.join(base, 'state'),
       XDG_CACHE_HOME: path.join(base, 'cache'),
       OPENCODE_DISABLE_AUTOUPDATE: '1',
+      ...(shadowHome ? { OPENCODE_TEST_HOME: shadowHome } : {}),
       ...(Object.keys(config).length ? { OPENCODE_CONFIG_CONTENT: JSON.stringify(config) } : {})
     }
   }
@@ -551,6 +855,8 @@ class OpenCodeKernelService {
         return
       }
       fs.mkdirSync(path.join(this.profileDir, 'config', 'opencode', 'skill'), { recursive: true })
+      if (this.hubSkillsDir) fs.mkdirSync(this.hubSkillsDir, { recursive: true })
+    if (this.hubLearningSkillsDir) fs.mkdirSync(this.hubLearningSkillsDir, { recursive: true })
       this.ensureProfileConfig()
       fs.mkdirSync(path.join(this.profileDir, 'data'), { recursive: true })
       fs.mkdirSync(path.join(this.profileDir, 'state'), { recursive: true })
@@ -2243,9 +2549,15 @@ class OpenCodeKernelService {
       if (page === 99 && cursor) truncated = true
     }
     this.lastSessionsTruncated = truncated
+    let hubChanged = false
     for (const session of items) {
       if (session?.id && session?.parentID) this.sessionParents.set(String(session.id), String(session.parentID))
+      if (session?.id && session?.metadata?.bongproject?.hub && !this.hubSessions.has(String(session.id))) {
+        this.hubSessions.add(String(session.id))
+        hubChanged = true
+      }
     }
+    if (hubChanged) this.saveHubSessions()
     return items
       .filter(session => !session?.parentID && !session?.metadata?.bongproject?.side)
       .map(session => this.mapSession(session))
@@ -2259,16 +2571,25 @@ class OpenCodeKernelService {
       if (mapped.parent_id) this.sessionParents.set(mapped.id, String(mapped.parent_id))
       const bp = mapped.metadata?.bongproject
       if (bp?.side && bp.parentSessionId) this.sideParents.set(mapped.id, String(bp.parentSessionId))
+      if (bp?.hub && !this.hubSessions.has(mapped.id)) {
+        this.hubSessions.add(mapped.id)
+        this.saveHubSessions()
+      }
     }
     return mapped
   }
 
   async createSession(input = {}) {
     const body = {}
-    const cwd = normalizeRoot(input.cwd || input.workspace_root || input.roots?.[0] || this.home)
+    const isHub = Boolean(input.hub || input.metadata?.bongproject?.hub)
+    const cwd = normalizeRoot(input.cwd || input.workspace_root || input.roots?.[0] || (isHub && this.hubSkillsDir ? path.dirname(this.hubSkillsDir) : '') || this.home)
     body.location = { directory: cwd }
     if (input.title) body.title = String(input.title)
-    if (input.metadata !== undefined) body.metadata = input.metadata
+    if (input.metadata !== undefined || isHub) {
+      body.metadata = isHub
+        ? { ...(input.metadata || {}), bongproject: { ...(input.metadata?.bongproject || {}), hub: true } }
+        : input.metadata
+    }
     const config = input.agentConfig || {}
     if (config.model) {
       const ref = parseModelRef(config.model)
@@ -2281,17 +2602,26 @@ class OpenCodeKernelService {
       if (chosen) body.model = chosen
     }
     if (config.plan_mode) body.agent = 'plan'
+    const skillRules = this.skillRulesForSession('', isHub)
+    const extraHubRules = isHub ? this.hubToolsetRules() : []
     if (config.permission_mode !== undefined) {
       const rules = permissionsForMode(config.permission_mode)
-      if (rules.length) body.permissions = rules
+      body.permissions = [...rules, ...extraHubRules, ...skillRules]
+    } else if (extraHubRules.length || skillRules.length) {
+      body.permissions = [...extraHubRules, ...skillRules]
     }
     const data = await this.apiData('POST', '/api/session', { body, timeout: 30000 })
     if (!data?.id) throw new OpenCodeApiError('OpenCode 没有返回新会话')
     const mapped = this.mapSession(data)
+    if (isHub) {
+      mapped.metadata = { ...(mapped.metadata || {}), bongproject: { ...(mapped.metadata?.bongproject || {}), hub: true } }
+      this.hubSessions.add(mapped.id)
+      this.saveHubSessions()
+    }
     this.sessionCache.set(mapped.id, mapped)
-    if (config.permission_mode !== undefined) {
-      this.setPermissionMode(mapped.id, config.permission_mode)
-      if (body.permissions) this.permissionSynced.add(mapped.id)
+    if (config.permission_mode !== undefined || body.permissions) {
+      if (config.permission_mode !== undefined) this.setPermissionMode(mapped.id, config.permission_mode)
+      this.permissionSynced.add(mapped.id)
     }
     return mapped
   }
@@ -2374,6 +2704,7 @@ class OpenCodeKernelService {
   async forkSession(sessionId, input = {}) {
     const body = {}
     if (input.before) body.before = String(input.before)
+    const isHub = this.isHubSession(sessionId)
     const data = await this.apiData('POST', `/api/session/${encodeURIComponent(sessionId)}/fork`, { body, timeout: 30000 })
     const mapped = this.mapSession(data)
     if (mapped?.id && input.title) {
@@ -2381,11 +2712,19 @@ class OpenCodeKernelService {
       mapped.title = String(input.title)
     }
     if (mapped?.id) {
-      this.sessionCache.set(mapped.id, mapped)
       const mode = this.permissionModeOf(sessionId)
+      if (isHub) {
+        this.hubSessions.add(mapped.id)
+        this.saveHubSessions()
+        mapped.metadata = { ...(mapped.metadata || data?.metadata || {}), bongproject: { ...(mapped.metadata?.bongproject || data?.metadata?.bongproject || {}), hub: true } }
+        await this.request('PATCH', `/api/session/${encodeURIComponent(mapped.id)}`, { body: { metadata: mapped.metadata } }).catch(() => {})
+      }
+      this.sessionCache.set(mapped.id, mapped)
       if (mode) {
         this.setPermissionMode(mapped.id, mode)
         await this.applySessionPermissions(mapped.id, mode).catch(() => {})
+      } else if (isHub) {
+        await this.applySessionPermissions(mapped.id, '').catch(() => {})
       }
     }
     return mapped
@@ -2823,15 +3162,9 @@ class OpenCodeKernelService {
   syncMetaFrom(rawMessages = [], turns = [], fallback = null) {
     // 只把「已完成」的原始消息作为断点：流式中 assistant 消息可能还没有 time.completed，
     // 拿它当断点会让本地留下半截内容（下一次同步只拉它之后的消息）。
-    const isSettled = message => {
-      if (!message?.id) return false
-      const type = String(message.type || '')
-      if (type === 'assistant') return Boolean(message.time?.completed)
-      return type === 'user' || type === 'idle' || type === 'compaction' || type === 'error'
-    }
     const lastTurn = turns[turns.length - 1] || fallback || {}
     let index = rawMessages.length - 1
-    while (index >= 0 && !isSettled(rawMessages[index])) index -= 1
+    while (index >= 0 && !isSettledMessage(rawMessages[index])) index -= 1
     const settled = index >= 0 ? rawMessages[index] : null
     if (!settled) {
       if (rawMessages.length) return null
@@ -2841,7 +3174,7 @@ class OpenCodeKernelService {
     const stampOf = message => Number(message?.time?.completed || message?.time?.created) || 0
     const turnId = String(settled.type === 'user' ? settled.id : (lastTurn.turn_id || fallback?.turnId || ''))
     return {
-      v: 2,
+      v: OPENCODE_SYNC_VERSION,
       rawId: String(settled.id),
       rawTime: stampOf(settled),
       rawType: String(settled.type || ''),
@@ -2880,20 +3213,21 @@ class OpenCodeKernelService {
     const session = await this.getSession(sessionId)
     const since = await this.fetchMessagesSince(sessionId, checkpoint)
     if (since.full) return { full: true }
-    if (!since.messages.length) return { full: false, session, messages: [], usage: [], syncMeta: checkpoint }
-    const turns = (await this.convertMessagesToTurns(since.messages, { sessionId, initialTurn: { turn_id: checkpoint.turnId, ordinal: checkpoint.ordinal } })) || []
+    const settled = settledSyncMessages(since.messages)
+    if (!settled.length) return { full: false, session, messages: [], usage: [], syncMeta: checkpoint }
+    const turns = (await this.convertMessagesToTurns(settled, { sessionId, initialTurn: { turn_id: checkpoint.turnId, ordinal: checkpoint.ordinal } })) || []
     return {
       full: false,
       session,
       messages: this.chatMessagesFromTurns(turns),
-      usage: this.usageRowsFromMessages(since.messages, modelKey(session?.model)),
-      syncMeta: this.syncMetaFrom(since.messages, turns, checkpoint)
+      usage: this.usageRowsFromMessages(settled, modelKey(session?.model)),
+      syncMeta: this.syncMetaFrom(settled, turns, checkpoint)
     }
   }
 
   async getSessionSync(sessionId) {
     const session = await this.getSession(sessionId)
-    const rawMessages = await this.fetchMessages(sessionId)
+    const rawMessages = settledSyncMessages(await this.fetchMessages(sessionId))
     const turns = (await this.convertMessagesToTurns(rawMessages, { sessionId })) || []
     const usage = this.usageRowsFromMessages(rawMessages, modelKey(session?.model))
     const messages = this.chatMessagesFromTurns(turns)
@@ -3184,6 +3518,7 @@ class OpenCodeKernelService {
         bongproject: {
           ...(parentMeta.bongproject && typeof parentMeta.bongproject === 'object' ? parentMeta.bongproject : {}),
           side: true,
+          hub: this.isHubSession(parentId),
           parentSessionId: parentId,
           inheritedBefore: Number(data.time?.created) || Date.now()
         }
@@ -3191,7 +3526,7 @@ class OpenCodeKernelService {
       try {
         // fork 会复制主会话的 metadata 和权限；改回只读规则并打上 side 标记（列表隐藏），不能设 parentID。
         await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { metadata } })
-        await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { permissions: sideChatPermissions() } })
+        await this.request('PATCH', `/api/session/${encodeURIComponent(id)}`, { body: { permissions: this.sidePermissionsFor(parentId, id) } })
         // OpenCode fork 会投递一个 steer 的 fork-notice 到 inbox 并自动恢复主会话未完成的旧任务；
         // 若不清掉，第一条侧边提问只会排在 queue 里不投递（界面重开丢失、模型也收不到）。先中断并清空 inbox。
         await this.request('POST', `/api/session/${encodeURIComponent(id)}/interrupt`, { query: { resume: 'false' } }).catch(() => null)
@@ -3216,7 +3551,7 @@ class OpenCodeKernelService {
     // 侧边聊天用独立会话，不能设 parentID，否则 OpenCode 会把它当子代理并把结果注入主对话。
     const body = {
       location: { directory: cwd },
-      metadata: { bongproject: { side: true, parentSessionId: parentId } }
+      metadata: { bongproject: { side: true, hub: this.isHubSession(parentId), parentSessionId: parentId } }
     }
     if (parent?.model) {
       const ref = parseModelRef(parent.model)
@@ -3226,7 +3561,7 @@ class OpenCodeKernelService {
       }
     }
     // 侧边聊天只读：不继承主会话的权限模式，避免在旁支提问里修改项目文件。
-    body.permissions = sideChatPermissions()
+    body.permissions = this.sidePermissionsFor(parentId, '')
     const created = await this.apiData('POST', '/api/session', { body, timeout: 30000 })
     if (!created?.id) throw new OpenCodeApiError('OpenCode 没有返回侧边会话')
     this.sideParents.set(String(created.id), parentId)
@@ -3239,7 +3574,7 @@ class OpenCodeKernelService {
     const cwd = normalizeRoot(input.directory || this.home)
     const body = {
       location: { directory: cwd },
-      metadata: { bongproject: { side: true, learning: true } }
+      metadata: { bongproject: { side: true, learning: true, ...(input.hub ? { hub: true } : {}) } }
     }
     if (input.model) {
       const ref = parseModelRef(input.model)
@@ -3397,11 +3732,12 @@ class OpenCodeKernelService {
 
   async listSkills(sessionId) {
     const directory = await this.sessionDirectory(sessionId)
-    return this.skillsForDirectory(directory)
+    return this.filterSkillRowsForSession(sessionId, await this.skillsForDirectory(directory))
   }
 
-  async listWorkspaceSkills(workspaceId) {
-    return this.skillsForDirectory(String(workspaceId || this.home))
+  async listWorkspaceSkills(workspaceId, options = {}) {
+    const rows = await this.skillsForDirectory(String(workspaceId || this.home))
+    return this.filterSkillRowsForSession('', rows, { isHub: Boolean(options?.hub) })
   }
 
   async ensureWorkspace(root) {

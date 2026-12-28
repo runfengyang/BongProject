@@ -11,7 +11,6 @@ const { listShareServices, shareWithService } = require('./services/share-servic
 const { LiteratureService } = require('./services/literature-service')
 const { PdfMarkService } = require('./services/pdf-mark-service')
 const { BongMasterService } = require('./services/bongmaster-service')
-const { syncProjects: syncBongmasterProjects, migrateProjectNotes } = require('./services/project-sync-service')
 const { LocalNotesService } = require('./services/local-notes-service')
 const { NoteImageService } = require('./services/note-image-service')
 const { buildNotePrintHtml, sanitizePdfFilename } = require('./services/note-pdf-service')
@@ -28,6 +27,8 @@ const { AssetWatchService } = require('./services/asset-watch-service')
 const { DbWorkerService } = require('./services/db-worker-service')
 const assetQuery = require('./shared/asset-query.mjs')
 const { LocalTaskService } = require('./services/local-task-service')
+const { PlannerHubService } = require('./services/planner-hub-service')
+const { HubCapabilitiesService } = require('./services/hub-capabilities-service')
 const { ActivityService } = require('./services/activity-service')
 const { QuotaService } = require('./services/quota-service')
 const { QuotaSettingsStore } = require('./services/quota-settings')
@@ -101,6 +102,11 @@ function parseDeepLink(raw) {
     const url = new URL(value)
     const parts = url.pathname.split('/').filter(Boolean).map(part => decodeURIComponent(part))
     const host = url.hostname.toLowerCase()
+    if (host === 'hub') {
+      const session = String(url.searchParams.get('session') || '')
+      const side = String(url.searchParams.get('side') || '')
+      return { projectId: 0, section: 'chat', hub: true, ...(session ? { session } : {}), ...(side ? { side } : {}) }
+    }
     const projectRaw = host === 'project' || host === 'projects' ? parts[0] : host
     const sectionRaw = host === 'project' || host === 'projects' ? parts[1] : parts[0]
     const projectId = Number(projectRaw)
@@ -170,6 +176,8 @@ let navFloat = null
 const workbenchWatch = new WorkbenchWatchService()
 let chatKernelMode = 'opencode'
 let localTasks
+let plannerHub = null
+let hubCapabilities = null
 let submissionService
 let activityService
 let quotaService
@@ -530,16 +538,6 @@ function submissionTrackingEnabled() {
   return appPackage.submissionTracking === true
 }
 
-// release 构建不依赖 BongMaster；个人版在未安装/打不开 BongMaster 数据库时，任务、提醒、日程、便签也自动落到本地库。
-function useLocalBmStore() {
-  if (opencodeOnlyMode()) return true
-  try { return !bongmaster?.status?.()?.available } catch { return true }
-}
-
-function useLocalNotes(project) {
-  return useLocalBmStore() || !project?.bongmaster_id
-}
-
 function localFormalTaskRow(task = {}) {
   const done = Boolean(task.is_completed)
   return {
@@ -608,7 +606,18 @@ async function syncArchiveToKernel(projectId, sessionIds, archived) {
 
 // 增量同步一个 OpenCode 会话到本地 chat_messages：有同步断点且断点仍在远端时只追加新消息，
 // 否则（首次同步 / 历史被重写 / 撤回 / 消息变少）回退到全量重写。
-async function syncOpenCodeSession(id) {
+// 同一会话的同步串行执行：并发两次会读到同一个断点、把同一批新消息各追加一遍。
+const openCodeSyncLocks = new Map()
+function syncOpenCodeSession(id) {
+  const key = String(id || '')
+  const previous = openCodeSyncLocks.get(key) || Promise.resolve()
+  const run = previous.catch(() => {}).then(() => syncOpenCodeSessionNow(key))
+  const tail = run.catch(() => {})
+  openCodeSyncLocks.set(key, tail)
+  tail.finally(() => { if (openCodeSyncLocks.get(key) === tail) openCodeSyncLocks.delete(key) })
+  return run
+}
+async function syncOpenCodeSessionNow(id) {
   const checkpoint = chatService.openCodeSyncState(id)
   if (checkpoint) {
     try {
@@ -655,7 +664,7 @@ async function runSyncOpenCodeSessions() {
     valid.add(id)
     const updatedAt = Date.parse(session.updated_at) || Date.now()
     if (chatService.hasLegacyCompaction(`opencode:${id}`)) legacyCheckedOk = false
-    if (!chatService.needsOpenCodeSync(id, updatedAt)) continue
+    if (!chatService.needsOpenCodeSync(id, updatedAt) && !chatService.needsOpenCodeHeal(id)) continue
     try {
       const result = await syncOpenCodeSession(id)
       chatService.forgetLegacyCompaction(`opencode:${id}`)
@@ -677,51 +686,6 @@ function syncOpenCodeSessions() {
   openCodeSyncChain = openCodeFullSync.catch(() => {})
   openCodeFullSync.finally(() => { openCodeFullSync = null }).catch(() => {})
   return openCodeFullSync
-}
-
-function syncProjectToBongmaster(project) {
-  if (!project.bongmaster_id) return
-  bongmaster.updateProject(project.bongmaster_id, {
-    name: project.name,
-    description: project.description,
-    status: project.status,
-    priority: project.priority,
-    start_date: project.start_date,
-    due_date: project.due_date,
-    is_ongoing: Boolean(project.focus),
-    overview: project.overview,
-    progress: project.progress
-  })
-}
-
-function saveProjectWithSync(input) {
-  if (opencodeOnlyMode()) return database.saveProject(input)
-  const before = input?.id != null ? database.getProject(input.id) : null
-  const project = database.saveProject(input)
-  if (project.bongmaster_id) {
-    try {
-      syncProjectToBongmaster(project)
-    } catch (failure) {
-      if (before) database.saveProject(before)
-      throw new Error(`BongMaster 同步失败，已撤销本次保存：${failure?.message || failure}`)
-    }
-  }
-  return project
-}
-
-function setProjectFocusWithSync(projectId, focused) {
-  if (opencodeOnlyMode()) return database.setProjectFocus(projectId, focused)
-  const before = database.getProject(projectId)
-  const project = database.setProjectFocus(projectId, focused)
-  if (project.bongmaster_id) {
-    try {
-      bongmaster.updateProject(project.bongmaster_id, { is_ongoing: Boolean(project.focus) })
-    } catch (failure) {
-      database.setProjectFocus(projectId, Boolean(before.focus))
-      throw new Error(`BongMaster 同步失败，已撤销本次操作：${failure?.message || failure}`)
-    }
-  }
-  return project
 }
 
 function stripHtml(value) {
@@ -767,7 +731,7 @@ async function saveWebToLiterature(projectId, key, options = {}) {
       const fallback = /\.pdf(?:[?#]|$)/i.test(meta.url || '') ? meta.url : ''
       const pdf = await browserService.fetchPdf(projectId, key, meta.pdfUrl || fallback)
       if (pdf) {
-        item = await literatureService.attachPath(projectId, item.id, pdf.path, pdf.name)
+        item = await literatureService.attachPath(projectId, item.id, pdf.path, meta.pdfName || pdf.name)
         attached = true
       }
     }
@@ -775,39 +739,13 @@ async function saveWebToLiterature(projectId, key, options = {}) {
   return { item, duplicate: saved.duplicate, attached }
 }
 
-async function promoteProject(projectId) {
-  const project = database.getProject(projectId)
-  if (project.explore_state !== 'exploring') throw new Error('这个项目不在探索中')
-  if (opencodeOnlyMode()) return database.exploreProject(projectId, 'promote', '', null)
-  const notes = localNotes.listNotes(projectId)
-  let created = null
-  let bongmasterId = project.bongmaster_id
-  try {
-    if (bongmasterId) {
-      if (notes.length) bongmaster.importNotes(bongmasterId, notes)
-    } else {
-      created = bongmaster.createProjectWithNotes({
-        name: project.name,
-        description: project.description,
-        status: '进行中',
-        priority: project.priority,
-        start_date: project.start_date,
-        due_date: project.due_date,
-        overview: project.overview,
-        progress: project.progress,
-        is_ongoing: Boolean(project.focus)
-      }, notes)
-      bongmasterId = created.projectId
-    }
-    return database.exploreProject(projectId, 'promote', '', bongmasterId)
-  } catch (failure) {
-    if (created?.projectId) {
-      try { bongmaster.deleteProject(created.projectId, created.noteIds) } catch { /* 回滚失败时保留原始错误 */ }
-    }
-    throw failure
-  }
+async function resolveLiteraturePdfSource(projectId, ref) {
+  if (!ref || !['asset', 'local'].includes(ref.type)) throw new Error('无效的 PDF 引用')
+  if (ref.type === 'asset') return assetService.resolveAsset(projectId, ref.assetId)
+  const target = String(ref.path || '')
+  if (!target || !path.isAbsolute(target)) throw new Error('无效的文件路径')
+  return { path: path.resolve(target), name: path.basename(target) }
 }
-
 
 function projectDirectoryRoots(projectId) {
   database.getProject(projectId)
@@ -867,31 +805,9 @@ function setupHandlers() {
   receive('quota:read', () => quotaService.read())
   receive('quota:settings:get', () => quotaSettings.getForRenderer())
   receive('quota:settings:save', payload => quotaSettings.save(payload))
-  receive('project:save', input => saveProjectWithSync(input))
-  receive('project:explore', (projectId, action, reason) => action === 'promote' ? promoteProject(projectId) : database.exploreProject(projectId, action, reason))
-  receive('project:focus', (projectId, focused) => setProjectFocusWithSync(projectId, focused))
-  receive('project:importBongMaster', async () => {
-    if (opencodeOnlyMode()) throw new Error('打包版已移除 BongMaster 导入功能')
-    const source = ['bongmaster-vue', 'BongMaster'].map(folder => path.join(app.getPath('appData'), folder, 'database.db')).find(file => fs.existsSync(file))
-    if (!source) throw new Error('未找到 BongMaster 的本机项目库，可直接在 BongProject 新建项目')
-    const { response } = await dialog.showMessageBox(mainWindow, {
-      type: 'question', message: '从 BongMaster 导入项目？',
-      detail: '仅读取项目名称、简介、状态、概况和进展，不读取便签、任务或文件，也不会修改 BongMaster。已导入的项目保持不变。',
-      buttons: ['取消', '导入项目'], defaultId: 1, cancelId: 0
-    })
-    return response === 1 ? database.importProjects(source) : null
-  })
-  receive('project:syncBongMaster', async () => {
-    if (opencodeOnlyMode()) throw new Error('打包版已移除与 BongMaster 的同步功能')
-    const status = bongmaster.status()
-    if (!status.available) throw new Error(status.error || 'BongMaster 数据库不可用')
-    const { response } = await dialog.showMessageBox(mainWindow, {
-      type: 'question', message: '与 BongMaster 同步？',
-      detail: '会拉取 BongMaster 中新增或更新的项目，并把 BongProject 中非探索中的项目推送过去。冲突按更新时间较新的一方为准；探索中项目不会同步。',
-      buttons: ['取消', '开始同步'], defaultId: 1, cancelId: 0
-    })
-    return response === 1 ? syncBongmasterProjects(database, bongmaster) : null
-  })
+  receive('project:save', input => database.saveProject(input))
+  receive('project:explore', (projectId, action, reason) => database.exploreProject(projectId, action, reason))
+  receive('project:focus', (projectId, focused) => database.setProjectFocus(projectId, focused))
   receive('asset:getWorkspace', projectId => database.getWorkspace(projectId))
   receive('asset:getTree', projectId => database.getTree(projectId))
   receive('asset:getDirectory', async (projectId, sourceId, path, options) => {
@@ -1138,6 +1054,17 @@ function setupHandlers() {
   receive('literature:importPdf', (projectId, filePath, collectionId) => literatureService.importPdf(projectId, filePath, collectionId))
   receive('literature:attachPath', (projectId, itemId, filePath, name) => literatureService.attachPath(projectId, itemId, filePath, name))
   receive('literature:detach', (projectId, itemId, attachmentId) => literatureService.detach(projectId, itemId, attachmentId))
+  receive('literature:renameAttachment', (projectId, itemId, attachmentId, name) => literatureService.renameAttachment(projectId, itemId, attachmentId, name))
+  receive('literature:previewPdfFile', async (projectId, ref) => {
+    database.getProject(projectId)
+    const file = await resolveLiteraturePdfSource(projectId, ref)
+    const info = await literatureService.pdfFileMeta(file.path, file.name)
+    return { meta: info.meta, hasPdf: true }
+  })
+  receive('literature:savePdfFile', async (projectId, ref, options = {}) => {
+    const file = await resolveLiteraturePdfSource(projectId, ref)
+    return literatureService.savePdfFile(projectId, file.path, { ...options, name: file.name })
+  })
   receive('pdfMarks:list', (projectId, filePath) => pdfMarkService.list(projectId, filePath))
   receive('pdfMarks:save', (projectId, input) => pdfMarkService.save(projectId, input))
   receive('pdfMarks:update', (projectId, markId, input) => pdfMarkService.update(projectId, markId, input))
@@ -1776,60 +1703,27 @@ function setupHandlers() {
     }
     return { type: 'unsupported', name, ext }
   })
-  receive('bongmaster:status', () => opencodeOnlyMode() ? { available: false, disabled: true, error: '', path: '' } : bongmaster.status())
+  // 便签、任务、提醒、日程统一读写 BongProject 本地库（个人版与公开版一致，不再与 BongMaster 同步）。
+  // 保留 bongmaster:* 通道名以兼容现有渲染层 preload 与 MCP 调用，内部全部走 localNotes / localTasks。
+  receive('bongmaster:status', () => ({ available: false, disabled: true, error: '', path: '' }))
   receive('bongmaster:notes', projectId => {
-    const project = database.getProject(projectId)
-    if (useLocalNotes(project)) {
-      return { linked: false, local: true, available: true, notes: localNotes.listNotes(projectId), error: '', path: '' }
-    }
-    const status = bongmaster.status()
-    if (status.available) {
-      try { migrateProjectNotes(database, bongmaster, project) } catch { /* 迁移失败时仍展示 BongMaster 现有便签 */ }
-    }
-    return { linked: true, local: false, notes: status.available ? bongmaster.listNotes(project.bongmaster_id) : [], ...status }
+    database.getProject(projectId)
+    return { linked: false, local: true, available: true, notes: localNotes.listNotes(projectId), error: '', path: '' }
   })
-  receive('bongmaster:note:create', (projectId, input) => {
-    const project = database.getProject(projectId)
-    if (useLocalNotes(project)) return localNotes.createNote(projectId, input)
-    return bongmaster.createNote(project.bongmaster_id, input)
-  })
-  receive('bongmaster:note:update', (projectId, noteId, input, expectedHash) => {
-    const project = database.getProject(projectId)
-    if (useLocalNotes(project)) return localNotes.updateNote(projectId, noteId, input, expectedHash)
-    return bongmaster.updateNote(noteId, input, expectedHash)
-  })
-  receive('bongmaster:note:delete', (projectId, noteId) => {
-    const project = database.getProject(projectId)
-    if (useLocalNotes(project)) return localNotes.deleteNote(projectId, noteId)
-    return bongmaster.deleteNote(projectId, noteId)
-  })
-  receive('bongmaster:note:restore', (projectId, noteId) => {
-    const project = database.getProject(projectId)
-    if (useLocalNotes(project)) return localNotes.restoreNote(projectId, noteId)
-    return bongmaster.restoreNote(projectId, noteId)
-  })
-  receive('bongmaster:categories', projectId => {
-    const project = database.getProject(projectId)
-    if (useLocalNotes(project)) return localNotes.listCategories(projectId)
-    return bongmaster.listCategories()
-  })
-  receive('bongmaster:category:create', (projectId, name) => {
-    const project = database.getProject(projectId)
-    if (useLocalNotes(project)) return localNotes.createCategory(projectId, name)
-    return bongmaster.createCategory(name)
-  })
-  receive('bongmaster:category:delete', (projectId, name) => {
-    const project = database.getProject(projectId)
-    if (useLocalNotes(project)) return localNotes.deleteCategory(projectId, name)
-    return bongmaster.deleteCategory(name)
-  })
+  receive('bongmaster:note:create', (projectId, input) => { database.getProject(projectId); return localNotes.createNote(projectId, input) })
+  receive('bongmaster:note:update', (projectId, noteId, input, expectedHash) => { database.getProject(projectId); return localNotes.updateNote(projectId, noteId, input, expectedHash) })
+  receive('bongmaster:note:delete', (projectId, noteId) => { database.getProject(projectId); return localNotes.deleteNote(projectId, noteId) })
+  receive('bongmaster:note:restore', (projectId, noteId) => { database.getProject(projectId); return localNotes.restoreNote(projectId, noteId) })
+  receive('bongmaster:categories', projectId => { database.getProject(projectId); return localNotes.listCategories(projectId) })
+  receive('bongmaster:category:create', (projectId, name) => { database.getProject(projectId); return localNotes.createCategory(projectId, name) })
+  receive('bongmaster:category:delete', (projectId, name) => { database.getProject(projectId); return localNotes.deleteCategory(projectId, name) })
   receive('notes:imageBaseDir', projectId => {
-    const project = database.getProject(projectId)
-    return noteImages.baseDirFor(!useLocalNotes(project))
+    database.getProject(projectId)
+    return noteImages.baseDirFor(false)
   })
   receive('notes:saveImage', (projectId, noteId, imageData, ext) => {
-    const project = database.getProject(projectId)
-    return noteImages.saveImage(!useLocalNotes(project), noteId, imageData, ext)
+    database.getProject(projectId)
+    return noteImages.saveImage(false, noteId, imageData, ext)
   })
   receive('notes:exportPdf', async (projectId, input) => {
     database.getProject(projectId)
@@ -1871,83 +1765,52 @@ function setupHandlers() {
   })
   receive('bongmaster:tasks', projectId => {
     const project = database.getProject(projectId)
-    if (useLocalBmStore()) {
-      return {
-        linked: false,
-        local: true,
-        localMode: true,
-        available: true,
-        projectName: project.name,
-        lists: localTasks.reminderLists(),
-        tasks: localTasks.listReminders(projectId),
-        error: '',
-        path: ''
-      }
-    }
-    const status = bongmaster.status()
-    if (status.available) {
-      try { bongmaster.ensureProjectTags(database.listProjects().filter(item => Number(item.focus) === 1)) } catch { /* 标签同步失败不阻塞列表 */ }
-    }
     return {
-      linked: Boolean(project.bongmaster_id),
+      linked: false,
+      local: true,
+      localMode: true,
+      available: true,
       projectName: project.name,
-      lists: status.available ? bongmaster.taskLists() : [],
-      tasks: status.available ? bongmaster.listProjectTasks(project) : [],
-      ...status
+      lists: localTasks.reminderLists(),
+      tasks: localTasks.listReminders(projectId),
+      error: '',
+      path: ''
     }
   })
   receive('bongmaster:task:create', (projectId, input = {}) => {
-    const project = database.getProject(projectId)
-    if (useLocalBmStore()) {
-      const isReminder = input.kind === 'reminder'
-      return localTasks.create(projectId, { ...input, list_id: isReminder ? (Number(input.list_id) || 1) : null })
-    }
-    return bongmaster.createTask(project, input)
+    database.getProject(projectId)
+    const isReminder = input.kind === 'reminder'
+    return localTasks.create(projectId, { ...input, list_id: isReminder ? (Number(input.list_id) || 1) : null })
   })
   receive('bongmaster:task:delete', (projectId, taskId) => {
-    if (useLocalBmStore()) return localTasks.remove(projectId, Number(taskId))
-    const project = database.getProject(projectId)
-    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
-    if (!related) throw new Error('只能删除与本项目相关的任务或提醒')
-    return bongmaster.deleteTask(taskId)
+    database.getProject(projectId)
+    return localTasks.remove(projectId, Number(taskId))
   })
   receive('bongmaster:task:complete', (projectId, taskId, completed) => {
-    if (useLocalBmStore()) return localTasks.setCompleted(projectId, Number(taskId), completed)
-    const project = database.getProject(projectId)
-    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
-    if (!related) throw new Error('只能更新与本项目相关的任务或提醒')
-    return bongmaster.setTaskCompleted(taskId, completed)
+    database.getProject(projectId)
+    return localTasks.setCompleted(projectId, Number(taskId), completed)
   })
   receive('bongmaster:task:get', (projectId, taskId) => {
-    if (useLocalBmStore()) return localTasks.get(projectId, Number(taskId))
-    const project = database.getProject(projectId)
-    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
-    if (!related) throw new Error('只能查看与本项目相关的任务或提醒')
-    return bongmaster.taskBundle(taskId)
+    database.getProject(projectId)
+    return localTasks.get(projectId, Number(taskId))
   })
   receive('bongmaster:task:update', (projectId, taskId, patch) => {
-    if (useLocalBmStore()) return localTasks.update(projectId, Number(taskId), patch)
-    const project = database.getProject(projectId)
-    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
-    if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
-    return bongmaster.updateTask(taskId, patch)
+    database.getProject(projectId)
+    return localTasks.update(projectId, Number(taskId), patch)
   })
   receive('bongmaster:task:subtask:create', (projectId, taskId, title) => {
-    if (useLocalBmStore()) return localTasks.createSubtask(projectId, Number(taskId), title)
-    const project = database.getProject(projectId)
-    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
-    if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
-    return bongmaster.createSubtask(taskId, title)
+    database.getProject(projectId)
+    return localTasks.createSubtask(projectId, Number(taskId), title)
   })
   receive('bongmaster:task:subtask:update', (projectId, subtaskId, patch) => {
-    if (useLocalBmStore()) return localTasks.updateSubtask(projectId, Number(subtaskId), patch)
-    return bongmaster.updateSubtask(subtaskId, patch)
+    database.getProject(projectId)
+    return localTasks.updateSubtask(projectId, Number(subtaskId), patch)
   })
   receive('bongmaster:task:subtask:delete', (projectId, subtaskId) => {
-    if (useLocalBmStore()) return localTasks.deleteSubtask(projectId, Number(subtaskId))
-    return bongmaster.deleteSubtask(subtaskId)
+    database.getProject(projectId)
+    return localTasks.deleteSubtask(projectId, Number(subtaskId))
   })
-  const addTaskAttachmentViaDialog = async (projectId, taskId, useLocal) => {
+  const addTaskAttachmentViaDialog = async (projectId, taskId) => {
     const picked = await dialog.showOpenDialog(mainWindow, { properties: ['openFile'] })
     if (picked.canceled || !picked.filePaths.length) return null
     const file = picked.filePaths[0]
@@ -1956,80 +1819,58 @@ function setupHandlers() {
     const buffer = await fs.promises.readFile(file)
     const ext = path.extname(file).toLowerCase()
     const mime = ({ '.pdf': 'application/pdf', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.csv': 'text/csv', '.txt': 'text/plain', '.md': 'text/markdown', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })[ext] || 'application/octet-stream'
-    if (useLocal) return localTasks.addAttachment(projectId, Number(taskId), { name: path.basename(file), buffer, mime })
-    return bongmaster.addAttachment(taskId, { name: path.basename(file), buffer, mime })
+    return localTasks.addAttachment(projectId, Number(taskId), { name: path.basename(file), buffer, mime })
   }
   receive('bongmaster:task:attachment:add', async (projectId, taskId) => {
-    if (useLocalBmStore()) return addTaskAttachmentViaDialog(projectId, taskId, true)
-    const project = database.getProject(projectId)
-    const related = bongmaster.listProjectTasks(project).some(task => task.id === Number(taskId))
-    if (!related) throw new Error('只能编辑与本项目相关的任务或提醒')
-    return addTaskAttachmentViaDialog(projectId, taskId, false)
+    database.getProject(projectId)
+    return addTaskAttachmentViaDialog(projectId, taskId)
   })
   receive('bongmaster:task:attachment:open', (projectId, attachmentId) => {
-    if (useLocalBmStore()) {
-      const file = localTasks.attachmentPath(projectId, Number(attachmentId))
-      if (!file) throw new Error('附件不存在')
-      return shell.openPath(file)
-    }
-    const attachment = bongmaster.attachmentById(attachmentId)
-    if (!attachment) throw new Error('附件不存在')
-    return shell.openPath(attachment.path)
+    database.getProject(projectId)
+    const file = localTasks.attachmentPath(projectId, Number(attachmentId))
+    if (!file) throw new Error('附件不存在')
+    return shell.openPath(file)
   })
   receive('bongmaster:task:attachment:delete', (projectId, attachmentId) => {
-    if (useLocalBmStore()) return localTasks.deleteAttachment(projectId, Number(attachmentId))
-    return bongmaster.deleteAttachment(attachmentId)
+    database.getProject(projectId)
+    return localTasks.deleteAttachment(projectId, Number(attachmentId))
   })
   receive('bongmaster:formal-tasks', projectId => {
     const project = database.getProject(projectId)
-    if (useLocalBmStore()) {
-      return { linked: false, local: true, localMode: true, available: true, projectName: project.name, tasks: localTasks.list(projectId).map(localFormalTaskRow), error: '', path: '' }
-    }
-    const status = bongmaster.status()
-    return {
-      linked: Boolean(project.bongmaster_id),
-      projectName: project.name,
-      tasks: status.available ? bongmaster.listFormalTasks(project) : [],
-      ...status
-    }
+    return { linked: false, local: true, localMode: true, available: true, projectName: project.name, tasks: localTasks.list(projectId).map(localFormalTaskRow), error: '', path: '' }
   })
   receive('bongmaster:formal-task:get', (projectId, taskId) => {
-    if (useLocalBmStore()) return localFormalTaskRow(localTasks.get(projectId, Number(taskId)).task)
-    const project = database.getProject(projectId)
-    return bongmaster.formalTaskRow(bongmaster.formalTask(project, taskId))
+    database.getProject(projectId)
+    return localFormalTaskRow(localTasks.get(projectId, Number(taskId)).task)
   })
   receive('bongmaster:formal-task:create', (projectId, input) => {
-    if (useLocalBmStore()) return localFormalTaskRow(localTasks.create(projectId, formalInputToLocal(input)))
-    return bongmaster.createFormalTask(database.getProject(projectId), input)
+    database.getProject(projectId)
+    return localFormalTaskRow(localTasks.create(projectId, formalInputToLocal(input)))
   })
   receive('bongmaster:formal-task:update', (projectId, taskId, patch) => {
-    if (useLocalBmStore()) return localFormalTaskRow(localTasks.update(projectId, Number(taskId), formalInputToLocal(patch)))
-    return bongmaster.updateFormalTask(database.getProject(projectId), taskId, patch)
+    database.getProject(projectId)
+    return localFormalTaskRow(localTasks.update(projectId, Number(taskId), formalInputToLocal(patch)))
   })
   receive('bongmaster:formal-task:delete', (projectId, taskId) => {
-    if (useLocalBmStore()) return localTasks.remove(projectId, Number(taskId))
-    return bongmaster.deleteFormalTask(database.getProject(projectId), taskId)
+    database.getProject(projectId)
+    return localTasks.remove(projectId, Number(taskId))
   })
-  receive('bongmaster:calendars', () => useLocalBmStore() ? localTasks.calendarList() : bongmaster.calendarList())
+  receive('bongmaster:calendars', () => localTasks.calendarList())
   receive('bongmaster:events', projectId => {
-    const project = database.getProject(projectId)
-    if (useLocalBmStore()) return localTasks.listEvents(projectId)
-    return bongmaster.status().available ? bongmaster.listProjectEvents(project) : []
+    database.getProject(projectId)
+    return localTasks.listEvents(projectId)
   })
   receive('bongmaster:event:create', (projectId, input) => {
-    const project = database.getProject(projectId)
-    if (useLocalBmStore()) return localTasks.createEvent(projectId, input)
-    return bongmaster.createEvent(input, project)
+    database.getProject(projectId)
+    return localTasks.createEvent(projectId, input)
   })
   receive('bongmaster:event:update', (projectId, eventId, patch) => {
     database.getProject(projectId)
-    if (useLocalBmStore()) return localTasks.updateEvent(projectId, Number(eventId), patch)
-    return bongmaster.updateEvent(eventId, patch)
+    return localTasks.updateEvent(projectId, Number(eventId), patch)
   })
   receive('bongmaster:event:delete', (projectId, eventId) => {
     database.getProject(projectId)
-    if (useLocalBmStore()) return localTasks.deleteEvent(projectId, Number(eventId))
-    return bongmaster.deleteEvent(eventId)
+    return localTasks.deleteEvent(projectId, Number(eventId))
   })
   receive('localtask:list', projectId => { database.getProject(projectId); return localTasks.list(projectId) })
   receive('localtask:get', (projectId, taskId) => { database.getProject(projectId); return localTasks.get(projectId, taskId) })
@@ -2068,46 +1909,55 @@ function setupHandlers() {
     if (chatOpenCodeOnly()) return { scanned: 0, updated: 0, sessions: 0 }
     return chatService.scan({ force: Boolean(force) })
   })
+  const ensureChatProjectScope = projectId => {
+    const pid = Number(projectId) || 0
+    if (pid > 0) database.getProject(pid)
+    return pid
+  }
   receive('chat:sessions', async (projectId, query) => {
-    database.getProject(projectId)
+    const pid = ensureChatProjectScope(projectId)
     const needle = String(query || '').trim()
-    if (!needle || !chatSearch) return chatService.listSessions(projectId, query)
+    if (!needle || !chatSearch) return chatService.listSessions(pid, query)
     try {
       // 消息正文的 LIKE 扫描在 worker 线程里跑（大项目可达数百毫秒），避免同步查询卡住主进程。
-      const result = await chatSearch.request({ projectId, query: needle })
+      const result = await chatSearch.request({ projectId: pid, query: needle })
       const ids = result && !result.canceled ? (result.sessionIds || []) : []
-      return chatService.listSessionsWithContentIds(projectId, needle, ids)
+      return chatService.listSessionsWithContentIds(pid, needle, ids)
     } catch {
-      return chatService.listSessions(projectId, query)
+      return chatService.listSessions(pid, query)
     }
   })
   receive('chat:session', (projectId, sessionId, options) => {
-    database.getProject(projectId)
-    return chatService.getSession(projectId, sessionId, options || {})
+    const pid = ensureChatProjectScope(projectId)
+    return chatService.getSession(pid, sessionId, options || {})
   })
   receive('chat:sessionBefore', (projectId, sessionId, beforeSeq, limit) => {
-    database.getProject(projectId)
-    return chatService.getSessionBefore(projectId, sessionId, beforeSeq, limit)
+    const pid = ensureChatProjectScope(projectId)
+    return chatService.getSessionBefore(pid, sessionId, beforeSeq, limit)
   })
   receive('chat:copyAddress', (projectId, sessionId) => {
-    database.getProject(projectId)
-    const row = chatService.getSourceSession(projectId, sessionId)
+    const pid = ensureChatProjectScope(projectId)
+    const row = chatService.getSourceSession(pid, sessionId)
     if (!row) throw new Error('没有找到这条对话')
     const key = String(row.source_session_id || row.id || '')
-    const address = `${DEEP_LINK_SCHEME}://project/${Number(projectId)}/chat${key ? `?session=${encodeURIComponent(key)}` : ''}`
+    const queryPart = key ? `?session=${encodeURIComponent(key)}` : ''
+    const address = row.project_id
+      ? `${DEEP_LINK_SCHEME}://project/${Number(row.project_id)}/chat${queryPart}`
+      : `${DEEP_LINK_SCHEME}://hub/ai${queryPart}`
     clipboard.writeText(address)
     return { address }
   })
   receive('chat:tokenTodayTotal', () => chatService.todayTokenTotal())
   receive('chat:tokenUsage', projectId => {
-    database.getProject(projectId)
-    return chatService.tokenUsage(projectId)
+    const pid = Number(projectId) || 0
+    if (pid > 0) database.getProject(pid)
+    return chatService.tokenUsage(pid)
   })
   receive('chat:update', async (projectId, sessionId, changes) => {
-    database.getProject(projectId)
+    const pid = ensureChatProjectScope(projectId)
     chatService.validateChanges(changes)
     if (changes?.title) {
-      const row = chatService.getSourceSession(projectId, sessionId)
+      const row = chatService.getSourceSession(pid, sessionId)
       const apiId = row?.source_session_id
       if (row?.source === 'kimi' && row.agent_kind === 'main' && apiId && !apiId.includes(':') && !chatOpenCodeOnly()) {
         const status = await kimiLive.status()
@@ -2116,35 +1966,43 @@ function setupHandlers() {
         await opencodeKernel.updateSession(apiId, { title: changes.title }).catch(() => {})
       }
     }
-    if (changes?.is_archived !== undefined) await syncArchiveToKernel(projectId, [sessionId], Boolean(changes.is_archived))
-    const updated = chatService.updateSession(projectId, sessionId, changes)
+    if (changes?.is_archived !== undefined) await syncArchiveToKernel(pid, [sessionId], Boolean(changes.is_archived))
+    const updated = chatService.updateSession(pid, sessionId, changes)
     updateDockMenu()
     return updated
   })
   receive('chat:updateMany', async (projectId, sessionIds, changes) => {
-    database.getProject(projectId)
-    if (changes?.is_archived !== undefined) await syncArchiveToKernel(projectId, sessionIds, Boolean(changes.is_archived))
-    const result = chatService.updateSessions(projectId, sessionIds, changes)
+    const pid = ensureChatProjectScope(projectId)
+    if (changes?.is_archived !== undefined) await syncArchiveToKernel(pid, sessionIds, Boolean(changes.is_archived))
+    const result = chatService.updateSessions(pid, sessionIds, changes)
     updateDockMenu()
     return result
   })
   receive('chat:applyRemote', (projectId, session) => {
-    database.getProject(projectId)
-    return chatService.applyRemoteSession(projectId, session)
+    const pid = ensureChatProjectScope(projectId)
+    return chatService.applyRemoteSession(pid, session)
   })
   receive('chat:forgetSource', (projectId, sourceId) => {
-    database.getProject(projectId)
-    return chatService.removeBySourceSessionId(projectId, sourceId)
+    const pid = ensureChatProjectScope(projectId)
+    return chatService.removeBySourceSessionId(pid, sourceId)
   })
   receive('chat:delete', (projectId, sessionId) => {
-    database.getProject(projectId)
-    const result = chatService.removeSession(projectId, sessionId)
+    const pid = ensureChatProjectScope(projectId)
+    const result = chatService.removeSession(pid, sessionId)
     updateDockMenu()
     return result
   })
-  receive('chat:file', (projectId, sessionId, href) => {
-    const session = chatService.getSession(projectId, sessionId)
-    return assetService.resolveFilePath(projectId, href, session.cwd)
+  receive('chat:file', async (projectId, sessionId, href) => {
+    const pid = ensureChatProjectScope(projectId)
+    const session = chatService.getSession(pid, sessionId)
+    const targetPid = Number(session.project_id) > 0 ? Number(session.project_id) : pid
+    if (targetPid > 0) {
+      try { return await assetService.resolveFilePath(targetPid, href, session.cwd) } catch { /* fall back to direct path */ }
+    }
+    const clean = decodeURIComponent(String(href || '').replace(/^file:\/\//, '').split('#')[0].split('?')[0])
+    const abs = path.resolve(path.isAbsolute(clean) ? clean : path.join(session.cwd || app.getPath('home'), clean))
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error('找不到该文件')
+    return { type: 'local', path: abs, absolute: abs, name: path.basename(abs), kind: path.extname(abs).slice(1) || 'other' }
   })
   receive('file:openPath', filePath => {
     const target = path.resolve(String(filePath || ''))
@@ -2161,19 +2019,22 @@ function setupHandlers() {
     return { path: target }
   })
   receive('chat:copyPath', (projectId, sessionId) => {
-    const session = chatService.getSession(projectId, sessionId)
+    const pid = ensureChatProjectScope(projectId)
+    const session = chatService.getSession(pid, sessionId)
     if (!session.file_path) throw new Error('这条对话没有原始文件地址')
     clipboard.writeText(session.file_path)
     return { path: session.file_path }
   })
   receive('chat:reveal', (projectId, sessionId) => {
-    const session = chatService.getSession(projectId, sessionId)
+    const pid = ensureChatProjectScope(projectId)
+    const session = chatService.getSession(pid, sessionId)
     if (!session.file_path || !fs.existsSync(session.file_path)) throw new Error('找不到原始对话文件')
     shell.showItemInFolder(session.file_path)
     return { path: session.file_path }
   })
   receive('chat:export', async (projectId, sessionId) => {
-    const session = chatService.getSession(projectId, sessionId)
+    const pid = ensureChatProjectScope(projectId)
+    const session = chatService.getSession(pid, sessionId)
     const safeTitle = String(session.title || '对话').replace(/[\\/:*?"<>|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || '对话'
     const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
       title: '导出 AI 对话',
@@ -2340,15 +2201,32 @@ function setupHandlers() {
   receive('kimi:defaultModel', () => (typeof activeKernel().defaultModel === 'function' ? activeKernel().defaultModel() : null))
   receive('kimi:providers', () => activeKernel().listProviders())
   receive('kimi:workspace:ensure', root => activeKernel().ensureWorkspace(root))
-  receive('kimi:workspace:skills', workspaceId => activeKernel().listWorkspaceSkills(workspaceId))
+  receive('kimi:workspace:skills', (workspaceId, options) => activeKernel().listWorkspaceSkills(workspaceId, options || {}))
   receive('kimi:session:get', sessionId => kernelForSession(sessionId).getSession(sessionId))
   receive('kimi:session:create', async input => {
     const kernel = activeKernel()
     const session = await kernel.createSession(input)
     if (kernel === opencodeKernel && session?.id) {
-      const context = projectSessionContext(input?.projectId, session.cwd || input?.cwd)
-      if (context) await opencodeKernel.setInstructionEntry(session.id, 'bongproject-project-context', context).catch(() => {})
-      const memory = learningService?.sessionContext?.() || ''
+      if (input?.hub) {
+        const projects = database.db.prepare('SELECT id, name, status, focus FROM projects ORDER BY focus DESC, updated_at DESC LIMIT 60').all()
+        const sources = database.db.prepare("SELECT project_id, path FROM sources WHERE kind = 'directory'").all()
+        const projectRows = projects.map(p => {
+          const dirs = sources.filter(s => s.project_id === p.id).map(s => s.path).slice(0, 4)
+          return `- #${p.id} ${p.name}（${p.status}${p.focus === 1 ? '，焦点' : ''}）${dirs.length ? `：${dirs.join('、')}` : ''}`
+        })
+        const hubCtx = [
+          '你是 BongProject 主页的「AI 大总管」，负责跨项目协调、任务与日程统筹、文献与资料整理以及通用研究与自动化工作。',
+          '你的技能集独立于各个项目内部的 skill，并与「学习」功能打通（长期记忆与已沉淀的学习技能对你生效）。',
+          '你可以通过 bongproject MCP 工具查询和管理项目、文献、资产、任务、提醒、日历与笔记；涉及具体项目文件时，使用下方对应的项目目录绝对路径。',
+          '当前 BongProject 项目一览：',
+          ...projectRows
+        ].join('\n')
+        await opencodeKernel.setInstructionEntry(session.id, 'bongproject-hub-context', hubCtx).catch(() => {})
+      } else {
+        const context = projectSessionContext(input?.projectId, session.cwd || input?.cwd)
+        if (context) await opencodeKernel.setInstructionEntry(session.id, 'bongproject-project-context', context).catch(() => {})
+      }
+      const memory = learningService?.sessionContext?.({ hub: Boolean(input?.hub) }) || ''
       if (memory) await opencodeKernel.setInstructionEntry(session.id, 'bongproject-learning-memory', memory).catch(() => {})
     }
     return session
@@ -2468,6 +2346,74 @@ function setupHandlers() {
   receive('kimi:fs:suggest', input => activeKernel().suggestFiles(input))
   receive('kimi:subscribe', (sessionId, agentIds) => kernelForSession(sessionId).subscribe(sessionId, agentIds))
   receive('kimi:unsubscribe', sessionId => kernelForSession(sessionId).unsubscribe(sessionId))
+
+  const HUB_PLANNER_METHODS = [
+    'getAllProjects', 'getProjectById', 'getProjectCwds',
+    'getAllTasks', 'getTasksByProjectId', 'createTask', 'updateTask', 'deleteTask', 'recordTaskCompletion', 'restoreEntities',
+    'getReminderLists', 'createReminderList', 'updateReminderList', 'deleteReminderList', 'reorderReminderLists',
+    'getReminderSections', 'createReminderSection', 'updateReminderSection', 'deleteReminderSection', 'restoreReminderSection',
+    'getReminders', 'createReminder', 'updateReminder', 'toggleReminderComplete', 'deleteReminder', 'restoreReminders', 'purgeReminder',
+    'duplicateReminder', 'reorderReminders', 'moveRemindersToList', 'clearCompletedReminders', 'getRecentlyDeletedReminders',
+    'getDailySubtasks', 'getDailySubtasksByTaskIds', 'createDailySubtask', 'updateDailySubtask', 'deleteDailySubtask', 'reorderDailySubtasks',
+    'getReminderAttachments', 'addReminderAttachment', 'pickReminderAttachment', 'addReminderAttachmentFile', 'openReminderAttachment', 'deleteReminderAttachment',
+    'getDailyTaskHistoryStats',
+    'getCalendarData', 'createCalendarEvent', 'updateCalendarEvent', 'deleteCalendarEvent', 'restoreCalendarEvents',
+    'createCalendar', 'updateCalendar', 'deleteCalendar', 'saveIcsFile',
+    'getMacSyncRecords', 'saveMacSyncRecords', 'deleteMacSyncRecords', 'pullCalendarFromMac', 'applyMacCalendarChanges', 'syncRemindersWithMac',
+    'getAllHabits', 'createHabit', 'updateHabit', 'deleteHabit', 'archiveHabit',
+    'getAllCheckins', 'getHabitCheckins', 'getCheckinByDate', 'createHabitCheckin', 'updateHabitCheckin', 'deleteHabitCheckin', 'getWorkAttendanceRange', 'getWorkAttendanceSettings', 'saveWorkAttendanceSettings', 'checkInWork', 'checkOutWork', 'pauseWork', 'resumeWork', 'saveWorkAttendance', 'deleteWorkAttendance'
+  ]
+  for (const method of HUB_PLANNER_METHODS) {
+    receive(`hub:${method}`, (...args) => {
+      if (!plannerHub || typeof plannerHub[method] !== 'function') throw new Error(`hub 方法不可用：${method}`)
+      return plannerHub[method](...args)
+    })
+  }
+  const requireHubCapabilities = () => {
+    if (!hubCapabilities) throw new Error('AI 大总管技能与工具服务尚未就绪')
+    return hubCapabilities
+  }
+  receive('hubTools:overview', () => requireHubCapabilities().overview())
+  receive('hubTools:skillsCatalog', options => requireHubCapabilities().skillsCatalog(options || {}))
+  receive('hubTools:installSkill', entry => requireHubCapabilities().installSkill(entry || {}))
+  receive('hubTools:deleteSkill', (id, kind) => requireHubCapabilities().deleteSkill(id, kind))
+  receive('hubTools:setSkillEnabled', (id, enabled, kind) => requireHubCapabilities().setSkillEnabled(id, enabled, kind))
+  receive('hubTools:importHermes', options => requireHubCapabilities().importHermesSkills(options || {}))
+  receive('hubTools:pluginsMarket', options => requireHubCapabilities().pluginsMarket(options || {}))
+  receive('hubTools:pluginsOverview', () => requireHubCapabilities().pluginsOverview())
+  receive('hubTools:installPlugin', spec => requireHubCapabilities().installPlugin(spec))
+  receive('hubTools:removePlugin', spec => requireHubCapabilities().removePlugin(spec))
+  receive('hubTools:setPluginEnabled', input => requireHubCapabilities().setPluginEnabled(input || {}))
+  receive('hubTools:mcpsOverview', () => requireHubCapabilities().mcpsOverview())
+  receive('hubTools:saveMcp', input => requireHubCapabilities().saveMcp(input || {}))
+  receive('hubTools:removeMcp', name => requireHubCapabilities().removeMcp(name))
+  receive('hubTools:toggleMcp', input => requireHubCapabilities().toggleMcp(input || {}))
+  receive('hubTools:toolsetsOverview', () => requireHubCapabilities().toolsetsOverview())
+  receive('hubTools:setToolsetPermission', input => requireHubCapabilities().setToolsetPermission(input || {}))
+  receive('hubTools:openSkillsDir', async kind => {
+    const svc = requireHubCapabilities()
+    const dir = kind === 'learning' ? svc.learningService?.hubSkillsDir : svc.skillsDir
+    if (!dir) return ''
+    fs.mkdirSync(dir, { recursive: true })
+    await shell.openPath(dir)
+    return dir
+  })
+  receive('hub:openExternal', async url => {
+    const target = String(url || '')
+    if (!/^(https?|mailto):/i.test(target)) throw new Error('仅支持 http(s) 或邮件链接')
+    await shell.openExternal(target)
+    return true
+  })
+  receive('hub:openPath', async filePath => {
+    const target = String(filePath || '')
+    if (!target || !path.isAbsolute(target)) throw new Error('路径无效')
+    return shell.openPath(target)
+  })
+  receive('hub:readClipboardText', () => clipboard.readText())
+  receive('hub:writeClipboardText', text => {
+    clipboard.writeText(String(text ?? ''))
+    return true
+  })
 }
 
 function createWindow() {
@@ -2972,9 +2918,12 @@ if (!app.requestSingleInstanceLock()) {
     })
     chatKernelMode = readChatKernelMode()
     opencodeUpdater = new OpenCodeUpdater({ root: path.join(app.getPath('userData'), 'opencode-runtime') })
+    const hubLearningSkillsDir = path.join(app.getPath('userData'), 'hub-ai', 'learned', 'skill')
     opencodeKernel = new OpenCodeKernelService({
       profileDir: path.join(app.getPath('userData'), 'opencode-kernel'),
       mediaDir: path.join(app.getPath('userData'), 'opencode-media'),
+      hubSkillsDir: path.join(app.getPath('userData'), 'hub-ai', 'skills'),
+      hubLearningSkillsDir,
       resolveBinary: () => opencodeUpdater.binaryPath(),
       mcpServer: {
         command: app.isPackaged
@@ -2998,11 +2947,30 @@ if (!app.requestSingleInstanceLock()) {
     })
     learningService = new LearningService({
       kernel: opencodeKernel,
+      hubSkillsDir: hubLearningSkillsDir,
       dataDir: path.join(app.getPath('userData'), 'learning'),
       onEvent: payload => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('learning:event', payload)
       }
     })
+    hubCapabilities = new HubCapabilitiesService({
+      kernel: opencodeKernel,
+      learningService,
+      userData: app.getPath('userData'),
+      home: app.getPath('home')
+    })
+    opencodeKernel.hubSkillProvider = () => hubCapabilities.skillRuleSets()
+    opencodeKernel.hubToolsetProvider = () => hubCapabilities.toolsetRules()
+    setTimeout(() => {
+      try {
+        const learnedResult = hubCapabilities.importHermesLearnedSkills({ force: false })
+        if (learnedResult.added || learnedResult.moved || learnedResult.updated) console.log(`[hub-ai] 已导入 Hermes 学习技能到大总管：新增 ${learnedResult.added}、移动 ${learnedResult.moved}、更新 ${learnedResult.updated}（库内共 ${learnedResult.totalFound} 个）`)
+        const result = hubCapabilities.importHermesSkills({ force: false })
+        if (result.added || result.updated) console.log(`[hub-ai] 已从 Hermes 导入大总管技能：新增 ${result.added}、更新 ${result.updated}（库内共 ${result.totalFound} 个）`)
+      } catch (error) {
+        console.warn('[hub-ai] Hermes 技能自动导入跳过：', error?.message || error)
+      }
+    }, 5000).unref()
     codexImportService = new CodexImportService({
       chatService,
       kernel: opencodeKernel,
@@ -3049,6 +3017,32 @@ if (!app.requestSingleInstanceLock()) {
         } catch { /* 通知失败不影响后台任务 */ }
       }
     })
+    plannerHub = new PlannerHubService(database, {
+      bongmaster: null,
+      localTasks,
+      userData: app.getPath('userData'),
+      dialog,
+      shell,
+      getWindow: () => mainWindow,
+      onChange: scope => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hub:changed', { scope })
+      }
+    })
+    // 首次启动从 BongMaster 库「只读」拷贝一次历史便签/任务/提醒/日历/习惯/工时到本地表；之后彻底断开 BongMaster，不再同步。
+    try {
+      const migrator = new PlannerHubService(database, {
+        bongmaster,
+        localTasks,
+        userData: app.getPath('userData'),
+        onChange: () => {}
+      })
+      const migrated = migrator.migrateLocalFromBongMasterOnce({ localNotes })
+      migrator.bongmaster = null
+      if (!migrated.skipped) console.log('[hub] BongMaster 历史数据已一次性迁入本地库:', JSON.stringify(migrated))
+    } catch (err) {
+      console.warn('[hub] BongMaster 一次性本地迁移跳过:', err?.message || err)
+    }
+    try { bongmaster.close() } catch { /* 关闭句柄失败不影响本地库运行 */ }
     setupHandlers()
     try {
       browserBridge = await listenForBrowserOpens(app.getPath('userData'), async ({ url, projectId }) => {
@@ -3084,10 +3078,6 @@ if (!app.requestSingleInstanceLock()) {
         return texcraftService.bridgeCall(request)
       })
     } catch { texcraftBridge = null }
-    if (!opencodeOnlyMode()) {
-      bongmaster.watch(() => { mainWindow?.webContents.send('bongmaster:db-changed') })
-      try { bongmaster.ensureProjectTags(database.listProjects().filter(item => Number(item.focus) === 1)) } catch { /* BongMaster 暂不可用时下次再补 */ }
-    }
     Menu.setApplicationMenu(buildAppMenu())
     const windowListHelper = [
       app.isPackaged ? path.join(process.resourcesPath, 'screenshot-helper', 'window-list') : '',

@@ -54,6 +54,7 @@ const LITERATURE_META_SCRIPT = `(() => {
     abstract: first('citation_abstract', 'dc.description', 'DC.description', 'og:description', 'twitter:description') || text(article.abstract || article.description),
     tags: first('citation_keywords', 'keywords', 'dc.subject') || (Array.isArray(article.keywords) ? article.keywords.join(', ') : text(article.keywords)),
     pdfUrl: first('citation_pdf_url', 'eprints.document_url') || '',
+    isPdfDocument: document.contentType === 'application/pdf',
     site: first('og:site_name')
   }
 })()`
@@ -69,6 +70,40 @@ function pdfUrlBase(input) {
   } catch {
     return ''
   }
+}
+
+// 网页里的 PDF 链接不一定以 .pdf 结尾（如 /pdf/2501.00001、/pdfft?...），
+// 内置 PDF 查看器里 document.contentType 为 application/pdf，按去掉片段的地址取 PDF。
+function stripUrlHash(input) {
+  try {
+    const url = new URL(String(input || ''))
+    url.hash = ''
+    return url.href
+  } catch {
+    return ''
+  }
+}
+
+function filenameFromDisposition(value) {
+  const header = String(value || '')
+  const star = header.match(/filename\*\s*=\s*(?:UTF-8'')?([^;]+)/i)
+  const plain = header.match(/filename\s*=\s*("([^"]+)"|[^;]+)/i)
+  const raw = (star ? star[1] : (plain ? (plain[2] || plain[1]) : '')).trim().replace(/^"|"$/g, '')
+  if (!raw) return ''
+  try { return decodeURIComponent(raw) } catch { return raw }
+}
+
+function pdfDownloadName(disposition, url) {
+  let rawName = filenameFromDisposition(disposition)
+  if (!rawName) {
+    try {
+      const segment = new URL(url).pathname.split('/').filter(Boolean).pop() || ''
+      rawName = decodeURIComponent(segment)
+    } catch { rawName = '' }
+  }
+  const cleaned = String(rawName || '').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 200)
+  const base = cleaned || 'paper'
+  return /\.pdf$/i.test(base) ? base : `${base}.pdf`
 }
 
 function cleanupRecordPdf(record) {
@@ -370,34 +405,44 @@ class BrowserService {
     if (!record) throw new Error('网页标签不存在')
     const liveUrl = record.contents.getURL() || record.url
     const pdfUrl = pdfUrlBase(liveUrl)
-    if (pdfUrl) {
-      // PDF 查看器页面读不到 HTML 元数据：下载到临时文件，从 PDF 内嵌信息 / 首页标题取元数据。
-      const pdf = await this.fetchPdf(projectId, key, pdfUrl)
-      const embedded = pdf ? await readPdfMetadata(pdf.path) : null
-      const fields = embedded || { title: '', authors: '', year: null, journal: '', doi: '', abstract: '', tags: '', kind: 'pdf', isbn: '' }
-      const title = fields.title || titleFromFilename(pdf?.name || new URL(pdfUrl).pathname.split('/').pop() || '') || record.contents.getTitle() || pdfUrl
-      return {
-        title,
-        authors: fields.authors || '',
-        year: fields.year || null,
-        journal: fields.journal || '',
-        doi: fields.doi || '',
-        url: pdfUrl,
-        abstract: fields.abstract || '',
-        tags: fields.tags || '',
-        kind: fields.kind || 'pdf',
-        isbn: fields.isbn || '',
-        pdfUrl,
-        isPdf: true,
-        site: ''
-      }
-    }
+    if (pdfUrl) return this.pdfLiterature(record, pdfUrl)
     const meta = await record.contents.executeJavaScript(LITERATURE_META_SCRIPT, true)
     if (!meta || typeof meta !== 'object') throw new Error('未能读取网页信息')
+    // 通过普通网页链接打开的 PDF（地址未必以 .pdf 结尾）：内置 PDF 查看器里拿不到 HTML 元数据。
+    if (meta.isPdfDocument) return this.pdfLiterature(record, stripUrlHash(liveUrl) || liveUrl)
     return {
       ...meta,
       url: liveUrl || meta.url || record.url,
       title: String(meta.title || record.contents.getTitle() || '').trim()
+    }
+  }
+
+  async pdfLiterature(record, pdfUrl) {
+    // PDF 查看器页面读不到 HTML 元数据：下载到临时文件，从 PDF 内嵌信息 / 首页标题取元数据。
+    const pdf = await this.fetchPdf(record.projectId, record.key, pdfUrl)
+    const embedded = pdf ? await readPdfMetadata(pdf.path) : null
+    const fields = embedded || { title: '', authors: '', year: null, journal: '', doi: '', abstract: '', tags: '', kind: 'pdf', isbn: '' }
+    const viewerTitle = String(record.contents.getTitle?.() || '').trim()
+    const urlFilenameTitle = pdfUrlBase(pdfUrl) ? titleFromFilename(pdf?.name || new URL(pdfUrl).pathname.split('/').pop() || '') : ''
+    const title = fields.title || urlFilenameTitle || (viewerTitle && !/^https?:/i.test(viewerTitle) ? viewerTitle : '') || titleFromFilename(pdf?.name || '') || pdfUrl
+    const cleanTitle = String(fields.title || '').replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 200)
+    // 地址没有 .pdf 的文件名时（如 /pdfft、/pdf/2501.00001），用文献标题作附件名，避免「pdfft.pdf」这类名字。
+    const preferredName = !pdfUrlBase(pdfUrl) && cleanTitle ? `${cleanTitle}.pdf` : (pdf?.name || '')
+    return {
+      title,
+      authors: fields.authors || '',
+      year: fields.year || null,
+      journal: fields.journal || '',
+      doi: fields.doi || '',
+      url: pdfUrl,
+      abstract: fields.abstract || '',
+      tags: fields.tags || '',
+      kind: fields.kind || 'pdf',
+      isbn: fields.isbn || '',
+      pdfUrl,
+      pdfName: preferredName || '',
+      isPdf: true,
+      site: ''
     }
   }
 
@@ -410,17 +455,15 @@ class BrowserService {
     const promise = (async () => {
       const response = await record.contents.session.fetch(url, { redirect: 'follow' })
       if (!response.ok) return null
-      const type = String(response.headers.get('content-type') || '')
-      if (!/pdf/i.test(type) && !pdfUrlBase(url)) return null
       const length = Number(response.headers.get('content-length')) || 0
       if (length > MAX_PDF_BYTES) return null
       const buffer = Buffer.from(await response.arrayBuffer())
+      // 不依赖扩展名或 Content-Type：很多 PDF 链接以 /pdf/... 或 octet-stream 返回，按文件头确认。
       if (buffer.length < 1024 || buffer.length > MAX_PDF_BYTES || buffer.subarray(0, 5).toString() !== '%PDF-') return null
-      const rawName = decodeURIComponent(new URL(url).pathname.split('/').pop() || 'paper.pdf')
-      const name = rawName.replace(/[\\/:*?"<>|]/g, '_').trim().slice(0, 200) || 'paper.pdf'
+      const name = pdfDownloadName(response.headers.get('content-disposition'), url)
       const filePath = path.join(app.getPath('temp'), `bong-browser-${crypto.randomUUID()}.pdf`)
       await fs.promises.writeFile(filePath, buffer)
-      return { path: filePath, name: name.toLowerCase().endsWith('.pdf') ? name : `${name}.pdf` }
+      return { path: filePath, name }
     })().catch(() => null)
     record.pdfTemp = { url, promise }
     return promise

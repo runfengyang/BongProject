@@ -39,15 +39,5 @@ export const useProjectStore = defineStore('projects', () => {
     await load()
     return project
   }
-  async function importProjects() {
-    const result = await window.electronAPI.importBongMaster()
-    if (result) await load()
-    return result
-  }
-  async function syncProjects() {
-    const result = await window.electronAPI.syncBongMaster()
-    if (result) await load()
-    return result
-  }
-  return { projects, load, save, setFocus, explore, importProjects, syncProjects }
+  return { projects, load, save, setFocus, explore }
 })

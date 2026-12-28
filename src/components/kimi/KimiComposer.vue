@@ -29,6 +29,7 @@ const store = useKimiLiveStore()
 const draftKernel = computed(() => store.kernelSource)
 const text = ref('')
 const commentQuote = ref('')
+const commentBody = ref('')
 const textBlocks = ref([])
 const openBlockId = ref('')
 const blockCopied = ref(false)
@@ -468,7 +469,7 @@ const {
   onCancel: clearDictation
 })
 const voiceClock = computed(() => `${Math.floor(voiceElapsed.value / 60)}:${String(voiceElapsed.value % 60).padStart(2, '0')}`)
-const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (commentQuote.value ? Boolean(text.value.trim()) : (Boolean(text.value.trim()) || textBlocks.value.length > 0 || attachments.value.length > 0)) && !sending.value && uploading.value === 0)
+const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (Boolean(text.value.trim()) || Boolean(commentQuote.value) || textBlocks.value.length > 0 || attachments.value.length > 0) && !sending.value && uploading.value === 0)
 const voicePercent = computed(() => voiceProgress.value.total
   ? Math.max(1, Math.round((voiceProgress.value.received / voiceProgress.value.total) * 100))
   : 0)
@@ -564,11 +565,20 @@ function appendText(value) {
   })
 }
 
-function appendComment(value) {
+function appendComment(value, body = '') {
   const quote = String(value || '').trim()
   if (!quote) return
   commentQuote.value = quote
+  commentBody.value = String(body || '').trim()
   menu.value = ''
+  scheduleSave()
+  nextTick(() => { resize(); focus() })
+}
+
+function clearComment() {
+  commentQuote.value = ''
+  commentBody.value = ''
+  scheduleSave()
   nextTick(() => { resize(); focus() })
 }
 
@@ -753,9 +763,9 @@ async function submit(options = {}) {
   try {
     const original = text.value.trim()
     const comment = commentQuote.value
+    const commentText = commentBody.value.trim()
     const sentBlocks = [...textBlocks.value]
-    if (comment && !original && !sentBlocks.length) return
-    if (!original && !sentBlocks.length && !attachments.value.length) return
+    if (!original && !comment && !sentBlocks.length && !attachments.value.length) return
     localError.value = ''
     const command = !comment && !sentBlocks.length && /^\/(plan|model|permission|compact|fork|undo)\s*$/.exec(original)
     if (command) { await runCommand(command[1]); return }
@@ -769,7 +779,9 @@ async function submit(options = {}) {
     // 折叠的长文本/PDF 引用在发送时按完整内容拼回 prompt（引用块自带 > 与出处），输入框里始终只显示缩略胶囊。
     const blocksPrompt = sentBlocks.map(block => block.promptText || block.content).filter(Boolean).join('\n\n')
     const composed = [blocksPrompt, original].filter(Boolean).join('\n\n')
-    const submission = comment ? formatCommentMessage(comment, composed) : (invocation ? invocation.text : composed)
+    const submission = comment
+      ? formatCommentMessage(comment, [commentText, composed].filter(Boolean).join('\n\n'))
+      : (invocation ? invocation.text : composed)
     const steer = isBusy.value && canSteer.value && !options.queue
     clearTimeout(saveTimer)
     text.value = ''
@@ -780,7 +792,10 @@ async function submit(options = {}) {
     nextTick(resize)
     try {
       const result = await store.send({ text: submission, steer, skill, sessionId: props.draftMode ? '' : String(props.session?.source_session_id || '') })
-      if (comment) commentQuote.value = ''
+      if (comment) {
+        commentQuote.value = ''
+        commentBody.value = ''
+      }
       store.pushHistory(original)
       emit('sent', result)
       focus()
@@ -1040,6 +1055,11 @@ function onKeydown(event) {
     if (menu.value) { event.preventDefault(); menu.value = ''; return }
     if (isBusy.value && text.value === '') { event.preventDefault(); stop(); return }
   }
+  if ((event.key === 'Backspace' || event.key === 'Delete') && !text.value && commentQuote.value) {
+    event.preventDefault()
+    clearComment()
+    return
+  }
   if (event.key === 'Enter' && expanded.value) {
     if (event.metaKey || event.ctrlKey) {
       event.preventDefault()
@@ -1184,6 +1204,7 @@ function saveDraftSnapshot(force = false, owner = activeDraft || draftOwnerNow()
   const payload = {
     text: text.value,
     comment: commentQuote.value,
+    commentBody: commentBody.value,
     textBlocks: textBlocks.value.map(item => ({ ...item })),
     scope: ownerScope,
     kernel: ownerKernel,
@@ -1207,6 +1228,7 @@ function loadDraftSnapshot() {
   if (saved?.kernel && saved.kernel !== draftKernel.value) saved = null
   text.value = saved?.scope === scope.value ? String(saved.text || '') : ''
   commentQuote.value = saved?.scope === scope.value ? String(saved.comment || '') : ''
+  commentBody.value = saved?.scope === scope.value ? String(saved.commentBody || '') : ''
   textBlocks.value = saved?.scope === scope.value && Array.isArray(saved.textBlocks) ? saved.textBlocks.map(item => ({ ...item })) : []
   openBlockId.value = ''
   if (saved?.scope === scope.value) {
@@ -1230,6 +1252,7 @@ function loadDraftSnapshot() {
 
 watch(text, () => { resize(); updateSlash(); updateMention(); scheduleSave() })
 watch(commentQuote, () => { updateSlash(); scheduleSave() })
+watch(commentBody, () => { scheduleSave() })
 watch(textBlocks, () => { resize(); scheduleSave() }, { deep: true })
 watch(bgTasks, list => {
   if (!list.length && showTasks.value) {
@@ -1350,7 +1373,7 @@ onBeforeUnmount(() => {
       </template>
     </div>
     <div v-if="commentQuote" class="bp-kimi-comments">
-      <KimiCommentChip :quote="commentQuote" :comment="text" removable @remove="commentQuote = ''" />
+      <KimiCommentChip variant="inline" :quote="commentQuote" :comment="commentBody" removable @remove="clearComment" />
     </div>
     <div v-if="textBlocks.length" class="bp-kimi-text-blocks">
       <KimiTextBlockChip v-for="block in textBlocks" :key="block.id" :block="block" @open="openTextBlock(block.id)" @remove="removeTextBlock(block.id)" />
@@ -1386,7 +1409,7 @@ onBeforeUnmount(() => {
           v-model="text"
           class="bp-kimi-textarea"
           :class="{ 'is-dictating': voicePhase === 'recording' }"
-          :placeholder="writable ? (sending ? '正在发送…' : (commentQuote ? '输入评论…' : (props.draftMode ? `向 ${kernelLabel} 提问…` : `继续这段 ${kernelLabel} 对话…`))) : reason"
+          :placeholder="writable ? (sending ? '正在发送…' : (commentQuote ? '' : (props.draftMode ? `向 ${kernelLabel} 提问…` : `继续这段 ${kernelLabel} 对话…`))) : reason"
           :disabled="!writable"
           rows="1"
           @keydown="onKeydown"
@@ -1621,7 +1644,7 @@ onBeforeUnmount(() => {
 .bp-kimi-round.is-stop svg { width: 22px; height: 22px; }
 .bp-kimi-round svg { width: 15px; height: 15px; }
 .bp-kimi-queue-count { padding: 1px 5px; border-radius: 999px; background: var(--bm-bg-hover); color: var(--bm-text-muted); font-size: 10px; }
-.bp-kimi-comments { display: flex; flex-wrap: wrap; gap: 6px; padding: 3px 2px 4px; }
+.bp-kimi-comments { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; padding: 2px 8px 4px; }
 .bp-kimi-attachments { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; padding: 2px 2px 8px; }
 .bp-kimi-attachment { display: inline-flex; align-items: center; gap: 5px; max-width: 240px; height: 28px; padding: 0 4px 0 5px; border: 1px solid var(--bm-border-subtle); border-radius: 7px; background: var(--bm-bg-sidebar); font-size: 12px; }
 .bp-kimi-attachment img { width: 18px; height: 18px; border-radius: 4px; object-fit: cover; }

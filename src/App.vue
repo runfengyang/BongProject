@@ -1,7 +1,8 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ProjectTabs from './components/ProjectTabs.vue'
+import GlobalHubRail from './components/GlobalHubRail.vue'
 import UndoToast from './components/UndoToast.vue'
 import UpdateButton from './components/UpdateButton.vue'
 import PdfToolsDialog from './components/pdf/PdfToolsDialog.vue'
@@ -20,13 +21,16 @@ const route = useRoute()
 const router = useRouter()
 const isOverview = computed(() => route.name === 'Projects')
 const isPaperWatch = computed(() => route.path.startsWith('/paper-watch'))
+const isHubRoute = computed(() => Boolean(route.meta.hub))
+const showGlobalHubRail = computed(() => isOverview.value || isPaperWatch.value || isHubRoute.value)
+const HubUndoToast = defineAsyncComponent(() => import('./hub/components/UndoToast.vue'))
 const projectStore = useProjectStore()
 const tabsStore = useTabsStore()
 const kimi = useKimiLiveStore()
 const workbench = useWorkbenchStore()
 const navbarOpen = ref(false)
 const showUpdate = capability('update')
-const navbarShown = computed(() => navbarOpen.value || isOverview.value || isPaperWatch.value)
+const navbarShown = computed(() => navbarOpen.value || isOverview.value || isPaperWatch.value || isHubRoute.value)
 let navbarHideTimer = null
 let navbarKeyboard = false
 let unsubscribeTitlebarHover = null
@@ -184,7 +188,7 @@ function toggleNavbarFromKeyboard() {
   })
 }
 function toggleNavbarFromRail() {
-  if (isOverview.value || isPaperWatch.value) return
+  if (isOverview.value || isPaperWatch.value || isHubRoute.value) return
   if (navbarOpen.value) { closeNavbar(); return }
   navbarKeyboard = true
   navbarOpen.value = true
@@ -330,20 +334,31 @@ const playBrandAnim = () => {
 const goHome = () => router.push('/')
 const scrollMemory = new Map()
 const routeKey = route => route.name === 'Project' ? `project:${route.params.id}` : String(route.name || route.path)
+const activeScroller = () => document.querySelector('.bp-main-outlet.is-rail-layout') || window
 router.beforeEach((to, from) => {
-  scrollMemory.set(routeKey(from), window.scrollY)
+  const scroller = activeScroller()
+  scrollMemory.set(routeKey(from), scroller === window ? window.scrollY : scroller.scrollTop)
   document.querySelectorAll('dialog[open]').forEach(dialog => {
     try { dialog.close() } catch { /* 已经关闭 */ }
   })
 })
 router.afterEach(async to => {
+  if (to.name !== 'Project' || to.params.section !== 'latex') window.electronAPI?.texcraft?.hide?.().catch(() => {})
   const projectId = to.name === 'Project' ? Number(to.params.id) : null
   window.electronAPI?.browser?.setActiveProject(projectId).catch(() => {})
   const y = scrollMemory.get(routeKey(to)) || 0
-  const restore = () => window.scrollTo(0, y)
+  let restoreTries = 0
+  const restore = () => {
+    const scroller = activeScroller()
+    if (scroller === window) window.scrollTo(0, y)
+    else scroller.scrollTop = y
+    const current = scroller === window ? window.scrollY : scroller.scrollTop
+    // 仅当目标位置还因布局未撑开被钳制时重试；一旦到位立即停止，不覆盖用户后续主动滚动。
+    restoreTries += 1
+    if (Math.abs(current - y) > 2 && restoreTries < 15) window.setTimeout(restore, 60)
+  }
   await nextTick()
   window.requestAnimationFrame(restore)
-  window.setTimeout(restore, 120)
 })
 const preventFileDrop = event => {
   if (event.dataTransfer?.types?.includes('Files')) event.preventDefault()
@@ -442,11 +457,15 @@ async function openNewChatFromTray() {
 }
 async function openDeepLink(payload) {
   const projectId = Number(payload?.projectId)
-  if (!Number.isSafeInteger(projectId) || projectId <= 0) return
-  const section = String(payload?.section || 'assets')
   const session = String(payload?.session || '')
   const side = String(payload?.side || '')
   const query = { ...(session ? { session } : {}), ...(side ? { side } : {}) }
+  if (payload?.hub || projectId === 0) {
+    await router.push({ path: '/hub/ai', query }).catch(() => {})
+    return
+  }
+  if (!Number.isSafeInteger(projectId) || projectId <= 0) return
+  const section = String(payload?.section || 'assets')
   await router.push({ name: 'Project', params: { id: projectId, section }, query }).catch(() => {})
 }
 async function openProjectFromTray(payload) {
@@ -572,7 +591,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div id="bp-navbar-shell" class="bp-navbar-shell" :class="{ 'is-open': navbarShown, 'is-docked': isOverview || isPaperWatch }" @pointermove="onNavbarInteraction" @pointerdown="onNavbarInteraction" @wheel="onNavbarInteraction" @keydown="onNavbarInteraction" @focusin="onNavbarInteraction">
+  <div id="bp-navbar-shell" class="bp-navbar-shell" :class="{ 'is-open': navbarShown, 'is-docked': isOverview || isPaperWatch || isHubRoute }" @pointermove="onNavbarInteraction" @pointerdown="onNavbarInteraction" @wheel="onNavbarInteraction" @keydown="onNavbarInteraction" @focusin="onNavbarInteraction">
     <header class="bp-navbar" :inert="!navbarShown">
       <div class="bp-navbar-brand">
         <div class="bp-brand-link">
@@ -608,17 +627,21 @@ onUnmounted(() => {
       </button>
     </template>
   </div>
-  <main v-if="desktop" id="main" class="bp-main">
-    <RouterView v-slot="{ Component, route }">
-      <KeepAlive :max="10">
-        <component :is="Component" :key="isPaperWatch ? 'paper-watch' : route.name === 'Project' ? `project:${route.params.id}` : String(route.name || route.path)" />
-      </KeepAlive>
-    </RouterView>
+  <main v-if="desktop" id="main" class="bp-main" :class="{ 'bp-main-with-hub-rail': showGlobalHubRail }">
+    <GlobalHubRail v-show="showGlobalHubRail" />
+    <div class="bp-main-outlet" :class="{ 'is-rail-layout': showGlobalHubRail }">
+      <RouterView v-slot="{ Component, route }">
+        <KeepAlive :max="30">
+          <component :is="Component" :key="isPaperWatch ? 'paper-watch' : route.name === 'Project' ? `project:${route.params.id}` : String(route.name || route.path)" />
+        </KeepAlive>
+      </RouterView>
+    </div>
   </main>
   <main v-else class="bp-main"><div class="bp-panel bp-empty"><h1>请在 BongProject 桌面应用打开</h1><p>本地目录和文件需要通过桌面应用选择。</p></div></main>
   <div v-if="desktop && showUpdate" class="bp-update-anchor"><UpdateButton /></div>
   <PdfToolsDialog v-if="externalPdfEditor" ref="externalPdfEditorRef" :project-id="externalPdfEditor.projectId" :file-ref="externalPdfEditor.ref" :name="externalPdfEditor.name" @closed="externalPdfEditor = null" />
   <UndoToast />
+  <HubUndoToast />
   <ScreenshotSaveDialog />
   <div v-if="dataTransfer" class="bp-data-transfer" role="status" aria-live="polite">
     <span class="bp-data-transfer-spinner" aria-hidden="true"></span>
@@ -627,6 +650,10 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.bp-main-outlet { display: contents; }
+.bp-main.bp-main-with-hub-rail { display: flex; align-items: stretch; height: calc(100vh - var(--bm-navbar-height, 45px)); min-height: 0; overflow: visible; }
+.bp-main-outlet.is-rail-layout { display: block; flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.bp-main-outlet.is-rail-layout :deep(.pw-dock-wrap) { top: 0; }
 .bp-data-transfer { position: fixed; z-index: 1300; left: 50%; bottom: 28px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: min(560px, calc(100vw - 48px)); padding: 12px 16px; border: 1px solid var(--bm-border-default); border-radius: 999px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md); color: var(--bm-text-primary); font-size: 13px; }
 .bp-data-transfer-spinner { width: 14px; height: 14px; flex: none; border: 2px solid color-mix(in srgb, var(--bm-text-muted) 35%, transparent); border-top-color: var(--bm-accent-blue); border-radius: 50%; animation: bp-data-transfer-spin .8s linear infinite; }
 @keyframes bp-data-transfer-spin { to { transform: rotate(360deg); } }

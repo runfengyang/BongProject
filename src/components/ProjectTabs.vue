@@ -6,7 +6,6 @@ import ProjectTabIcon from './ProjectTabIcon.vue'
 import { projectColor } from '../utils/project-color'
 import { useKimiLiveStore } from '../stores/kimi-live-store'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
-import { capability } from '../utils/platform-capabilities'
 
 const route = useRoute()
 const router = useRouter()
@@ -36,9 +35,6 @@ function hideTabTooltip() {
   if (tooltip.value.text) tooltip.value = { text: '', x: 0, y: 0 }
 }
 
-const isHome = () => route.name === 'Projects'
-const isPaperWatch = computed(() => route.path.startsWith('/paper-watch'))
-const showPaperWatch = capability('paperWatch')
 function alertCount(tab) {
   return Number(kimi.projectAlerts?.[tab.id]?.count) || 0
 }
@@ -67,8 +63,6 @@ const isActive = tab => route.name === 'Project' && Number(route.params.id) === 
 const isRunning = tab => Boolean(kimi.runningProjects?.[tab.id])
 const tabColor = tab => projectColor(tab.id)
 const activeColor = computed(() => {
-  if (isPaperWatch.value) return '#76232f'
-  if (isHome()) return projectColor(0)
   const tab = store.tabs.find(item => item.id === Number(route.params.id))
   return tab ? tabColor(tab) : projectColor(0)
 })
@@ -80,11 +74,7 @@ const setTabRef = (el, key) => {
 
 function updateGlider() {
   const nav = navRef.value
-  const key = isPaperWatch.value
-    ? 'paper-watch'
-    : route.name === 'Project'
-      ? `project-${Number(route.params.id)}`
-      : ''
+  const key = route.name === 'Project' ? `project-${Number(route.params.id)}` : ''
   const active = nav && key ? tabRefs.value[key] : null
   if (!nav || !active) {
     gliderStyle.value = { opacity: 0, width: '0px', transform: 'translateY(-50%)' }
@@ -124,7 +114,7 @@ function closeTab(tab) {
   else router.push({ name: 'Projects' })
 }
 
-watch(() => [route.name, route.params.id, isPaperWatch.value, store.tabs.map(tab => `${tab.id}:${tab.name}`).join('|')], () => {
+watch(() => [route.name, route.params.id, store.tabs.map(tab => `${tab.id}:${tab.name}`).join('|')], () => {
   scheduleGlider()
   nextTick(observeLayout)
 })
@@ -160,20 +150,7 @@ onUnmounted(() => {
 <template>
   <nav ref="navRef" class="bp-tabs" :style="{ '--active-tab-color': activeColor }" aria-label="打开的项目">
     <span class="bp-nav-glider" :style="gliderStyle"></span>
-    <RouterLink to="/" class="bp-tab bp-tab-home" :class="{ active: isHome() }" aria-label="项目概况" title="项目概况">
-      <svg class="bp-tab-home-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="1.8"><rect class="home-tile tl" x="3.4" y="3.4" width="7.2" height="7.2" rx="2"/><rect class="home-tile tr" x="13.4" y="3.4" width="7.2" height="7.2" rx="2"/><rect class="home-tile bl" x="3.4" y="13.4" width="7.2" height="7.2" rx="2"/></g><rect class="home-tile br" x="13.4" y="13.4" width="7.2" height="7.2" rx="2" fill="#b7791f"/></svg>
-    </RouterLink>
-    <RouterLink v-if="showPaperWatch" :ref="el => setTabRef(el, 'paper-watch')" to="/paper-watch" class="bp-tab bp-tab-fixed bp-tab-paperwatch" :class="{ active: isPaperWatch }" aria-label="Paper Watch" title="Paper Watch">
-      <svg class="bp-tab-home-ico bp-tab-pw-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <g stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M7 3.6h6.8l4.4 4.4v11.2a1.2 1.2 0 0 1-1.2 1.2H7a1.2 1.2 0 0 1-1.2-1.2V4.8A1.2 1.2 0 0 1 7 3.6Z"/>
-          <path d="M13.6 3.8v4.4h4.4"/>
-          <path d="M8.6 12.2h4.6M8.6 15.3h6.2M8.6 18.4h3.8"/>
-        </g>
-        <circle cx="17.4" cy="13.1" r="1.45" fill="#8a2f3c"/>
-      </svg>
-    </RouterLink>
-    <span class="bp-tabs-sep" aria-hidden="true"></span>
+    <span v-if="store.tabs.length" class="bp-tabs-sep" aria-hidden="true"></span>
     <div v-for="tab in store.tabs" :key="tab.id" :ref="el => setTabRef(el, `project-${tab.id}`)" class="bp-tab-wrap" :style="{ '--tab-color': tabColor(tab) }" :class="{ active: isActive(tab) }" :data-drag-key="tab.id" @mouseenter="showTabTooltip(tab, $event)" @mouseleave="hideTabTooltip">
       <RouterLink :to="{ name: 'Project', params: { id: tab.id, section: tab.section || 'assets' } }" class="bp-tab" :class="{ active: isActive(tab) }" :aria-label="tabAria(tab)" draggable="false" @click="hideTabTooltip">
         <span class="bp-tab-ico-wrap" :class="{ running: isRunning(tab) }">
@@ -200,3 +177,4 @@ onUnmounted(() => {
     <div v-if="tooltip.text" class="bp-tab-tooltip" :style="{ left: `${tooltip.x}px`, top: `${tooltip.y}px` }" role="tooltip">{{ tooltip.text }}</div>
   </Teleport>
 </template>
+

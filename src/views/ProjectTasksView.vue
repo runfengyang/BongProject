@@ -831,7 +831,7 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
       <select v-if="draft.kind === 'event'" v-model.number="draft.calendar_id" class="bm-form-control bp-task-list" aria-label="日历">
         <option v-for="calendar in calendars" :key="calendar.id" :value="calendar.id">{{ calendar.name }}</option>
       </select>
-      <button type="submit" class="bm-btn bm-btn-primary" :disabled="saving">{{ saving ? (state.localMode ? '创建中…' : '同步中…') : (state.localMode || (draft.kind === 'task' && localTaskMode)) ? '创建到本地' : '创建并同步' }}</button>
+      <button type="submit" class="bm-btn bm-btn-primary" :disabled="saving">{{ saving ? '创建中…' : '创建' }}</button>
       <button type="button" class="bm-btn bm-btn-ghost" @click="formOpen = false">取消</button>
     </form>
 
@@ -981,7 +981,7 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
         </aside>
         <section class="bp-rem-main" aria-label="提醒列表">
           <div class="bp-rem-toolbar"><strong>{{ remTitle }}</strong><span>{{ reminderFiltered.length }} 条</span></div>
-          <p v-if="!state.available" class="bp-task-empty">BongMaster 数据库不可用{{ state.error ? `：${state.error}` : '' }}</p>
+          <p v-if="!state.available" class="bp-task-empty">任务数据暂时不可用{{ state.error ? `：${state.error}` : '' }}</p>
           <div v-else class="rm-list" @click="onListBackgroundClick">
             <p v-if="!reminderFiltered.length" class="bp-task-empty">这个视图下还没有提醒。</p>
             <div v-if="reminderFiltered.length">
@@ -1055,11 +1055,11 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
           <button type="button" :class="{ active: filter === 'done' }" @click="filter = 'done'">已完成</button>
         </div>
 
-        <p v-if="loading" class="bp-task-empty">正在读取 BongMaster…</p>
-        <p v-else-if="!state.available" class="bp-task-empty">BongMaster 数据库不可用{{ state.error ? `：${state.error}` : '' }}</p>
+        <p v-if="loading" class="bp-task-empty">正在读取…</p>
+        <p v-else-if="!state.available" class="bp-task-empty">任务数据暂时不可用{{ state.error ? `：${state.error}` : '' }}</p>
         <div v-else class="rm-list" @click="onListBackgroundClick">
           <p v-if="!filtered.length" class="bp-task-empty">
-            {{ page === 'tasks' ? (localTaskMode ? '还没有本地任务。' : '这个项目在 BongMaster 还没有正式任务。') : `还没有和「${state.projectName || projectName}」相关的提醒。` }}
+            {{ page === 'tasks' ? '这个项目还没有任务。' : `还没有和「${state.projectName || projectName}」相关的提醒。` }}
           </p>
           <div v-for="item in filtered" :key="`${item.source}:${item.id}`" class="rm-row" :class="{ completed: item.is_completed, selected: detail?.task.id === item.id && detail?.source === item.source }" @click="selectTask(item)" @contextmenu.prevent.stop="openMenu($event, item)">
             <div class="rm-row-main">
@@ -1187,7 +1187,7 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
           </template>
 
           <div class="bp-task-detail-actions">
-            <button type="button" class="bm-btn bm-btn-primary" :disabled="saving" @click="saveTask">{{ saving ? '保存中…' : '保存并同步' }}</button>
+            <button type="button" class="bm-btn bm-btn-primary" :disabled="saving" @click="saveTask">{{ saving ? '保存中…' : '保存' }}</button>
           </div>
 
           <template v-if="edit.source !== 'calendar' && edit.source !== 'bm-task'">
@@ -1226,7 +1226,6 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
       </div>
     </Teleport>
 
-    <footer class="bp-tasks-foot">{{ state.localMode ? '本地模式：任务、提醒与日程均保存在本机（未使用 BongMaster）。' : isExplore ? '探索项目：任务仅保存在本地；提醒与日程写回 BongMaster。' : state.linked ? '项目任务直接读写 BongMaster 的正式任务；提醒与日程也同步到 BongMaster。' : '本地项目：任务保存在本地；提醒与日程写回 BongMaster。' }}</footer>
 
     <div v-if="menu.visible" class="bp-task-menu bp-cmenu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }" role="menu" @click.stop @contextmenu.prevent>
       <template v-if="menu.item?.source === 'day'">

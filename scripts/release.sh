@@ -44,7 +44,7 @@ trap 'rm -f "$NOTES_FILE"; exit 130' INT TERM
   cat <<EOF
 ## 安装包说明
 
-\`BongProject-${VERSION}-arm64-mac.zip\` 是 **macOS Apple Silicon 公开版**：不启用 BongMaster 模块（便签、任务、提醒、日历全部使用应用内置的本地数据库），其余功能与在线更新能力完整。支持 GitHub 在线更新（自动检查 + 系统通知推送 + 右上角「更新」胶囊，点击后自动下载、校验签名、覆盖并重启）。
+\`BongProject-${VERSION}-arm64-mac.zip\` 是 **macOS Apple Silicon 公开版**：便签、任务、提醒、日历、习惯打卡全部使用应用内置的本地数据库（无 BongMaster 同步耦合），其余功能与在线更新能力完整。支持 GitHub 在线更新（自动检查 + 系统通知推送 + 右上角「更新」胶囊，点击后自动下载、校验签名、覆盖并重启）。
 
 ## 首次安装（重要：避免「未验证开发者 / 恶意软件」拦截）
 

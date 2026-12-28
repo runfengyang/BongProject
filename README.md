@@ -18,9 +18,9 @@
 
 ## 下载与安装（macOS Apple Silicon）
 
-前往 [GitHub Releases](https://github.com/runfengyang/BongProject/releases) 下载 `BongProject-<版本>-arm64-mac.zip`（**公开版**）。公开版不启用 BongMaster 模块：便签、任务、提醒、日历全部使用应用内置的本地数据库；OpenCode AI 对话、LaTeX、文献库、Paper Watch、投稿进展、PDF 编辑、截图标注等其余功能完整。
+前往 [GitHub Releases](https://github.com/runfengyang/BongProject/releases) 下载 `BongProject-<版本>-arm64-mac.zip`（**公开版**）。便签、任务、提醒、日历、习惯打卡全部使用应用内置的本地数据库（不与 BongMaster 同步）；OpenCode AI 对话、LaTeX、文献库、Paper Watch、投稿进展、PDF 编辑、截图标注等功能完整。
 
-本仓库另有**个人完整版**（额外启用 BongMaster 模块：项目同步/导入、连接 BongMaster 数据库的便签/任务/日历）。除 **BongMaster 模块**外，个人版与公开版的功能完全一致。个人版不上传到 GitHub，由作者在本地构建后直接替换安装。
+本仓库另有**个人版**：功能与公开版完全一致（已移除 BongMaster 同步/连接模块，统一使用本地数据库），唯一区别是更新方式——个人版不上传到 GitHub、不做线上推送，由作者在本地构建后直接替换安装。
 
 ### 首次安装（重要：绕过 Gatekeeper「未验证开发者」提示）
 
@@ -53,7 +53,7 @@ npm run dev:desktop  # 构建前端并用 Electron 启动
 内置运行时目录（`vendor/`、`ocr-runtime/`、`voice-runtime/`、`pdf-engine/publish/` 等）已在 `.gitignore` 中忽略，打包前需要在本机准备齐全（下载/安装脚本见 `scripts/fetch-*.mjs`、`scripts/setup-magic-scraper.mjs`、`package.json` 中的 `build:engine` / `build:paper-watch` 等命令；目录清单见 `package.json` 的 `build.extraResources`）。官方 Release 压缩包已内置全部运行时，普通用户无需自己打包。
 
 ```bash
-# 本地个人完整版（macOS dir，启用 BongMaster 模块）
+# 本地个人版（macOS dir）
 npm run build
 
 # 构建个人完整版 zip 并直接替换安装到 /Applications/BongProject.app（不上传线上）
@@ -70,7 +70,7 @@ npm run build:release:mac
 npm run release -- 1.0.10 "本次更新说明"
 ```
 
-`releaseMode = "opencode"`（主进程）与 `VITE_BONGPROJECT_OPENCODE_ONLY=1`（渲染层）控制 BongMaster 模块开关；`package.json` 的 `kimiKernel` 控制 Kimi 内核（默认关闭，统一使用 OpenCode）。更多架构与发布细节见 [`AGENTS.md`](./AGENTS.md)。
+`releaseMode = "opencode"`（主进程）与 `VITE_BONGPROJECT_OPENCODE_ONLY=1`（渲染层）区分公开版在线更新渠道（仅更新渠道差异，业务功能个人版与公开版一致）；`package.json` 的 `kimiKernel` 控制 Kimi 内核（默认关闭，统一使用 OpenCode）。更多架构与发布细节见 [`AGENTS.md`](./AGENTS.md)。
 
 ## 第三方组件
 
