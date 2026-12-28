@@ -4,7 +4,7 @@ import { useKimiLiveStore } from '../../stores/kimi-live-store'
 import { errorMessage } from '../../stores/project-store'
 import VoiceSettingsPanel from './VoiceSettingsPanel.vue'
 
-const props = defineProps({ open: { type: Boolean, default: false } })
+const props = defineProps({ open: { type: Boolean, default: false }, hub: { type: Boolean, default: false } })
 const emit = defineEmits(['close', 'codex-import'])
 const store = useKimiLiveStore()
 const settings = window.electronAPI?.opencode || null
@@ -22,14 +22,18 @@ const latexThinkingOptions = [
 ]
 const learningBusy = ref(false)
 
-const tabs = [
-  { id: 'kernel', label: '内核' },
-  { id: 'providers', label: 'Provider' },
-  { id: 'models', label: '模型' },
-  { id: 'permission', label: '权限' },
-  { id: 'skills', label: '技能' },
-  { id: 'voice', label: '语音' }
-]
+const tabs = computed(() => {
+  const list = [
+    { id: 'providers', label: 'Provider' },
+    { id: 'models', label: '模型' },
+    { id: 'permission', label: '权限' },
+    { id: 'skills', label: '技能' },
+    { id: 'voice', label: '语音' }
+  ]
+  if (props.hub) list.unshift({ id: 'kernel', label: '内核' })
+  else list.splice(2, 0, { id: 'latex', label: 'LaTeX' })
+  return list
+})
 const permissionModes = [
   { id: 'manual', label: '请求批准', hint: '编辑外部文件和使用互联网时始终询问' },
   { id: 'yolo', label: '帮我批准', hint: '仅对检测到的风险操作请求批准' },
@@ -228,8 +232,9 @@ async function reopenOAuthUrl() {
 const currentVersion = computed(() => info.value?.current || '—')
 const bundledVersion = computed(() => info.value?.bundled || '—')
 const canUpdate = computed(() => Boolean(info.value?.latest && info.value.updateAvailable))
-const skillSystem = computed(() => Array.isArray(skillSources.value?.system) ? skillSources.value.system : [])
-const skillCount = computed(() => Array.isArray(store.skills) ? store.skills.length : 0)
+const hubSkills = ref([])
+const skillSystem = computed(() => props.hub ? [] : (Array.isArray(skillSources.value?.system) ? skillSources.value.system : []))
+const skillCount = computed(() => props.hub ? hubSkills.value.length : (Array.isArray(store.skills) ? store.skills.length : 0))
 const defaultOpenCodeModel = computed(() => store.defaultModels?.opencode || '')
 const defaultOpenCodeThinking = computed(() => store.defaultModels?.thinking?.opencode || '')
 const kernelDefaultModel = computed(() => store.kernelDefault || null)
@@ -306,13 +311,14 @@ async function load() {
       settings.integrations().catch(() => []),
       settings.credentials().catch(() => []),
       settings.customProviders().catch(() => []),
-      settings.skillSources().catch(() => null)
+      settings.skillSources(props.hub ? { hub: true } : {}).catch(() => null)
     ])
     info.value = version
     integrations.value = Array.isArray(providers) ? providers : []
     credentials.value = Array.isArray(creds) ? creds : []
     customProviders.value = Array.isArray(custom) ? custom : []
     skillSources.value = sources || null
+    if (props.hub) await loadHubSkills()
   } catch (failure) {
     error.value = errorMessage(failure)
   } finally {
@@ -333,7 +339,7 @@ watch(() => props.open, open => {
   selectedId.value = ''
   query.value = ''
   resetProviderForm()
-  loadLatexAiSettings()
+  if (!props.hub) loadLatexAiSettings()
   tab.value = 'providers'
   load()
 }, { immediate: true })
@@ -346,15 +352,22 @@ onBeforeUnmount(() => {
 
 watch(tab, value => {
   if (value === 'skills') {
-    store.loadSkills?.(store.sessionId || '').catch(() => {})
+    if (props.hub) loadHubSkills()
+    else store.loadSkills?.(store.sessionId || '').catch(() => {})
     loadLearning()
   }
   if (value === 'models') store.loadModels?.().catch(() => {})
 })
 
+async function loadHubSkills() {
+  const api = window.electronAPI?.kimi
+  if (!api?.workspaceSkills) { hubSkills.value = []; return }
+  hubSkills.value = await api.workspaceSkills(skillSources.value?.workspace || '', { hub: true }).catch(() => [])
+}
+
 async function loadLearning() {
   if (!learning?.info) return
-  learningInfo.value = await learning.info().catch(() => null)
+  learningInfo.value = await learning.info({ hub: props.hub }).catch(() => null)
 }
 
 async function toggleLearning() {
@@ -362,7 +375,7 @@ async function toggleLearning() {
   learningBusy.value = true
   error.value = ''
   try {
-    learningInfo.value = await learning.setEnabled(!learningInfo.value.enabled)
+    learningInfo.value = await learning.setEnabled(!learningInfo.value.enabled, { hub: props.hub })
   } catch (failure) {
     error.value = errorMessage(failure)
   } finally {
@@ -375,7 +388,7 @@ async function removeLearnedSkill(name) {
   learningBusy.value = true
   error.value = ''
   try {
-    await learning.deleteSkill(name)
+    await learning.deleteSkill(name, { hub: props.hub })
     await loadLearning()
   } catch (failure) {
     error.value = errorMessage(failure)
@@ -389,7 +402,7 @@ async function clearLearningMemory(kind) {
   learningBusy.value = true
   error.value = ''
   try {
-    await learning.clearMemory(kind)
+    await learning.clearMemory(kind, { hub: props.hub })
     await loadLearning()
   } catch (failure) {
     error.value = errorMessage(failure)
@@ -404,7 +417,7 @@ async function consolidateLearning() {
   error.value = ''
   message.value = ''
   try {
-    const result = await learning.consolidate(false)
+    const result = await learning.consolidate(false, { hub: props.hub })
     if (result?.skipped) message.value = '技能库已符合整理规则，无需整理'
     else if (result?.ok) message.value = result.summary || '技能库已整理'
     else if (result?.error) error.value = String(result.error)
@@ -689,13 +702,18 @@ async function removeCustomProvider(provider) {
 async function openSkillsFolder() {
   if (!settings?.openSkillsFolder) return
   error.value = ''
-  try { await settings.openSkillsFolder() } catch (failure) { error.value = errorMessage(failure) }
+  try { await settings.openSkillsFolder(props.hub ? { hub: true } : {}) } catch (failure) { error.value = errorMessage(failure) }
 }
 
 async function refreshSkills() {
-  if (!store.loadSkills) return
   message.value = ''
   try {
+    if (props.hub) {
+      await loadHubSkills()
+      message.value = `已刷新技能列表（${hubSkills.value.length} 个）`
+      return
+    }
+    if (!store.loadSkills) return
     const list = await store.loadSkills(store.sessionId || '')
     message.value = `已刷新技能列表（${Array.isArray(list) ? list.length : store.skills?.length || 0} 个）`
   } catch (failure) {
@@ -738,7 +756,7 @@ async function restartKernel() {
         <button v-for="item in tabs" :key="item.id" type="button" :class="{ active: tab === item.id }" @click="tab = item.id">{{ item.label }}</button>
       </nav>
       <div class="bp-kimi-settings-body">
-        <template v-if="tab === 'kernel'">
+        <template v-if="tab === 'kernel' && hub">
           <div class="bp-kimi-settings-group">
             <div class="bp-kimi-settings-row">
               <span>内核版本</span>
@@ -755,14 +773,15 @@ async function restartKernel() {
               <button v-if="info?.current && info.current !== info?.bundled" type="button" class="bm-btn" :disabled="Boolean(busy)" @click="rollback">{{ busy === 'rollback' ? '切换中…' : '回滚内置版本' }}</button>
               <button type="button" class="bm-btn" :disabled="Boolean(busy)" @click="restartKernel">{{ busy === 'restart' ? '重启中…' : '重启内核' }}</button>
             </div>
-            <p class="bp-kimi-settings-note">运行时随应用打包，更新会下载到应用数据目录并重启内核，不会修改系统里安装的其他版本。</p>
           </div>
+        </template>
+
+        <template v-else-if="tab === 'latex' && !hub">
           <div class="bp-kimi-settings-group">
             <label class="bp-oc-toggle-row">
               <input type="checkbox" :checked="keepLatexSessions" @change="setKeepLatexSessions($event.target.checked)">
               <span>保留 LaTeX AI 修改的对话记录</span>
             </label>
-            <p class="bp-kimi-settings-note">关闭时，在 LaTeX 里用「AI 修改」产生的对话不会出现在 AI 对话列表中，修改完成后会自动删除；打开后会作为普通对话保留。</p>
             <div class="bp-oc-latex-thinking">
               <span>LaTeX AI 修改的模型</span>
               <select class="bm-form-control" :value="latexModel" @change="setLatexModel($event.target.value)">
@@ -770,14 +789,13 @@ async function restartKernel() {
                 <option v-for="model in store.models" :key="model.model" :value="model.model">{{ model.display_name || model.model }}{{ model.provider_name ? ` · ${model.provider_name}` : '' }}</option>
               </select>
             </div>
-            <p class="bp-kimi-settings-note">与 AI 对话的默认模型分开设置；留空时跟随 AI 对话默认。<template v-if="!store.models.length">模型列表尚未加载，打开 AI 对话或稍后重试。</template></p>
             <div class="bp-oc-latex-thinking">
               <span>LaTeX AI 修改的思考强度</span>
               <select class="bm-form-control" :value="latexThinking" @change="setLatexThinking($event.target.value)">
                 <option v-for="item in latexThinkingOptions" :key="item.id" :value="item.id">{{ item.label }}</option>
               </select>
             </div>
-            <p class="bp-kimi-settings-note">默认「低」响应更快，适合改一个选区或一句话；模型不支持所选档位时按模型默认。修改在下次「AI 修改」时生效。</p>
+            <p v-if="!store.models.length" class="bp-kimi-settings-note">模型列表尚未加载</p>
           </div>
         </template>
 
@@ -853,7 +871,6 @@ async function restartKernel() {
                 </button>
               </div>
               <button type="button" class="bp-oc-add-model" @click="addModelRow">＋ 添加模型</button>
-              <p class="bp-kimi-settings-note">思考档位留空跟随内核默认；需要更高档位可填 <code>low,high,max</code>（需上游支持对应 reasoning_effort）。</p>
 
               <p v-if="providerError" class="bp-kimi-settings-error" role="alert">{{ providerError }}</p>
               <p v-if="providerMessage" class="bp-kimi-settings-note">{{ providerMessage }}</p>
@@ -878,7 +895,7 @@ async function restartKernel() {
                 <span>{{ cred.label || cred.integrationID || cred.id }}</span>
                 <button type="button" class="bm-btn" :disabled="Boolean(busy)" @click="removeCredential(cred.id)">移除</button>
               </div>
-              <p v-if="!credentials.length" class="bp-kimi-settings-note">还没有连接 Provider，连上或添加自定义 Provider 后即可选择模型开始对话。</p>
+              <p v-if="!credentials.length" class="bp-kimi-settings-note">还没有连接 Provider</p>
             </div>
 
             <div class="bp-kimi-settings-group">
@@ -902,7 +919,6 @@ async function restartKernel() {
               </div>
               <div v-if="selected" class="bp-oc-connect">
                 <template v-if="oauthMethods.length">
-                  <p class="bp-kimi-settings-note">使用 {{ selected.name }} 账号授权登录，无需 API Key。ChatGPT 账号为 Free 套餐时请用旧版登录。</p>
                   <div class="bp-kimi-settings-actions">
                     <button
                       v-for="(method, index) in oauthMethods"
@@ -964,7 +980,6 @@ async function restartKernel() {
               <div class="bp-kimi-settings-actions">
                 <button type="button" class="bm-btn bm-btn-primary" @click="openAddCustomProvider">＋ 添加自定义 Provider</button>
               </div>
-              <p v-if="!customProviders.length" class="bp-kimi-settings-note">支持第三方中转或自建接口：可选 OpenAI 兼容（Chat Completions / Responses）、OpenAI 原生或 DeepSeek 原生协议。</p>
             </div>
           </template>
         </template>
@@ -1005,8 +1020,7 @@ async function restartKernel() {
                 <small>{{ model.provider_name || model.provider }}</small>
               </button>
             </div>
-            <p v-if="!store.models.length" class="bp-kimi-settings-note">暂无可选模型，请先连接或添加 Provider。</p>
-            <p class="bp-kimi-settings-note">默认模型只影响新建对话；已有对话继续使用各自当前的模型。</p>
+            <p v-if="!store.models.length" class="bp-kimi-settings-note">暂无可选模型</p>
           </div>
           <div v-if="defaultOpenCodeModel" class="bp-kimi-settings-group">
             <div class="bp-kimi-settings-row">
@@ -1040,7 +1054,6 @@ async function restartKernel() {
               </button>
             </div>
             <p v-else class="bp-kimi-settings-note">{{ store.models.length ? '当前默认模型没有可选思考强度。' : '模型列表尚未加载，刷新后可选思考强度。' }}</p>
-            <p class="bp-kimi-settings-note">选定后，新建的对话会以该思考强度（variant）请求模型；未单独指定时采用模型默认档位{{ modelDefaultEffort ? `（${effortLabel(modelDefaultEffort)}）` : '' }}。</p>
           </div>
         </template>
 
@@ -1065,7 +1078,6 @@ async function restartKernel() {
                 <small>{{ option.hint }}</small>
               </button>
             </div>
-            <p class="bp-kimi-settings-note">默认权限只影响新建对话；已有对话继续使用各自的权限模式。</p>
           </div>
         </template>
 
@@ -1073,29 +1085,34 @@ async function restartKernel() {
           <div class="bp-kimi-settings-group">
             <div class="bp-kimi-settings-row">
               <span>技能读取范围</span>
-              <strong>内置 + 系统 + 用户 + 项目</strong>
+              <strong>{{ hub ? '大总管 + 学习 + 内置' : '内置 + 系统 + 用户 + 项目' }}</strong>
             </div>
             <div class="bp-kimi-settings-row">
-              <span>当前会话可用</span>
+              <span>{{ hub ? '当前可用' : '当前会话可用' }}</span>
               <strong>{{ skillCount }} 个</strong>
             </div>
-            <p class="bp-kimi-settings-note">内置技能随应用打包；用户级技能在应用数据目录；项目技能读取项目里的 .opencode/skill、.opencode/skills、.claude/skills、.agents/skills；系统级技能会自动读取下面这些已存在的目录（主要是 ~/.config/opencode/skill 和 ~/.agents/skills）。</p>
-            <div v-for="source in skillSystem" :key="source.path" class="bp-oc-skill-source">
-              <span>{{ source.label }}</span>
-              <code :title="source.path">{{ source.path }}</code>
-            </div>
-            <p v-if="!skillSystem.length" class="bp-kimi-settings-note">没有发现系统级技能目录。</p>
+            <template v-if="!hub">
+              <div v-for="source in skillSystem" :key="source.path" class="bp-oc-skill-source">
+                <span>{{ source.label }}</span>
+                <code :title="source.path">{{ source.path }}</code>
+              </div>
+              <p v-if="!skillSystem.length" class="bp-kimi-settings-note">没有发现系统级技能目录。</p>
+            </template>
             <div v-if="skillSources" class="bp-oc-skill-source">
-              <span>用户技能目录</span>
+              <span>{{ hub ? '大总管技能目录' : '用户技能目录' }}</span>
               <code :title="skillSources.user">{{ skillSources.user }}</code>
+            </div>
+            <div v-if="hub && skillSources?.learned" class="bp-oc-skill-source">
+              <span>学习技能目录</span>
+              <code :title="skillSources.learned">{{ skillSources.learned }}</code>
             </div>
             <div v-if="skillSources?.bundled" class="bp-oc-skill-source">
               <span>内置技能目录</span>
               <code :title="skillSources.bundled">{{ skillSources.bundled }}</code>
             </div>
             <div class="bp-kimi-settings-actions">
-              <button type="button" class="bm-btn" @click="openSkillsFolder">打开用户技能目录</button>
-              <button type="button" class="bm-btn" @click="refreshSkills">重新读取当前会话技能</button>
+              <button type="button" class="bm-btn" @click="openSkillsFolder">{{ hub ? '打开大总管技能目录' : '打开用户技能目录' }}</button>
+              <button type="button" class="bm-btn" @click="refreshSkills">重新读取技能列表</button>
             </div>
           </div>
 
@@ -1107,7 +1124,6 @@ async function restartKernel() {
                 <span>{{ learningInfo?.enabled ? '已开启' : '已关闭' }}</span>
               </label>
             </div>
-            <p class="bp-kimi-settings-note">每累计几轮对话（或多次工具调用）后，后台会起一个只读的隐藏会话复盘这次对话，把可复用的经验写成技能、把长期偏好写进记忆；之后新建的对话会自动带上这些记忆。复盘会话只能写用户技能目录下的 skill/ 子目录。</p>
             <div v-if="learningInfo" class="bp-kimi-settings-row">
               <span>今日复盘</span>
               <strong>{{ learningInfo.todayCount }} / {{ learningInfo.config.maxPerDay }}</strong>
@@ -1124,7 +1140,7 @@ async function restartKernel() {
               <pre v-if="learningInfo.memory.user" class="bp-oc-learning-pre">{{ learningInfo.memory.user }}</pre>
               <pre v-if="learningInfo.memory.memory" class="bp-oc-learning-pre">{{ learningInfo.memory.memory }}</pre>
             </div>
-            <div v-if="learningInfo?.learned?.length" class="bp-oc-learning-block">
+            <div v-if="learningInfo" class="bp-oc-learning-block">
               <div class="bp-oc-learning-head">
                 <span>AI 学到的技能（{{ learningInfo.learned.length }}）</span>
                 <button type="button" class="bm-btn" :disabled="learningBusy || learningInfo.reviewing" :title="learningInfo.lintTotal ? `按 lint 规则整理：${learningInfo.lintTotal} 项可改进` : '整理技能（重排章节、压缩 description、拆分超长正文）'" @click="consolidateLearning">整理技能</button>
@@ -1136,7 +1152,6 @@ async function restartKernel() {
                 </button>
               </div>
             </div>
-            <p v-else-if="learningInfo" class="bp-kimi-settings-note">还没有学到新技能，持续使用后会自动出现在这里。</p>
           </div>
         </template>
 

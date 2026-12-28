@@ -953,7 +953,7 @@ onBeforeUnmount(() => {
     </div>
     <div class="bp-kimi-side-thread-wrap">
       <div ref="thread" class="bp-kimi-side-thread" @scroll.passive="onThreadScroll" @click="handleClick" @copy="handleCopy" @contextmenu="openMenu">
-        <div v-if="!transcript.length && !store.side.pending" class="bp-kimi-side-empty">问一个不会打断主对话的问题。</div>
+        <div v-if="!transcript.length && !store.side.pending" class="bp-kimi-side-empty">暂无对话</div>
         <template v-for="item in transcript" :key="item.key">
           <article v-if="item.type === 'user'" class="bp-kimi-side-msg is-user">
             <p>

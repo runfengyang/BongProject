@@ -2149,14 +2149,16 @@ function setupHandlers() {
   receive('opencode:oauthCancel', (id, attemptID) => opencodeKernel.cancelIntegrationOAuth(String(id || ''), String(attemptID || '')))
   receive('opencode:removeCredential', id => opencodeKernel.removeCredential(String(id || '')))
   receive('opencode:activateCredential', id => opencodeKernel.activateCredential(String(id || '')))
-  receive('opencode:openSkillsFolder', async () => {
-    const dir = path.join(app.getPath('userData'), 'opencode-kernel', 'config', 'opencode', 'skill')
+  receive('opencode:openSkillsFolder', async options => {
+    const dir = options?.hub && opencodeKernel?.hubSkillsDir
+      ? opencodeKernel.hubSkillsDir
+      : path.join(app.getPath('userData'), 'opencode-kernel', 'config', 'opencode', 'skill')
     fs.mkdirSync(dir, { recursive: true })
     const error = await shell.openPath(dir)
     if (error) throw new Error(error)
     return dir
   })
-  receive('opencode:skillSources', () => opencodeKernel.skillSources())
+  receive('opencode:skillSources', options => opencodeKernel.skillSources(options || {}))
   receive('codex:import:scan', force => {
     if (!codexImportService) throw new Error('Codex 导入服务未初始化')
     return codexImportService.scan({ force: Boolean(force) })
@@ -2169,11 +2171,13 @@ function setupHandlers() {
     if (!codexImportService) throw new Error('Codex 导入服务未初始化')
     return codexImportService.importThreads(input || {})
   })
-  receive('learning:info', () => learningService?.info?.() || null)
-  receive('learning:setEnabled', enabled => learningService?.setEnabled(Boolean(enabled)) || null)
-  receive('learning:deleteSkill', name => learningService.deleteSkill(String(name || '')))
-  receive('learning:clearMemory', kind => learningService?.clearMemory(String(kind || 'all')))
-  receive('learning:consolidate', full => learningService?.consolidate({ full: Boolean(full) }) || { ok: false, error: '学习服务未初始化' })
+  receive('learning:info', options => learningService?.info?.(options || {}) || null)
+  receive('learning:setEnabled', (enabled, options) => learningService?.setEnabled(Boolean(enabled), options || {}) || null)
+  receive('learning:deleteSkill', (name, options) => options?.hub && hubCapabilities
+    ? hubCapabilities.deleteSkill(String(name || ''), 'learning')
+    : learningService.deleteSkill(String(name || ''), options || {}))
+  receive('learning:clearMemory', (kind, options) => learningService?.clearMemory(String(kind || 'all'), options || {}))
+  receive('learning:consolidate', (full, options) => learningService?.consolidate({ full: Boolean(full), hub: Boolean(options?.hub) }) || { ok: false, error: '学习服务未初始化' })
   receive('opencode:customProviders', () => opencodeKernel.listCustomProviders())
   receive('opencode:saveCustomProvider', async input => {
     const result = opencodeKernel.saveCustomProvider(input || {})

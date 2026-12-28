@@ -3,6 +3,7 @@ const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawn } = require('node:child_process')
+const { pathToFileURL, fileURLToPath } = require('node:url')
 const { app, dialog, Menu, clipboard, session, shell, WebContentsView } = require('electron')
 const { readPdfMetadata, titleFromFilename } = require('./pdf-metadata')
 
@@ -115,14 +116,37 @@ function cleanupRecordPdf(record) {
   }).catch(() => {})
 }
 
+function managedBlobDir() {
+  const base = app?.getPath ? app.getPath('temp') : os.tmpdir()
+  return path.join(base, 'bongproject-blobs')
+}
+
+function isManagedBlobFileUrl(url) {
+  if (!url || url.protocol !== 'file:') return false
+  try {
+    const dir = path.resolve(managedBlobDir())
+    const target = path.resolve(fileURLToPath(url))
+    return target.startsWith(`${dir}${path.sep}`)
+  } catch { return false }
+}
+
+function pageFallbackTitle(rawUrl) {
+  try {
+    const u = new URL(rawUrl)
+    if (u.protocol === 'file:') return decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '') || '文件'
+    return u.hostname || '网页'
+  } catch { return '网页' }
+}
+
 function normalizeBrowserUrl(input, allowMailto = false) {
   const value = String(input || '').trim()
   if (!value || value.length > 4096) throw new Error('无效的网址')
   const scheme = value.match(/^[a-z][a-z\d+.-]*:/i)
   const hostPort = scheme && /^\d/.test(value.slice(scheme[0].length))
   const url = new URL(scheme && !hostPort ? value : `https://${value}`)
-  const protocols = allowMailto ? ['http:', 'https:', 'mailto:'] : ['http:', 'https:']
+  const protocols = allowMailto ? ['http:', 'https:', 'mailto:', 'file:'] : ['http:', 'https:', 'file:']
   if (!protocols.includes(url.protocol)) throw new Error('不支持此网页链接')
+  if (url.protocol === 'file:' && !isManagedBlobFileUrl(url)) throw new Error('不支持此网页链接')
   return url.href
 }
 
@@ -178,6 +202,7 @@ class BrowserService {
     this.onToggleNavbar = onToggleNavbar
     this.getDownloadDirectory = getDownloadDirectory
     this.views = new Map()
+    this.tempBlobUrls = new Map()
     this.activeId = ''
     this.chromeVersion = String(process.versions.chrome || '120.0.0.0')
     this.chromeMajor = this.chromeVersion.split('.')[0]
@@ -233,7 +258,7 @@ class BrowserService {
     const { contents } = record
     this.onState(record.projectId, record.key, {
       url: contents.getURL() || record.url,
-      title: contents.getTitle() || new URL(record.url).hostname,
+      title: contents.getTitle() || pageFallbackTitle(record.url),
       loading: contents.isLoading(),
       canBack: contents.navigationHistory.canGoBack(),
       canForward: contents.navigationHistory.canGoForward(),
@@ -256,7 +281,7 @@ class BrowserService {
     })
     view.setBackgroundColor('#ffffff')
     const contents = view.webContents
-    const record = { id, projectId, key, url, scope: scope === 'clone' ? 'clone' : 'main', view, contents, zoom: 1, error: '', closed: false, listeners: [] }
+    const record = { id, projectId, key, url, scope: scope === 'clone' ? 'clone' : 'main', view, contents, zoom: 1, error: '', closed: false, listeners: [], pendingBlankPopups: 0 }
     const on = (event, listener) => {
       contents.on(event, listener)
       record.listeners.push([event, listener])
@@ -271,7 +296,13 @@ class BrowserService {
     on('did-start-loading', () => { record.error = ''; this.emit(record) })
     on('did-stop-loading', () => this.emit(record))
     on('did-finish-load', () => { if (record.zoom && record.zoom !== 1) contents.setZoomFactor(record.zoom) })
-    on('did-navigate', (_event, target) => { record.url = target; cleanupRecordPdf(record); this.emit(record) })
+    on('did-navigate', (_event, target) => {
+      const previous = record.url
+      record.url = target
+      cleanupRecordPdf(record)
+      if (previous && previous !== target && this.tempBlobUrls.has(previous)) this.removeTempBlob(previous)
+      this.emit(record)
+    })
     on('did-navigate-in-page', (_event, target) => { record.url = target; this.emit(record) })
     on('page-title-updated', () => this.emit(record))
     const sendAction = action => this.onAction(projectId, key, action)
@@ -379,12 +410,48 @@ class BrowserService {
     on('will-navigate', restrict)
     on('will-redirect', restrict)
     contents.setWindowOpenHandler(({ url: target }) => {
+      const raw = String(target || '').trim()
+      // about:blank / window.open() 空参弹窗（常用来先拿窗口句柄再赋 location 或 document.write）：
+      // 放一个不可见的原生弹窗接住它，随后转交给工作台新标签并销毁弹窗，绝不残留可见窗口。
+      if (/^about:blank(?:[?#].*)?$/i.test(raw)) {
+        record.pendingBlankPopups += 1
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            show: false,
+            width: 900,
+            height: 700,
+            autoHideMenuBar: true,
+            skipTaskbar: true,
+            minimizable: false,
+            maximizable: false,
+            fullscreenable: false,
+            webPreferences: {
+              partition: PARTITION,
+              preload: path.join(__dirname, '..', 'browser-preload.js'),
+              nodeIntegration: false,
+              contextIsolation: true,
+              sandbox: true
+            }
+          }
+        }
+      }
+      if (raw.startsWith('blob:')) {
+        setImmediate(() => { this.openBlobPopup(raw, record).catch(() => {}) })
+        return { action: 'deny' }
+      }
       try {
-        const normalized = normalizeBrowserUrl(target, true)
+        const normalized = normalizeBrowserUrl(raw, true)
         if (new URL(normalized).protocol === 'mailto:') setImmediate(() => this.openExternal(normalized).catch(() => {}))
         else setImmediate(() => this.onOpenTab(projectId, normalized, record.scope))
       } catch { /* 非网页协议不打开 */ }
       return { action: 'deny' }
+    })
+    on('did-create-window', (childWindow) => {
+      if (record.pendingBlankPopups > 0) {
+        record.pendingBlankPopups -= 1
+        this.adoptBlankPopup(childWindow, record)
+      } else if (childWindow && !childWindow.isDestroyed()) childWindow.destroy()
     })
     contents.once('destroyed', () => {
       record.closed = true
@@ -398,6 +465,108 @@ class BrowserService {
   record(projectId, key) {
     const record = this.views.get(this.id(projectId, key))
     return record && !record.closed && !record.contents.isDestroyed() ? record : null
+  }
+
+  async writeTempBlob(buffer, ext = '.bin') {
+    const dir = managedBlobDir()
+    await fs.promises.mkdir(dir, { recursive: true })
+    const filePath = path.join(dir, `${crypto.randomUUID()}${ext}`)
+    await fs.promises.writeFile(filePath, buffer)
+    const url = pathToFileURL(filePath).href
+    this.tempBlobUrls.set(url, filePath)
+    return url
+  }
+
+  removeTempBlob(url) {
+    const filePath = this.tempBlobUrls.get(url)
+    if (!filePath) return
+    this.tempBlobUrls.delete(url)
+    fs.promises.rm(filePath, { force: true }).catch(() => {})
+  }
+
+  async openBlobPopup(blobUrl, record) {
+    const scope = record.scope
+    if (!record || record.closed || record.contents.isDestroyed()) return
+    const script = `(async () => {
+      try {
+        const r = await fetch(${JSON.stringify(blobUrl)})
+        if (!r.ok) return null
+        const b = await r.blob()
+        if (b.size > 50 * 1024 * 1024) return null
+        const dataUrl = await new Promise((resolve, reject) => {
+          const fr = new FileReader()
+          fr.onload = () => resolve(String(fr.result || ''))
+          fr.onerror = () => reject(new Error('blob read failed'))
+          fr.readAsDataURL(b)
+        })
+        return { dataUrl, type: b.type || r.headers.get('content-type') || '' }
+      } catch { return null }
+    })()`
+    const result = await record.contents.executeJavaScript(script, true).catch(() => null)
+    const match = result?.dataUrl && /^data:([^;,]*)(;base64)?,(.*)$/s.exec(result.dataUrl)
+    if (!match) { this.onNotice('这个附件新窗口内容读取失败'); return }
+    const mime = String(match[1] || result.type || '').split(';')[0].trim().toLowerCase()
+    const buffer = match[2] ? Buffer.from(match[3], 'base64') : Buffer.from(decodeURIComponent(match[3]), 'utf8')
+    if (!buffer.length) { this.onNotice('这个附件新窗口内容为空'); return }
+    const extMap = { 'application/pdf': '.pdf', 'text/html': '.html', 'text/plain': '.txt', 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp', 'application/json': '.json' }
+    const ext = extMap[mime] || (mime.endsWith('+json') ? '.json' : '.bin')
+    const url = await this.writeTempBlob(buffer, ext)
+    this.onOpenTab(record.projectId, url, scope)
+  }
+
+  adoptBlankPopup(childWindow, record) {
+    if (!childWindow || childWindow.isDestroyed()) return
+    const contents = childWindow.webContents
+    childWindow.hide()
+    let settled = false
+    let timer = null
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      timer = null
+      try { contents.removeListener('will-navigate', onWillNavigate) } catch { /* ignore */ }
+      if (!childWindow.isDestroyed()) childWindow.destroy()
+    }
+    const finish = url => {
+      if (settled) return
+      settled = true
+      cleanup()
+      this.onOpenTab(record.projectId, url, record.scope)
+    }
+    const onWillNavigate = (event, targetUrl) => {
+      const raw = String(targetUrl || '').trim()
+      event.preventDefault()
+      if (settled) return
+      if (raw.startsWith('blob:')) {
+        settled = true
+        cleanup()
+        this.openBlobPopup(raw, record).catch(() => {})
+        return
+      }
+      try { finish(normalizeBrowserUrl(raw)) } catch { /* 非网页地址继续在空窗里忽略 */ }
+    }
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    contents.on('will-navigate', onWillNavigate)
+    childWindow.once('closed', () => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      timer = null
+    })
+    timer = setTimeout(async () => {
+      if (settled || contents.isDestroyed()) return
+      const current = contents.getURL()
+      try { finish(normalizeBrowserUrl(current)); return } catch { /* 仍是 about:blank，看是否有 document.write 内容 */ }
+      try {
+        const rawHtml = await contents.executeJavaScript('document.documentElement.outerHTML', true)
+        if (settled || !rawHtml) { settled = true; cleanup(); return }
+        const bodyText = String(rawHtml).replace(/<head[\s\S]*?<\/head>/i, '').replace(/<[^>]+>/g, '').trim()
+        if (!bodyText && !/<(img|svg|canvas|iframe|table)\b/i.test(rawHtml)) { settled = true; cleanup(); return }
+        const baseTag = `<base href="${String(record.url || '').replace(/"/g, '&quot;')}">`
+        const html = /<head[^>]*>/i.test(rawHtml) ? rawHtml.replace(/<head[^>]*>/i, tag => `${tag}${baseTag}`) : `${baseTag}${rawHtml}`
+        const url = await this.writeTempBlob(Buffer.from(`<!doctype html>\n${html}`, 'utf8'), '.html')
+        finish(url)
+      } catch { settled = true; cleanup() }
+    }, 3000)
   }
 
   async captureLiterature(projectId, key) {
@@ -536,6 +705,8 @@ class BrowserService {
     if (!record) return
     if (this.activeId === id) this.hide()
     record.closed = true
+    this.removeTempBlob(record.url)
+    if (!record.contents.isDestroyed()) this.removeTempBlob(record.contents.getURL())
     cleanupRecordPdf(record)
     for (const [event, listener] of record.listeners) record.contents.removeListener(event, listener)
     this.views.delete(id)
@@ -550,6 +721,10 @@ class BrowserService {
 
   async openExternal(input) {
     const url = normalizeBrowserUrl(input, true)
+    if (new URL(url).protocol === 'file:') {
+      await shell.openPath(fileURLToPath(url))
+      return { opened: true, target: 'system', url }
+    }
     if (process.platform === 'darwin' && new URL(url).protocol !== 'mailto:') {
       const chrome = ['/Applications/Google Chrome.app', path.join(os.homedir(), 'Applications/Google Chrome.app')].some(directory => fs.existsSync(directory))
       if (chrome) {
@@ -568,6 +743,7 @@ class BrowserService {
   dispose() {
     this.hide()
     for (const record of [...this.views.values()]) this.close(record)
+    for (const url of [...this.tempBlobUrls.keys()]) this.removeTempBlob(url)
     this.session.removeListener('will-download', this.downloadListener)
   }
 }

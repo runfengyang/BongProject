@@ -176,7 +176,6 @@ onBeforeUnmount(detachVoiceProgress)
       </div>
       <p v-if="voiceModelError" class="bp-kimi-settings-error" role="alert">{{ voiceModelError }}</p>
       <p v-if="!voiceModels.length && !voiceModelsLoading && !voiceModelError" class="bp-kimi-settings-note">暂无可选模型。</p>
-      <p class="bp-kimi-settings-note">默认模型为 Whisper large-v3；其它模型来自 whisper.cpp 官方 GGML 仓库，免费下载。已下载的模型切换时直接复用，不会重复下载；首次使用未下载的模型也会自动下载。这里与 Kimi 设置共用同一份语音配置。</p>
     </div>
     <div class="bp-kimi-settings-group">
       <label class="bp-kimi-mic-field">输入设备
@@ -189,8 +188,6 @@ onBeforeUnmount(detachVoiceProgress)
       <div class="bp-kimi-settings-actions">
         <button type="button" class="bm-btn" :disabled="micBusy" @click="loadMics(true)">{{ micBusy ? '读取中…' : '刷新设备' }}</button>
       </div>
-      <p class="bp-kimi-settings-note">合盖或内置麦克风不可用时，可在这里改选外接麦克风；选择立即保存，之后每次语音输入都会使用它。所选设备不在线时会回退到系统默认。</p>
-      <p class="bp-kimi-settings-note">首次列出设备名称需要麦克风权限（系统设置 › 隐私与安全性 › 麦克风）。</p>
     </div>
   </div>
 </template>

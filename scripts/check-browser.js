@@ -29,9 +29,13 @@ async function modelCheck() {
   const { normalizeWebUrl, createWebFile, normalizeWebHistory, updateWebHistory } = await import('../src/utils/web-tab.mjs')
   assert.equal(normalizeWebUrl(' example.com '), 'https://example.com/')
   assert.equal(normalizeWebUrl('http://localhost:3000/docs'), 'http://localhost:3000/docs')
-  for (const url of ['javascript:alert(1)', 'file:///tmp/private', 'data:text/html,hello', '', 'x'.repeat(4097)]) {
+  for (const url of ['javascript:alert(1)', 'file:///tmp/private', 'file:///tmp/bongproject-blobs-evil/x.pdf', 'data:text/html,hello', '', 'x'.repeat(4097)]) {
     assert.throws(() => normalizeWebUrl(url), /不支持|无效|过长|请输入/)
   }
+  assert.equal(normalizeWebUrl('file:///tmp/bongproject-blobs/sample.pdf'), 'file:///tmp/bongproject-blobs/sample.pdf')
+  const tempWebFile = createWebFile('file:///tmp/bongproject-blobs/sample.pdf')
+  assert.equal(tempWebFile.type, 'web')
+  assert.ok(tempWebFile.name.endsWith('.pdf'))
 
   const first = createWebFile('https://example.com/docs', 'web:first')
   assert.deepEqual(first, { type: 'web', key: 'web:first', name: 'example.com', kind: 'web', url: 'https://example.com/docs' })
@@ -168,6 +172,61 @@ async function chromiumCheck() {
     await waitFor(() => opened.length === 1)
     assert.deepEqual(opened[0], { projectId: 1, url: `${origin}/two`, scope: 'clone' })
 
+    // about:blank 弹窗（先开空窗再跳转，常见登录/SSO/新页按钮）：必须转成一个工作台新标签，且不残留隐藏窗口。
+    const beforeBlankNav = opened.length
+    const blankHandle = await popupContents.executeJavaScript(`(() => {
+      const w = window.open('about:blank', '_blank')
+      if (!w) return 'no-handle'
+      setTimeout(() => { w.location.href = '${origin}/two' }, 60)
+      return 'started'
+    })()`, true)
+    assert.equal(blankHandle, 'started')
+    await waitFor(() => opened.length === beforeBlankNav + 1)
+    assert.equal(opened.at(-1).url, `${origin}/two`)
+    assert.equal(opened.at(-1).scope, 'clone')
+    await new Promise(resolve => setTimeout(resolve, 300))
+    assert.equal(BrowserWindow.getAllWindows().filter(item => item !== window).length, 0, 'about:blank popup BrowserWindow should be closed after adopting URL')
+
+    // window.open() 空参 + document.write 写 HTML：落盘为受管临时 HTML 并用新标签打开。
+    const beforeWrite = opened.length
+    const writeHandle = await popupContents.executeJavaScript(`(() => {
+      const w = window.open()
+      if (!w) return 'no-handle'
+      setTimeout(() => {
+        w.document.open()
+        w.document.write('<!doctype html><html><head><title>Written Popup</title></head><body><h1>WrittenBodyMarker</h1></body></html>')
+        w.document.close()
+      }, 60)
+      return 'started'
+    })()`, true)
+    assert.equal(writeHandle, 'started')
+    await waitFor(() => opened.length === beforeWrite + 1)
+    const writtenUrl = opened.at(-1).url
+    assert.ok(writtenUrl.startsWith('file:') && writtenUrl.includes('/bongproject-blobs/'), `written popup should open as managed temp file URL, got ${writtenUrl}`)
+    const { fileURLToPath } = require('node:url')
+    const writtenPath = fileURLToPath(writtenUrl)
+    assert.ok(fs.existsSync(writtenPath) && fs.readFileSync(writtenPath, 'utf8').includes('WrittenBodyMarker'), 'written popup temp HTML should contain document.write content')
+    await service.show({ ...shown, key: 'web:written-check', url: writtenUrl })
+    await waitFor(() => states.some(state => state.key === 'web:written-check' && state.url === writtenUrl))
+
+    // blob: PDF 新标签：抓取当前会话 blob 字节落盘为 .pdf 临时文件并打开工作台标签。
+    const beforeBlob = opened.length
+    const blobBytesBase64 = pdfBytes.toString('base64')
+    await popupContents.executeJavaScript(`(async () => {
+      const bin = atob(${JSON.stringify(blobBytesBase64)})
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }))
+      window.open(blobUrl, '_blank')
+      return blobUrl
+    })()`, true)
+    await waitFor(() => opened.length === beforeBlob + 1)
+    const blobUrl = opened.at(-1).url
+    assert.ok(blobUrl.startsWith('file:') && blobUrl.endsWith('.pdf') && blobUrl.includes('/bongproject-blobs/'), `blob: popup should become managed temp PDF URL, got ${blobUrl}`)
+    assert.equal(fs.readFileSync(fileURLToPath(blobUrl)).subarray(0, 5).toString(), '%PDF-')
+    await service.show({ ...shown, key: 'web:blob-check', url: blobUrl })
+    await waitFor(() => states.some(state => state.key === 'web:blob-check' && state.url === blobUrl))
+
     // 通过网页链接打开 PDF：.pdf 结尾与不带扩展名的 PDF 查看器链接都要能识别元数据并取到 PDF 附件。
     await service.navigate({ ...shown, url: `${origin}/paper.pdf` })
     await waitFor(() => current('web:first').url === `${origin}/paper.pdf` && !current('web:first').loading)
@@ -197,12 +256,12 @@ async function chromiumCheck() {
     const page = webContents.getAllWebContents().find(contents => contents.getURL() === `${origin}/check`)
     assert.ok(page)
     const capabilities = await page.executeJavaScript('({ua:navigator.userAgent,api:typeof window.electronAPI,node:typeof process,cookie:document.cookie})')
-    assert.match(capabilities.ua, new RegExp(`Chrome/${process.versions.chrome.replaceAll('.', '\\.')}`))
+    assert.match(capabilities.ua, new RegExp(`Chrome/${process.versions.chrome.split('.')[0]}\\.0\\.0\\.0`))
     assert.doesNotMatch(capabilities.ua, /Electron|BongProject/)
     assert.equal(capabilities.api, 'undefined')
     assert.equal(capabilities.node, 'undefined')
     assert.match(capabilities.cookie, /browser_check=present/)
-    assert.ok(requests.some(request => request.userAgent.includes(`Chrome/${process.versions.chrome}`) && !/Electron|BongProject/.test(request.userAgent)))
+    assert.ok(requests.some(request => request.userAgent.includes(`Chrome/${process.versions.chrome.split('.')[0]}.0.0.0`) && !/Electron|BongProject/.test(request.userAgent)))
     await assert.rejects(service.show({ ...shown, key: 'web:bad', url: 'file:///etc/passwd' }), /不支持/)
     await assert.rejects(service.show({ ...shown, key: 'web:bad', url: 'javascript:alert(1)' }), /不支持/)
 
@@ -220,6 +279,9 @@ async function chromiumCheck() {
     const stale = page
     service.close({ projectId: 1, key: 'web:first' })
     await waitFor(() => stale.isDestroyed())
+    service.close({ projectId: 1, key: 'web:written-check' })
+    service.close({ projectId: 1, key: 'web:blob-check' })
+    await waitFor(() => !fs.existsSync(writtenPath) && !fs.existsSync(fileURLToPath(blobUrl)))
     const count = states.length
     stale.emit('page-title-updated', {}, 'Stale title')
     await new Promise(resolve => setTimeout(resolve, 50))

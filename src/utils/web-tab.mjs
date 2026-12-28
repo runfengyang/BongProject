@@ -7,6 +7,7 @@ export function normalizeWebUrl(input) {
   const candidate = scheme && !hostPort ? value : `https://${value}`
   let url
   try { url = new URL(candidate) } catch { throw new Error('无效的网址') }
+  if (url.protocol === 'file:' && url.pathname.includes('/bongproject-blobs/')) return url.href
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('不支持此网页链接')
   return url.href
 }
@@ -15,7 +16,11 @@ export function createWebFile(input, key = '') {
   const url = normalizeWebUrl(input)
   const id = String(key || `web:${crypto.randomUUID()}`)
   if (!id.startsWith('web:') || id.length > 4500) throw new Error('无效的网页标签')
-  return { type: 'web', key: id, name: new URL(url).hostname, kind: 'web', url }
+  const parsed = new URL(url)
+  const name = parsed.protocol === 'file:'
+    ? decodeURIComponent(parsed.pathname.split('/').filter(Boolean).pop() || '文件')
+    : parsed.hostname
+  return { type: 'web', key: id, name, kind: 'web', url }
 }
 
 export const MAX_WEB_HISTORY = 200

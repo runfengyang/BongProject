@@ -100,7 +100,6 @@
                     <span v-else class="bp-finder-address-seg is-current" aria-current="location">{{ crumb.name }}</span>
                   </template>
                 </div>
-                <div class="bp-finder-status-side"><span>双击进入文件夹</span></div>
               </footer>
             </section>
           </div>

@@ -203,7 +203,6 @@ defineExpose({ show, hide })
         </div>
 
         <div v-else-if="tab === 'chrome'" class="bs-panel">
-          <p class="bs-lead">导入 Google Chrome 或 Microsoft Edge 的收藏夹和部分浏览器设置，单向导入到 BongProject（不会自动同步，需要更新时点「立即同步」；本应用不会写回浏览器）。</p>
           <div class="bs-browsers" role="tablist" aria-label="选择浏览器">
             <button
               v-for="item in browsers"
@@ -248,11 +247,9 @@ defineExpose({ show, hide })
             <p v-if="chromeState.profileDir" class="bs-status">
               「{{ chromeState.profile }}」· {{ bookmarkCount }} 个收藏<span v-if="chromeState.syncedAt"> · 上次同步 {{ new Date(chromeState.syncedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) }}</span>
             </p>
-            <p class="bs-hint">密码、Cookie 和浏览器扩展不会被导入：浏览器对它们做了系统级加密，Electron 内嵌浏览器也无法运行 Chrome 扩展。</p>
           </template>
           <div v-if="!profiles.length || profileRestricted" class="bs-manual">
             <button type="button" class="bm-btn bm-btn-primary" :disabled="picking" @click="pickBookmarks">{{ picking ? '选择中…' : '选择 Bookmarks 或书签 HTML' }}</button>
-            <p class="bs-hint">选择刚才导出的 .html 文件（或 {{ browserMeta.short }} 配置目录里的 Bookmarks 文件）即可导入。</p>
           </div>
           <div v-else class="bs-manual is-secondary">
             <button type="button" class="bm-btn bm-btn-ghost" :disabled="picking" @click="pickBookmarks">{{ picking ? '选择中…' : '手动选择 Bookmarks 或书签 HTML' }}</button>
@@ -260,7 +257,6 @@ defineExpose({ show, hide })
         </div>
 
         <div v-else class="bs-panel">
-          <p class="bs-lead">网页下载会先询问保存位置，默认使用下面的文件夹。</p>
           <div class="bs-field">
             <label>下载位置</label>
             <div class="bs-field-row">

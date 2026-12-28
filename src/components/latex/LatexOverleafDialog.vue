@@ -280,7 +280,6 @@ onBeforeUnmount(() => {
             <input id="bp-ol-paste-url" v-model="linkInput" class="bp-ol-input" placeholder="https://www.overleaf.com/project/..." :disabled="busy === 'bind'" @keydown.enter.prevent="bind()">
             <button type="button" class="bp-ol-btn is-primary" :disabled="Boolean(busy) || !linkInput.trim()" @click="bind()">{{ busy === 'bind' ? '绑定中…' : '绑定 Overleaf' }}</button>
           </div>
-          <p class="bp-ol-lead bp-ol-hint">绑定后会在项目第一个来源的根目录下新建一个文件夹，把 Overleaf 项目下载进去并保持同步（不会和本地目录合并）；未登录时会先登录，登录后自动继续。</p>
           <div v-if="busy === 'bind'" class="bp-ol-quiet"><span class="bp-ol-spinner" aria-hidden="true"></span>正在下载 Overleaf 项目并建立同步…首次需要编译一次，请稍候</div>
           <div class="bp-ol-actions">
             <button v-if="!account.signedIn" type="button" class="bp-ol-btn" :disabled="Boolean(busy)" @click="startSignIn(origin)">登录 Overleaf</button>
@@ -293,14 +292,13 @@ onBeforeUnmount(() => {
 
         <template v-if="!loading && signInOrigin">
           <h3 class="bp-ol-title">登录 Overleaf</h3>
-          <p class="bp-ol-lead">登录后会自动读取登录状态，不需要自己找 Cookie。</p>
           <p v-if="pendingUrl" class="bp-ol-alert">登录后会自动继续绑定：{{ pendingUrl }}</p>
           <div v-if="busy && !busy.startsWith('browser:') && busy !== 'cookies'" class="bp-ol-quiet"><span class="bp-ol-spinner" aria-hidden="true"></span>正在读取登录状态…</div>
           <div class="bp-ol-actions">
             <button type="button" class="bp-ol-btn is-primary" :disabled="Boolean(busy)" @click="openInAppLogin">{{ loginWindowOpen ? '等待在登录窗口中完成登录…' : '在应用内登录 Overleaf' }}</button>
             <button v-if="loginWindowOpen" type="button" class="bp-ol-btn" @click="stopLoginWindow">停止等待</button>
           </div>
-          <p v-if="loginWindowOpen" class="bp-ol-quiet">登录窗口已打开；登录完成后会自动读取登录状态并关闭窗口。</p>
+          <p v-if="loginWindowOpen" class="bp-ol-quiet">登录窗口已打开…</p>
           <div v-if="browsers.length" class="bp-ol-browsers">
             <button v-for="session in browsers" :key="session.id" type="button" class="bp-ol-btn is-wide" :disabled="Boolean(busy)" @click="signInWithBrowser(session)">
               {{ busy === `browser:${session.id}` ? '登录中…' : `使用 ${session.browser}${session.profile ? ` · ${session.profile}` : ''} 的登录会话` }}
@@ -349,10 +347,6 @@ onBeforeUnmount(() => {
           </div>
           <div class="bp-ol-review-card">
             <h3 class="bp-ol-title">评论与修改建议（Overleaf 审阅）</h3>
-            <p class="bp-ol-lead bp-ol-hint">
-              已自动双向同步：本地新评论/建议会自动推到 Overleaf（建议以 tracked change 显示），Overleaf 上的新评论与回复也会自动拉回。
-              在编辑器左侧侧栏顶部的「审阅」气泡图标下方列表查看、回复或接受/拒绝建议。
-            </p>
             <p class="bp-ol-lead">Overleaf 当前待处理修订（tracked changes）：<strong>{{ trackedChanges.length }}</strong> 条</p>
             <div class="bp-ol-actions">
               <button type="button" class="bp-ol-btn is-primary" :disabled="reviewBusy" @click="syncReviewComments('sync')">{{ reviewBusy ? '同步中…' : '立即同步评论与建议' }}</button>
@@ -375,7 +369,6 @@ onBeforeUnmount(() => {
           </template>
           <template v-else>
             <h3 class="bp-ol-title">选择要绑定的 Overleaf 项目</h3>
-            <p class="bp-ol-lead">选中后会在项目第一个来源的根目录下新建一个文件夹，把该项目下载进去并保持同步。</p>
             <div class="bp-ol-projects-head">
               <input v-model="filter" type="search" class="bp-ol-input" aria-label="搜索 Overleaf 项目" placeholder="搜索项目…">
               <button type="button" class="bp-ol-btn" :disabled="Boolean(busy)" @click="loadProjects">刷新</button>

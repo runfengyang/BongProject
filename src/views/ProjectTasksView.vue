@@ -844,7 +844,6 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
           <header class="bp-cal-head">
             <div>
               <h2>{{ monthLabel }} <span v-if="isCurrentCalendarMonth" class="bp-cal-monthnow">本月</span></h2>
-              <p>点击日期查看安排 · 右键任意日期新建日程</p>
             </div>
             <div class="bp-cal-nav">
               <button type="button" title="上个月" aria-label="上个月" @click="shiftMonth(-1)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 5-7 7 7 7"/></svg></button>
@@ -938,19 +937,18 @@ watch(() => props.projectId, () => { closeDetail(); calendarSelectedId.value = 0
                 <button type="button" class="bp-cal-btn sm ghost danger" :disabled="saving" @click="removeItem(selectedCalendarEvent)">删除</button>
               </div>
             </template>
-            <div v-else class="bp-cal-detailempty">选择一项日程查看时间、地点与备注。</div>
+            <div v-else class="bp-cal-detailempty">未选择日程</div>
           </section>
 
           <section class="bp-cal-card bp-cal-upcoming" aria-label="即将到来">
             <header class="bp-cal-uphead">
               <div>
                 <h2>即将到来</h2>
-                <p>接下来的日程</p>
               </div>
               <button v-if="upcomingEvents.length" type="button" class="bp-cal-textbtn" @click="jumpToCalendarEvent(upcomingEvents[0])">下一项</button>
             </header>
             <div v-if="!upcomingEvents.length" class="bp-cal-empty small">
-              <strong>接下来没有日程</strong>可以右键月历日期快速新建
+              <strong>接下来没有日程</strong>
             </div>
             <div v-else class="bp-cal-uplist">
               <button v-for="event in upcomingEvents" :key="event.id" type="button" class="bp-cal-upitem" @click="jumpToCalendarEvent(event)">

@@ -11,7 +11,6 @@
       <header class="settings-header">
         <div>
           <h2 id="cp-settings-title">日历设置</h2>
-          <p>显示、天气与标签</p>
         </div>
         <button type="button" class="settings-close" aria-label="关闭" @click="$emit('close')"><i class="fas fa-times" aria-hidden="true"></i></button>
       </header>
@@ -37,7 +36,7 @@
         </section>
 
         <section class="settings-card">
-          <h3>天气城市 <small>最多展示三个；拖动排序，第一个必展示</small></h3>
+          <h3>天气城市</h3>
           <div class="weather-locations">
             <div
               v-for="(location, index) in settings.weatherLocations"
@@ -76,7 +75,7 @@
         </section>
 
         <section class="settings-card">
-          <h3>日历标签 <small>右键管理颜色</small></h3>
+          <h3>日历标签</h3>
           <div
             v-for="calendar in calendarStore.calendars"
             :key="calendar.id"

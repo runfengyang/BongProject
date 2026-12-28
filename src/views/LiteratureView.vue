@@ -1578,7 +1578,6 @@ onBeforeUnmount(() => {
       <div v-else class="bp-empty bp-lit-empty">
         <span class="bp-empty-icon" aria-hidden="true">▤</span>
         <h3>选择一条文献</h3>
-        <p>查看作者、摘要、笔记和附件。</p>
       </div>
     </aside>
   </div>

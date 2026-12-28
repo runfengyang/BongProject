@@ -3812,7 +3812,7 @@ watch(transcriptRef, (element, previous) => {
     </Teleport>
 
     <component :is="KimiSettingsDialog" v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" :open="kimiSettingsOpen" :initial-tab="kimiSettingsTab" @close="kimiSettingsOpen = false" />
-    <OpenCodeSettingsDialog v-else :open="kimiSettingsOpen" @close="kimiSettingsOpen = false" @codex-import="openCodexImportFromSettings" />
+    <OpenCodeSettingsDialog v-else :open="kimiSettingsOpen" :hub="globalMode" @close="kimiSettingsOpen = false" @codex-import="openCodexImportFromSettings" />
     <CodexImportDialog :open="codexImportOpen" :project-id="codexImportProjectId" @close="codexImportOpen = false" @imported="onCodexImported" />
   </div>
 </template>

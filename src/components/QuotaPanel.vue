@@ -401,8 +401,8 @@ onBeforeUnmount(() => {
 
         <p v-if="error" class="bp-quota-error" role="alert">{{ error }}</p>
         <p v-else-if="loading && !quotas" class="bp-quota-loading">正在读取额度…</p>
-        <p v-else-if="quotas && quotas.limitsEnabled === false" class="bp-quota-empty">额度面板已关闭，可在右上角设置中重新开启。</p>
-        <p v-else-if="quotas && !providers.length" class="bp-quota-empty">还没有配置额度来源，点右上角设置添加。</p>
+        <p v-else-if="quotas && quotas.limitsEnabled === false" class="bp-quota-empty">额度面板已关闭</p>
+        <p v-else-if="quotas && !providers.length" class="bp-quota-empty">还没有配置额度来源</p>
 
         <div v-if="todayStats.total" class="bp-today" aria-label="今日消耗分布">
           <div class="bp-today-head">

@@ -805,23 +805,25 @@ class LearningService {
     return parts.join('\n\n')
   }
 
-  setEnabled(enabled) {
+  setEnabled(enabled, options = {}) {
     this.config.enabled = Boolean(enabled)
     this.saveConfig()
-    return this.info()
+    return this.info(options)
   }
 
-  info() {
+  info(options = {}) {
     this.refreshDay()
-    const learned = this.listLearned()
+    const hub = Boolean(options?.hub && this.hubSkillsDir)
+    const root = hub ? this.hubSkillsDir : this.skillsDir
+    const learned = this.listLearned(root)
     return {
       enabled: Boolean(this.config.enabled),
       config: { ...this.config },
       todayCount: this.todayCount(),
       reviewing: Boolean(this.reviewing),
-      skillsDir: this.skillsDir,
-      memoryDir: this.memoryDir,
-      memory: this.readMemory(),
+      skillsDir: root,
+      memoryDir: root ? path.join(root, '.learning') : '',
+      memory: this.readMemory(root),
       learned,
       lintTotal: learned.reduce((sum, row) => sum + row.findings.length, 0),
       recent: this.state.reviews.slice(-10).reverse(),

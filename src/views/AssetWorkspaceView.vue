@@ -3745,7 +3745,7 @@ onBeforeUnmount(() => {
                 <span v-if="item.type === 'folder' || item.type === 'local-dir'" class="bp-finder-folder-icon" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="M1.6 3.9c0-.7.6-1.3 1.3-1.3h2.9l1.5 1.7h5.4c.7 0 1.3.6 1.3 1.3v6.1c0 .7-.6 1.3-1.3 1.3H2.9c-.7 0-1.3-.6-1.3-1.3Z"/></svg></span><img v-else-if="item.type === 'file' && iconFor(item.file)" class="bp-file-icon" :src="iconFor(item.file)" alt="" /><span v-else class="bp-file-glyph" :style="favoriteGlyph(item).style" aria-hidden="true">{{ favoriteGlyph(item).label }}</span><span>{{ item.name }}</span>
               </button>
             </div>
-            <p v-if="!favoriteItems.length" class="bp-finder-side-empty">把文件、文件夹或 Finder 里的项目拖到这里收藏。</p>
+            <p v-if="!favoriteItems.length" class="bp-finder-side-empty">暂无收藏</p>
           </section>
         </aside>
 
@@ -3843,7 +3843,7 @@ onBeforeUnmount(() => {
                   </table>
                   <span v-if="marqueeRect" class="bp-finder-marquee" :style="{ left: `${marqueeRect.left}px`, top: `${marqueeRect.top}px`, width: `${marqueeRect.width}px`, height: `${marqueeRect.height}px` }" aria-hidden="true"></span>
                 </div>
-                <div v-else class="bp-empty bp-finder-empty"><span class="bp-empty-icon" aria-hidden="true">▤</span><h3>{{ localPath ? (filtering ? '没有匹配的文件' : '此文件夹为空') : (!sources.length ? '先挂接一个位置' : filtering ? '没有匹配的文件' : '此文件夹暂无文件') }}</h3><p v-if="filtering">筛选只作用于当前文件夹内的文件，不含子文件夹；支持 ext:、size:、dm:、type: 过滤与拼音搜索（如 baogao），清除关键词即可查看全部。</p><button v-if="filtering" type="button" class="bm-btn bm-btn-ghost" @click="query = ''">清除筛选</button><button v-else-if="!sources.length && !localPath" type="button" class="bm-btn bm-btn-primary" @click="linkSource('directory')">＋ 添加目录</button></div>
+                <div v-else class="bp-empty bp-finder-empty"><span class="bp-empty-icon" aria-hidden="true">▤</span><h3>{{ localPath ? (filtering ? '没有匹配的文件' : '此文件夹为空') : (!sources.length ? '先挂接一个位置' : filtering ? '没有匹配的文件' : '此文件夹暂无文件') }}</h3><button v-if="filtering" type="button" class="bm-btn bm-btn-ghost" @click="query = ''">清除筛选</button><button v-else-if="!sources.length && !localPath" type="button" class="bm-btn bm-btn-primary" @click="linkSource('directory')">＋ 添加目录</button></div>
               </div>
               <div v-if="searchTruncated" class="bp-finder-limit" role="status"><span>匹配项超过 {{ directory.candidateLimit || totalRowCount }} 条，只列出前 {{ directory.candidateLimit || totalRowCount }} 条（按最近修改顺序）；输入更具体的关键词可缩小范围。</span></div>
               <div v-else-if="limited" class="bp-finder-limit" role="status"><span>为避免长列表卡顿，当前只显示前 {{ visibleLimit }} 项。</span><button type="button" class="bm-btn bm-btn-ghost" @click="showMoreRows">再显示 {{ PROGRESSIVE_LIMIT }} 项</button><button type="button" class="bm-btn bm-btn-ghost" @click="showAllRows">显示全部</button></div>

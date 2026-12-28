@@ -817,7 +817,7 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
 
     <dialog ref="accountsDlg" class="sdlg" aria-labelledby="subs-acct-title">
       <header class="sdlg-head">
-        <div><h3 id="subs-acct-title">投稿平台账号</h3><p>登录后自动读取投稿；Elsevier 与 Editorial Express 用状态链接录入。特殊状态页也可让 AI 通过 MCP 自定义抓取脚本录入。</p></div>
+        <div><h3 id="subs-acct-title">投稿平台账号</h3></div>
         <button type="button" class="sdlg-x" aria-label="关闭" @click="accountsDlg?.close()">×</button>
       </header>
       <div class="sdlg-body">
@@ -860,7 +860,7 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
 
     <dialog ref="emDlg" class="sdlg" aria-labelledby="subs-em-title">
       <header class="sdlg-head">
-        <div><h3 id="subs-em-title">登录 {{ linkTarget }}</h3><p v-if="linkTarget === 'ScholarOne'">ScholarOne（mc.manuscriptcentral.com/&lt;站点&gt;）：填入期刊代码（<b>ms</b> = Management Science，或粘贴站点链接），在打开的站点登录后按窗口提示完成读取。</p><p v-else>Editorial Manager（editorialmanager.com/&lt;站点&gt;）：填入期刊代码（如 <b>jbf</b> = Journal of Banking &amp; Finance，或粘贴站点链接），在打开的站点登录后关闭窗口即可自动读取。</p></div>
+        <div><h3 id="subs-em-title">登录 {{ linkTarget }}</h3></div>
         <button type="button" class="sdlg-x" aria-label="关闭" @click="emDlg?.close()">×</button>
       </header>
       <div class="sdlg-body">
@@ -877,7 +877,7 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
 
     <dialog ref="linkDlg" class="sdlg" aria-labelledby="subs-link-title">
       <header class="sdlg-head">
-        <div><h3 id="subs-link-title">添加{{ linkTarget }} 状态链接</h3><p>每篇一条状态链接，粘贴后自动读取状态。</p></div>
+        <div><h3 id="subs-link-title">添加{{ linkTarget }} 状态链接</h3></div>
         <button type="button" class="sdlg-x" aria-label="关闭" @click="linkDlg?.close()">×</button>
       </header>
       <div class="sdlg-body">

@@ -303,7 +303,6 @@ defineExpose({ open })
     </div>
     <footer class="bm-modal-footer wb-picker-foot bp-latex-picker-foot">
       <div class="bp-latex-picker-target">
-        <span class="bp-latex-picker-hint">单击选择，双击进入文件夹</span>
         <span class="bp-latex-picker-path" :title="targetAbsolute">{{ targetAbsolute || '尚未选择目录' }}</span>
       </div>
       <div class="bp-latex-picker-btns">
@@ -318,7 +317,6 @@ defineExpose({ open })
 .bp-latex-picker .bp-finder-table tbody tr { cursor: pointer; }
 .bp-latex-picker-foot { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 16px; }
 .bp-latex-picker-target { min-width: 0; display: flex; flex-direction: column; gap: 4px; text-align: left; }
-.bp-latex-picker-hint { color: var(--bm-text-muted); font-size: 11px; line-height: 16px; }
 .bp-latex-picker-path { overflow: hidden; color: var(--bm-text-primary); font: 12px var(--bm-font-data); text-overflow: ellipsis; white-space: nowrap; max-width: 560px; }
 .bp-latex-picker-btns { flex: none; display: flex; align-items: center; gap: 8px; }
 .bp-latex-picker-btns .bm-btn { height: 32px; padding: 0 12px; border-radius: 999px; font-size: 12px; }

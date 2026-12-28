@@ -889,7 +889,7 @@ function formatCount(n) {
           </div>
         </article>
       </div>
-      <div v-if="!pluginsLoading && !filteredPluginRows.length" class="cap-empty-card"><p>没有匹配的插件，可换关键词或在上方输入 npm 包名直接安装。</p></div>
+      <div v-if="!pluginsLoading && !filteredPluginRows.length" class="cap-empty-card"><p>没有匹配的插件</p></div>
       <div v-else-if="filteredPluginRows.length > page * 24" class="cap-more-row">
         <button type="button" class="cap-btn ghost sm" @click="page++">加载更多（{{ Math.min(page * 24, filteredPluginRows.length) }} / {{ filteredPluginRows.length }}）</button>
       </div>

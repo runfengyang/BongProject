@@ -1002,7 +1002,6 @@ onBeforeUnmount(() => {
       </header>
       <div class="wb-pdf-marks-body">
         <p v-if="marksError" class="wb-pdf-marks-error">{{ marksError }}</p>
-        <p v-if="!bookmarks.length && !annotations.length" class="wb-pdf-marks-empty">选中文字后右键可添加高亮或批注；点上方「+ 书签」记录当前阅读位置。</p>
         <template v-if="bookmarks.length">
           <h5>书签 <small>{{ bookmarks.length }}</small></h5>
           <div v-for="mark in bookmarks" :key="mark.id" class="wb-pdf-mark-row">
@@ -1132,7 +1131,7 @@ onBeforeUnmount(() => {
 .wb-pdf-marks-body { flex: 1; min-height: 0; overflow: auto; padding: 4px 7px 12px; }
 .wb-pdf-marks-body h5 { display: flex; align-items: center; gap: 5px; margin: 8px 3px 3px; color: var(--bm-text-muted); font-size: 9px; font-weight: 650; letter-spacing: .04em; }
 .wb-pdf-marks-body h5 small { color: var(--bm-text-tertiary); font-weight: 500; }
-.wb-pdf-marks-empty, .wb-pdf-marks-error { margin: 8px 4px; color: var(--bm-text-muted); font-size: 10px; line-height: 1.6; }
+.wb-pdf-marks-error { margin: 8px 4px; color: var(--bm-text-muted); font-size: 10px; line-height: 1.6; }
 .wb-pdf-marks-error { color: var(--bm-accent-danger); }
 .wb-pdf-mark-row { display: flex; align-items: flex-start; gap: 2px; border-radius: 5px; }
 .wb-pdf-mark-row:hover { background: var(--bm-bg-hover); }

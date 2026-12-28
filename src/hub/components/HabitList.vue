@@ -42,8 +42,6 @@
       </button>
     </div>
 
-    <footer class="habit-side-foot">拖动排序 · 右键编辑 / 归档</footer>
-
     <Teleport to="body">
       <Transition name="habit-menu">
         <div v-if="menu.show" class="habit-menu-layer" @click.self="closeMenu">
@@ -297,14 +295,6 @@ onUnmounted(() => {
   border: 1.4px dashed var(--bm-border-strong);
   border-radius: 50%;
   font-size: 11px;
-}
-
-.habit-side-foot {
-  flex: 0 0 auto;
-  padding: 8px 10px;
-  border-top: 1px solid var(--bm-border-subtle);
-  color: var(--bm-text-tertiary);
-  font-size: 10px;
 }
 
 .habit-ghost { opacity: 0.3; background: var(--bm-bg-active); border-radius: 9px; }

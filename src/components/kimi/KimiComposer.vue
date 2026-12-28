@@ -1369,7 +1369,6 @@ onBeforeUnmount(() => {
       <template v-else>
         <span class="bp-kimi-voice-dot is-busy"></span>
         <span class="bp-kimi-voice-label">{{ voicePhase === 'starting' ? '正在准备麦克风…' : '正在转写…' }}</span>
-        <span class="bp-kimi-voice-hint">转写完成后写入输入框，不会自动发送</span>
       </template>
     </div>
     <div v-if="commentQuote" class="bp-kimi-comments">
@@ -1714,7 +1713,6 @@ onBeforeUnmount(() => {
 .bp-kimi-voice-dot.is-busy { animation: bp-voice-pulse 1.1s ease-in-out infinite; }
 .bp-kimi-voice-label { flex: none; color: var(--bm-text-primary); font-weight: 550; }
 .bp-kimi-voice-meta { flex: none; color: var(--bm-text-secondary); font-variant-numeric: tabular-nums; }
-.bp-kimi-voice-hint { margin-left: auto; margin-right: 6px; overflow: hidden; color: var(--bm-text-tertiary); text-overflow: ellipsis; white-space: nowrap; }
 .bp-kimi-voice-track { position: relative; flex: 1; min-width: 56px; height: 3px; border-radius: 99px; background: color-mix(in srgb, var(--bm-text-tertiary) 24%, transparent); overflow: hidden; }
 .bp-kimi-voice-track i { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: var(--bm-accent-blue); transition: width .2s ease; }
 .bp-kimi-voice-bar { display: flex; align-items: center; gap: 8px; padding: 2px 2px 4px; }

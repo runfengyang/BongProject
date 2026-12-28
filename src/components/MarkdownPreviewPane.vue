@@ -5,7 +5,7 @@
       <div v-if="!editable && !content.trim()" class="markdown-preview-empty">{{ emptyText }}</div>
       <template v-else>
         <div v-if="chunked && editable" class="markdown-preview-chunk-hint" role="status">
-          长文档已启用分段渲染，预览为只读；编辑请切换到「编辑」或「分屏」
+          长文档预览为只读
         </div>
         <div
           ref="previewContentRef"

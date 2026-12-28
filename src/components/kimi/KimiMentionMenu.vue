@@ -36,7 +36,6 @@ watch([() => props.open, () => props.activeIndex], async () => {
       </button>
       <p v-if="!loading && !items.length" class="bp-kimi-menu-empty">没有匹配的文件</p>
     </div>
-    <footer class="bp-kimi-menu-foot"><span class="bp-kimi-menu-hint">↑↓ 选择 · Enter 插入</span></footer>
   </div>
 </template>
 
@@ -49,6 +48,4 @@ watch([() => props.open, () => props.activeIndex], async () => {
 .bp-kimi-mention-name { flex: none; color: var(--bm-text-primary); font-weight: 600; }
 .bp-kimi-mention-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bm-text-muted); font: 9px var(--bm-font-data); }
 .bp-kimi-menu-empty { margin: 14px 8px; color: var(--bm-text-muted); font-size: 11px; text-align: center; }
-.bp-kimi-menu-foot { display: flex; justify-content: flex-end; padding: 4px 8px 6px; border-top: 1px solid var(--bm-border-subtle); }
-.bp-kimi-menu-hint { color: var(--bm-text-muted); font-size: 9px; }
 </style>

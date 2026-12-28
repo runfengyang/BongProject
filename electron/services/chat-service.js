@@ -145,6 +145,7 @@ function wireUserText(sourceMessage, attachments = []) {
   } else {
     content = normalizeText(textOf(sourceMessage?.content))
   }
+  content = String(content || '').replace(/\n*<bongproject_attachments>[\s\S]*?<\/bongproject_attachments>/g, '').trimEnd()
   const names = new Set(attachments.filter(item => item.kind !== 'image').map(item => String(item.name || '').trim()).filter(Boolean))
   if (content && names.size) {
     const tokens = content.split(/\s+/).filter(Boolean)

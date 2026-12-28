@@ -274,7 +274,6 @@ onBeforeUnmount(() => {
       <header class="bp-codex-head">
         <div class="bp-codex-head-main">
           <h2>从 Codex 导入对话</h2>
-          <p class="bp-codex-sub">按 Codex 项目归类列出本机对话（{{ scanned?.codexHome || '~/.codex' }}），所选对话会直接导入到当前项目「{{ currentProjectName }}」。</p>
         </div>
         <button type="button" class="bp-codex-close" aria-label="关闭" :disabled="importing" @click="close">×</button>
       </header>
@@ -410,7 +409,6 @@ onBeforeUnmount(() => {
           </template>
           <div v-else class="bp-codex-detail-empty">
             <p>从左侧选择一条 Codex 对话查看内容</p>
-            <p class="bp-codex-sub">对话框按 Codex 项目归类；可以勾选多条一起导入，或逐条预览后再选择。</p>
           </div>
         </main>
       </div>

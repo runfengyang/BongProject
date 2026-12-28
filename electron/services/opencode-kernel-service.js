@@ -357,6 +357,52 @@ function bytesToDataUrl(name, mediaType, buffer) {
   return `data:${type};base64,${buffer.toString('base64')}`
 }
 
+// OpenCode 只原生内联这 6 类 mime（其余非 text/plain 文件在 media_blob 关闭时会被 R9 整段丢弃）。
+// 非原生附件一律落盘成真实文件名并把本地路径写进 <bongproject_attachments> 发给模型，UI 渲染前再剥掉。
+const NATIVE_INLINE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'application/pdf', 'text/plain'])
+const ATTACHMENT_BLOCK_RE = /\n*<bongproject_attachments>[\s\S]*?<\/bongproject_attachments>/g
+
+function stripAttachmentContext(text) {
+  return String(text || '').replace(ATTACHMENT_BLOCK_RE, '').trimEnd()
+}
+
+function normalizeAttachmentRow(entry, index) {
+  const mediaType = String(entry.media_type || entry.mediaType || 'application/octet-stream')
+  return {
+    name: String(entry.name || '附件'),
+    file_id: String(entry.file_id || entry.fileId || ''),
+    kind: String(entry.kind || (mediaType.startsWith('image/') ? 'image' : mediaType.startsWith('video/') ? 'video' : 'file')),
+    ordinal: Number.isFinite(Number(entry.ordinal)) ? Number(entry.ordinal) : index,
+    media_type: mediaType
+  }
+}
+
+function attachmentEntriesFromText(text) {
+  const match = String(text || '').match(/<bongproject_attachments>([\s\S]*?)<\/bongproject_attachments>/)
+  if (!match) return []
+  const rows = []
+  for (const line of match[1].split('\n')) {
+    const value = line.trim()
+    if (!value.startsWith('{')) continue
+    try {
+      const parsed = JSON.parse(value)
+      if (parsed && parsed.name) rows.push(normalizeAttachmentRow(parsed, rows.length))
+    } catch { /* skip malformed line */ }
+  }
+  return rows
+}
+
+function buildAttachmentManifest(files) {
+  if (!files.length) return ''
+  const lines = files.map(file => JSON.stringify({ name: file.name, file_id: file.file_id, kind: file.kind, mime: file.media_type, path: file.path }))
+  return [
+    '<bongproject_attachments>',
+    '用户随本条消息上传的附件（本地绝对路径如下；若未直接看到图片/PDF内容或需要提取全文，请用工具按路径读取，不要向用户复述本块。docx/doc 用 shell 执行 textutil -convert txt -stdout "<路径>"；pdf 用 pdf_query 工具；文本用 read）：',
+    ...lines,
+    '</bongproject_attachments>'
+  ].join('\n')
+}
+
 class OpenCodeKernelService {
   constructor(options = {}) {
     this.home = options.home || process.env.HOME || os.homedir()
@@ -592,7 +638,16 @@ class OpenCodeKernelService {
     })
   }
 
-  skillSources() {
+  skillSources(options = {}) {
+    if (options?.hub) {
+      return {
+        bundled: this.bundledSkillsDir(),
+        user: this.hubSkillsDir || '',
+        learned: this.hubLearningSkillsDir || '',
+        workspace: this.hubSkillsDir ? path.join(path.dirname(this.hubSkillsDir), 'workspace') : this.home,
+        system: []
+      }
+    }
     return {
       bundled: this.bundledSkillsDir(),
       user: path.join(this.profileDir, 'config', 'opencode', 'skill'),
@@ -1990,15 +2045,19 @@ class OpenCodeKernelService {
     if (fromEvent && this.emittedUsers.has(inboxId)) return
     this.emittedUsers.add(inboxId)
     const promptId = this.promptTexts.get(inboxId) || inboxId
+    const cleanText = stripAttachmentContext(text)
+    const parsedAttachments = attachmentEntriesFromText(text)
     const itemSkills = skillList(skills)
-    const itemAttachments = Array.isArray(attachments) ? attachments : []
+    const itemAttachments = Array.isArray(attachments) && attachments.length
+      ? attachments
+      : (parsedAttachments.length ? parsedAttachments : (Array.isArray(attachments) ? attachments : []))
     this.emitFor(sessionId, {
       type: 'item.started',
       turn_id: inboxId,
       item: {
         item_id: inboxId,
         type: 'user_message',
-        text: String(text || ''),
+        text: cleanText,
         created_at: createdAt || Date.now(),
         placement: steer ? 'steer' : '',
         prompt_ids: [promptId],
@@ -2013,7 +2072,7 @@ class OpenCodeKernelService {
       item: {
         item_id: inboxId,
         type: 'user_message',
-        text: String(text || ''),
+        text: cleanText,
         created_at: createdAt || Date.now(),
         placement: steer ? 'steer' : '',
         prompt_ids: [promptId],
@@ -2902,11 +2961,12 @@ class OpenCodeKernelService {
           items: []
         }
         turns.push(current)
-        const attachments = await this.attachmentsOfMessage(message)
+        const blockAttachments = attachmentEntriesFromText(message.text)
+        const attachments = blockAttachments.length ? blockAttachments : await this.attachmentsOfMessage(message)
         current.items.push({
           item_id: String(message.id),
           type: 'user_message',
-          text: String(message.text || ''),
+          text: stripAttachmentContext(message.text),
           created_at: Number(message.time?.created) || null,
           attachments,
           skills: skillList(message.skills),
@@ -3238,24 +3298,20 @@ class OpenCodeKernelService {
   /* prompts / turns / interactions                                      */
   /* ------------------------------------------------------------------ */
 
-  promptAttachments(input = {}) {
-    const content = Array.isArray(input.content) ? input.content : []
-    const list = []
-    for (const part of content) {
-      if (!part || !['image', 'video', 'file'].includes(part.type)) continue
-      const fileId = String(part.file_id || part.source?.file_id || '')
-      const upload = this.uploads.get(fileId)
-      if (!upload) continue
-      const kind = String(upload.mediaType || '').startsWith('image/') ? 'image' : String(upload.mediaType || '').startsWith('video/') ? 'video' : 'file'
-      list.push({
-        name: upload.name,
-        file_id: upload.id,
-        kind,
-        ordinal: list.length,
-        media_type: upload.mediaType
-      })
-    }
-    return list
+  async materializeAttachmentFile(upload) {
+    if (!upload || !Buffer.isBuffer(upload.buffer)) return ''
+    if (upload.localPath && fs.existsSync(upload.localPath)) return upload.localPath
+    const safeName = path.basename(String(upload.name || 'attachment')).replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').trim() || 'attachment'
+    const dir = path.join(this.mediaDir, upload.id)
+    const target = path.join(dir, safeName)
+    try {
+      if (!fs.existsSync(target) || fs.statSync(target).size !== upload.buffer.length) {
+        await fsp.mkdir(dir, { recursive: true })
+        await fsp.writeFile(target, upload.buffer)
+      }
+      upload.localPath = target
+      return target
+    } catch { return '' }
   }
 
   async restoreUpload(fileId, part = {}) {
@@ -3283,22 +3339,30 @@ class OpenCodeKernelService {
     const content = Array.isArray(input.content) ? input.content : []
     const texts = []
     const files = []
+    const attachments = []
+    const manifestFiles = []
     for (const part of content) {
       if (!part) continue
       if (part.type === 'text') { texts.push(String(part.text || '')); continue }
       if (part.type === 'image' || part.type === 'video' || part.type === 'file') {
         const fileId = String(part.file_id || part.source?.file_id || '')
         const upload = await this.restoreUpload(fileId, part)
-        if (upload) {
+        if (!upload) continue
+        const mediaType = String(upload.mediaType || mediaTypeOf(upload.name))
+        const localPath = await this.materializeAttachmentFile(upload)
+        const row = normalizeAttachmentRow({ name: upload.name, file_id: upload.id, media_type: mediaType }, attachments.length)
+        attachments.push(row)
+        manifestFiles.push({ ...row, path: localPath || path.join(this.mediaDir, `${upload.id}${path.extname(upload.name)}`) })
+        if (NATIVE_INLINE_MIMES.has(mediaType)) {
           files.push({
-            uri: bytesToDataUrl(upload.name, upload.mediaType, upload.buffer),
+            uri: bytesToDataUrl(upload.name, mediaType, upload.buffer),
             name: upload.name,
             description: part.name || undefined
           })
         }
       }
     }
-    return { text: texts.join('\n'), files }
+    return { text: texts.join('\n'), files, attachments, manifest: buildAttachmentManifest(manifestFiles) }
   }
 
   async expandMentions(text, cwd, files) {
@@ -3357,16 +3421,16 @@ class OpenCodeKernelService {
     const target = this.resolveTarget(sessionId, input.agentId)
     const text = String(input.text ?? (Array.isArray(input.content) ? contentText(input.content) : '') ?? '')
     const prepared = await this.contentToPromptInput(input)
-    const body = { text: prepared.text || text, resume: true }
-    if (input.promptId) body.id = String(input.promptId)
+    const cleanText = prepared.text || (prepared.attachments.length ? '' : text)
     const files = [...(input.files || []), ...prepared.files]
-    const attachments = this.promptAttachments(input)
+    const cwd = await this.sessionDirectory(target)
+    if (cleanText) await this.expandMentions(cleanText, cwd, files)
+    const promptText = prepared.manifest ? (cleanText ? `${cleanText}\n\n${prepared.manifest}` : prepared.manifest) : cleanText
+    const body = { text: promptText, resume: true }
+    if (input.promptId) body.id = String(input.promptId)
     const skills = this.prepareSkills(input)
     const skillItems = skillList(input.skills)
     if (skills.length) body.skills = skills
-    if (!body.text) body.text = skills.length ? '' : body.text
-    const cwd = await this.sessionDirectory(target)
-    if (body.text) await this.expandMentions(body.text, cwd, files)
     if (files.length) body.files = files
     const delivery = input.steer || this.sideParents.has(target) ? 'steer' : 'queue'
     body.delivery = delivery
@@ -3376,7 +3440,7 @@ class OpenCodeKernelService {
     if (promptId) {
       this.promptTexts.set(promptId, promptId)
       this.lastTurnBySession.set(target, promptId)
-      this.emitUserItem(target, promptId, body.text, Number(data?.time?.created) || Date.now(), Boolean(input.steer), false, skillItems, attachments)
+      this.emitUserItem(target, promptId, body.text, Number(data?.time?.created) || Date.now(), Boolean(input.steer), false, skillItems, prepared.attachments)
     }
     return {
       prompt_id: promptId,
@@ -4179,4 +4243,4 @@ function contentText(content) {
   return content.filter(part => part?.type === 'text').map(part => String(part.text || '')).filter(Boolean).join('\n')
 }
 
-module.exports = { OpenCodeKernelService, OpenCodeApiError, resolveBundledBinary, parseModelRef, normalizeToolName }
+module.exports = { OpenCodeKernelService, OpenCodeApiError, resolveBundledBinary, parseModelRef, normalizeToolName, stripAttachmentContext }

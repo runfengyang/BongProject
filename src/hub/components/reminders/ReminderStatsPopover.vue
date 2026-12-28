@@ -31,7 +31,6 @@
             <small>项</small>
           </div>
         </div>
-        <p class="rm-stats-hint">完成周期按创建到完成计算，仅统计近 30 天有有效时间记录的 {{ stats?.completionSampleCount ?? 0 }} 项。</p>
       </div>
     </Transition>
   </Teleport>

@@ -654,8 +654,8 @@ const electronAPI = {
     oauthCancel: (id, attemptID) => ipcRenderer.invoke('opencode:oauthCancel', id, attemptID),
     removeCredential: id => ipcRenderer.invoke('opencode:removeCredential', id),
     activateCredential: id => ipcRenderer.invoke('opencode:activateCredential', id),
-    openSkillsFolder: () => ipcRenderer.invoke('opencode:openSkillsFolder'),
-    skillSources: () => ipcRenderer.invoke('opencode:skillSources'),
+    openSkillsFolder: options => ipcRenderer.invoke('opencode:openSkillsFolder', options || {}),
+    skillSources: options => ipcRenderer.invoke('opencode:skillSources', options || {}),
     customProviders: () => ipcRenderer.invoke('opencode:customProviders'),
     saveCustomProvider: input => ipcRenderer.invoke('opencode:saveCustomProvider', input),
     removeCustomProvider: id => ipcRenderer.invoke('opencode:removeCustomProvider', id),
@@ -672,11 +672,11 @@ const electronAPI = {
     }
   },
   learning: {
-    info: () => ipcRenderer.invoke('learning:info'),
-    setEnabled: enabled => ipcRenderer.invoke('learning:setEnabled', Boolean(enabled)),
-    deleteSkill: name => ipcRenderer.invoke('learning:deleteSkill', name),
-    clearMemory: kind => ipcRenderer.invoke('learning:clearMemory', kind),
-    consolidate: full => ipcRenderer.invoke('learning:consolidate', Boolean(full)),
+    info: options => ipcRenderer.invoke('learning:info', options || {}),
+    setEnabled: (enabled, options) => ipcRenderer.invoke('learning:setEnabled', Boolean(enabled), options || {}),
+    deleteSkill: (name, options) => ipcRenderer.invoke('learning:deleteSkill', name, options || {}),
+    clearMemory: (kind, options) => ipcRenderer.invoke('learning:clearMemory', kind, options || {}),
+    consolidate: (full, options) => ipcRenderer.invoke('learning:consolidate', Boolean(full), options || {}),
     onEvent: callback => {
       const listener = (_event, payload) => callback(payload)
       ipcRenderer.on('learning:event', listener)

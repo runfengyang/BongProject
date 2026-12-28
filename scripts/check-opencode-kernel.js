@@ -285,6 +285,38 @@ async function main() {
     assert.ok(pdfUser, 'user message with PDF attachment should be synced')
     assert.ok(pdfUser.metadata.attachments.some(attachment => attachment.name === 'check.pdf' && attachment.kind === 'file'), 'synced user message should keep file attachments for display')
 
+    const docxName = '金专毕业论文初稿-测试.docx'
+    const docxBuffer = Buffer.from('PK\x03\x04 fake docx bytes for attachment routing')
+    const docxUpload = await service.uploadFile({ buffer: docxBuffer, name: docxName, mediaType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' })
+    const beforeDocxReq = server.requests.length
+    const beforeDocxEvents = events.length
+    await service.submitPrompt(session.id, {
+      content: [
+        { type: 'text', text: '请看附件初稿' },
+        { type: 'file', file_id: docxUpload.id, name: docxUpload.name, media_type: docxUpload.media_type }
+      ],
+      promptId: 'msg_docx_check'
+    })
+    assert.ok(await waitFor(() => events.slice(beforeDocxEvents).some(event => event.sessionId === session.id && event.frame.type === 'turn.ended'), 12000), 'docx turn should complete')
+    const expectedDocxPath = path.join(service.mediaDir, docxUpload.id, docxName)
+    assert.ok(fs.existsSync(expectedDocxPath), 'uploaded docx should be materialized on disk under its real filename for model tools')
+    const docxReqBodies = server.requests.slice(beforeDocxReq).map(request => String(request.body || '')).filter(body => body.includes('bongproject_attachments'))
+    assert.ok(docxReqBodies.length > 0, 'model request should include bongproject_attachments block for non-native files')
+    assert.ok(docxReqBodies.every(body => body.includes(expectedDocxPath)), 'model request must contain the readable local docx path')
+    assert.ok(!docxReqBodies.some(body => body.includes(docxBuffer.toString('base64'))), 'docx bytes must not be inlined as base64 in model request')
+    const liveDocxItem = events.slice(beforeDocxEvents).map(event => event.frame).find(frame => frame.type === 'item.ended' && frame.item?.type === 'user_message' && frame.item?.prompt_ids?.includes('msg_docx_check'))
+    assert.ok(liveDocxItem, 'live user item emitted for docx prompt')
+    assert.equal(liveDocxItem.item.text, '请看附件初稿', 'live user bubble text excludes attachment path block')
+    assert.ok((liveDocxItem.item.attachments || []).some(item => item.name === docxName && item.file_id === docxUpload.id), 'live user item carries docx attachment metadata')
+    const docxSync = await service.getSessionSync(session.id)
+    const docxUser = docxSync.messages.find(message => message.role === 'user' && message.content.includes('请看附件初稿'))
+    assert.ok(docxUser, 'docx user message synced')
+    assert.equal(docxUser.content, '请看附件初稿', 'synced user message text excludes attachment path block')
+    assert.ok(docxUser.metadata.attachments.some(item => item.name === docxName && item.fileId === docxUpload.id), 'synced user message keeps docx attachment pill metadata')
+    const rawDocxRow = (await service.fetchMessages(session.id)).find(row => row.id === 'msg_docx_check')
+    assert.ok(rawDocxRow, 'raw OpenCode user message stored')
+    assert.ok(!(Array.isArray(rawDocxRow.files) && rawDocxRow.files.length), 'non-native docx should not be stored inline in OpenCode message files (avoids multi-MB base64 bloat)')
+
     const forkedSide = await service.startSideChat(session.id)
     assert.notEqual(forkedSide.agent_id, side.agent_id, 'new side chat on a non-empty session should fork the main session')
     const forkedRaw = await service.apiData('GET', `/api/session/${encodeURIComponent(forkedSide.agent_id)}`)

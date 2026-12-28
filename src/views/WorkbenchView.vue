@@ -1856,7 +1856,6 @@ watch(activeFile, async file => {
             <span class="wb-bm-bar-label">{{ file.name }}</span>
           </button>
         </template>
-        <span v-if="!rootBarFolders.length && !rootLocalBookmarks.length" class="wb-bm-bar-empty">右键书签栏新建文件夹</span>
       </div>
       <div v-if="barOverflow" class="wb-bm-overflow-wrap">
         <button type="button" class="wb-bm-bar-item wb-bm-overflow" :class="{ on: barOverflowOpen }" aria-label="更多书签" title="更多书签" @click.stop="toggleBarOverflow($event)">
@@ -2094,7 +2093,6 @@ watch(activeFile, async file => {
                     </template>
                   </div>
                   <div class="bp-finder-status-side">
-                    <span>双击打开</span>
                     <span>{{ pickerDisplayRows.length < pickerDisplayTotal ? `显示前 ${pickerDisplayRows.length} / 共 ${pickerDisplayTotal} 项` : `${pickerDisplayTotal} 项` }}</span>
                   </div>
                 </footer>
@@ -2104,7 +2102,6 @@ watch(activeFile, async file => {
         </section>
       </div>
       <footer class="bm-modal-footer wb-picker-foot">
-        <span class="wb-picker-hint">单击选中，双击文件打开到工作台；双击文件夹进入。↑↓ 选择，Enter 打开。</span>
         <button type="button" class="bm-btn bm-btn-ghost" @click="picker.close()">关闭</button>
       </footer>
     </dialog>

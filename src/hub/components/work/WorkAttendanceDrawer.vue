@@ -11,7 +11,6 @@
       <header class="work-drawer-header">
         <div>
           <h2 id="work-drawer-title">本月打卡</h2>
-          <p>实际工时、迟到早退与补卡</p>
         </div>
         <div class="work-month-nav">
           <button type="button" aria-label="上个月" @click="changeMonth(-1)">‹</button>
