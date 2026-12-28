@@ -283,6 +283,26 @@ const database = new DatabaseService(dbPath)
     ['跑回测', '先核对口径', '{"command":"ls"}', '我会复用现有框架', '两个因子口径都找到了'],
     '同一回合已落库的部分不能在实时流里重复显示，未落库的新步骤仍要保留'
   )
+  const summaryBaseTime = 1700005000000
+  const summaryText = '## Objective\n同一次压缩生成的摘要正文，用于验证历史和实时来源不会各渲染一张卡片。'
+  const historyComp = [
+    { seq: 10, role: 'assistant', content: '压缩前的说明', created_at: summaryBaseTime - 1000, metadata: { turnId: 'u1' } },
+    { seq: 11, role: 'compaction', content: summaryText, created_at: summaryBaseTime, metadata: { turnId: 'u1', tokensBefore: 215070, tokensAfter: 38933, tokensAfterReal: true } }
+  ]
+  const liveComp = [
+    { seq: 1000000, role: 'compaction', content: summaryText, created_at: summaryBaseTime, metadata: { turnId: 'u1', tokensBefore: 215070, tokensAfter: 38933, tokensAfterReal: true } }
+  ]
+  assert.deepEqual(
+    mergeChatMessages(historyComp, liveComp).map(m => m.role),
+    ['assistant', 'compaction'],
+    '同一压缩卡片在本地历史和实时 turns 同时存在时只能显示一次'
+  )
+  const mergedOnlyLiveComp = mergeChatMessages([], liveComp)
+  assert.equal(mergedOnlyLiveComp.length, 1, '尚未同步进本地索引时实时压缩卡片仍保留一张')
+  const twoComp = [
+    { seq: 12, role: 'compaction', content: summaryText + '（第二次不同摘要）', created_at: summaryBaseTime + 600000, metadata: { turnId: 'u2' } }
+  ]
+  assert.equal(mergeChatMessages(historyComp, liveComp.concat(twoComp)).filter(m => m.role === 'compaction').length, 2, '不同时间的两次压缩都要保留')
   const indexedOffset = [
     { seq: 0, role: 'user', content: '基于 carbon tail risk 那篇文章，把 carbon 改成我们自己的 AI risk，你梳理下我们现在的设定', metadata: { turnId: '109' } },
     { seq: 1, role: 'reasoning', content: '我梳理现有设定并更新 TeX，先核对项目设定与文献', metadata: { turnId: '109', step: 3 } },
@@ -304,6 +324,92 @@ const database = new DatabaseService(dbPath)
     ],
     '撤回后本地索引的 turnId 与服务端 ordinal 错位时，已落库内容也不能重复显示'
   )
+  // itemId 精确去重：历史与实时 created_at 相差超过 5 秒窗口也只保留一份，且 live 内部同 itemId 不自我重复
+  const dupText = '我接着核对正式 PDF 和回归结果，重跑上次中断的全量测试。确认主稿、导出表和备份一致后，再清理这轮的临时数据。'
+  const itemHistory = [
+    { seq: 10, role: 'user', content: '继续', created_at: 1798455535778, metadata: { turnId: 'msg_u1', ordinal: 19 } },
+    { seq: 11, role: 'reasoning', content: '**Inspecting current documents**', created_at: 1798455539915, metadata: { turnId: 'msg_u1', itemId: 'msg_a:reasoning:0', stepId: 'msg_a' } },
+    { seq: 12, role: 'assistant', content: dupText, created_at: 1798455535785, metadata: { turnId: 'msg_u1', itemId: 'msg_a:text:0', stepId: 'msg_a' } },
+    { seq: 13, role: 'tool', tool_name: 'Bash', content: '{"command":"ls"}', created_at: 1798455548090, metadata: { turnId: 'msg_u1', itemId: 'msg_a:tool:c1', stepId: 'msg_a', status: 'done' } }
+  ]
+  const itemLive = [
+    { seq: 1000001, role: 'user', content: '继续', created_at: 1798455535778, metadata: { turnId: 'msg_u1' } },
+    { seq: 1000002, role: 'reasoning', content: '**Inspecting current documents**', created_at: 1798455539915, metadata: { turnId: 'msg_u1', itemId: 'msg_a:reasoning:0', stepId: 'msg_a' } },
+    { seq: 1000003, role: 'assistant', content: dupText, created_at: 1798455543636, metadata: { turnId: 'msg_u1', itemId: 'msg_a:text:0', stepId: 'msg_a' } },
+    { seq: 1000004, role: 'assistant', content: dupText, created_at: 1798455543636, metadata: { turnId: 'msg_u1', itemId: 'msg_a:text:0', stepId: 'msg_a' } },
+    { seq: 1000005, role: 'assistant', content: '下一步的新文本', created_at: 1798455650000, metadata: { turnId: 'msg_u1', itemId: 'msg_b:text:0', stepId: 'msg_b' } }
+  ]
+  const dedupedByItem = mergeChatMessages(itemHistory, itemLive)
+  assert.equal(dedupedByItem.filter(m => m.content === dupText).length, 1, 'itemId 相同即使 created_at 相差 7.85 秒也不重复')
+  assert.deepEqual(dedupedByItem.filter(m => m.role !== 'user').map(m => m.content), ['**Inspecting current documents**', dupText, '{"command":"ls"}', '下一步的新文本'])
+
+  // 按步骤穿插：同一回合内每个 LLM 步的 思考 → 文本 → 工具 依次排列，不跨步合并
+  const stepRowsInput = [
+    { seq: 1, role: 'user', content: '继续', created_at: 1000, metadata: { turnId: 'u1' } },
+    { seq: 2, role: 'reasoning', content: 'R1 思考', created_at: 1100, metadata: { turnId: 'u1', stepId: 'm1', durationMs: 3000 } },
+    { seq: 3, role: 'assistant', content: '第一步说明文字', created_at: 4100, metadata: { turnId: 'u1', stepId: 'm1' } },
+    { seq: 4, role: 'tool', tool_name: 'Bash', content: '{"command":"ls"}', created_at: 4200, metadata: { turnId: 'u1', stepId: 'm1', status: 'done', durationMs: 500 } },
+    { seq: 5, role: 'tool', tool_name: 'Bash', content: '{"command":"pwd"}', created_at: 4300, metadata: { turnId: 'u1', stepId: 'm1', status: 'done', durationMs: 300 } },
+    { seq: 6, role: 'reasoning', content: 'R2 思考', created_at: 8000, metadata: { turnId: 'u1', stepId: 'm2', durationMs: 2000 } },
+    { seq: 7, role: 'tool', tool_name: 'Read', content: '{"path":"a.tex"}', created_at: 10000, metadata: { turnId: 'u1', stepId: 'm2', status: 'done', durationMs: 400 } },
+    { seq: 8, role: 'assistant', content: '最终核对结论', created_at: 12000, metadata: { turnId: 'u1', stepId: 'm3' } }
+  ]
+  const stepTranscript = buildChatTranscript(stepRowsInput, { busy: true })
+  assert.deepEqual(stepTranscript.map(t => t.type), ['user', 'reasoning-group', 'assistant', 'activity', 'reasoning-group', 'activity', 'assistant'], '运行中各 LLM 步按 思考→文本→工具 穿插不折叠')
+  const stepFolded = buildChatTranscript(stepRowsInput, { busy: false })
+  const stepFoldHeader = stepFolded.find(t => t.type === 'process-fold')
+  assert.ok(stepFoldHeader, '回合结束后两段文字之间的连续过程段折叠')
+  assert.equal(stepFolded.filter(t => t.foldKey === stepFoldHeader.key).length, 3, '折叠段包含该段 3 个过程组且保持在原位置')
+  assert.ok(!stepFolded.find(t => t.type === 'assistant' && t.message.content === '最终核对结论').foldKey, '正文文本不被折叠')
+  assert.equal(stepTranscript[1].items.length, 1)
+  assert.equal(stepTranscript[1].summary, '思考过程')
+  assert.equal(stepTranscript[3].items.length, 2)
+  assert.equal(stepTranscript[3].summary, '运行了 2 条命令')
+  assert.equal(stepTranscript[4].items[0].content, 'R2 思考')
+  assert.equal(stepTranscript[5].items.length, 1)
+  assert.equal(stepTranscript[5].summary, '读取了 1 个文件')
+  assert.equal(stepTranscript[6].message.content, '最终核对结论')
+  assert.equal(new Set(stepTranscript.map(t => t.key)).size, stepTranscript.length, '分组 key 互不重复')
+
+  // 回合结束后折叠连续过程段（≥2 个思考/工具卡片折成一条「执行过程」；运行中的回合与单块段不折）
+  const foldSource = [
+    { seq: 1, role: 'user', content: '跑测试', created_at: 1000, metadata: { turnId: 'u1' } },
+    { seq: 2, role: 'assistant', content: '先跑一轮看看', created_at: 1100, metadata: { turnId: 'u1' } },
+    { seq: 3, role: 'reasoning', content: '思考 A', created_at: 1200, metadata: { turnId: 'u1', stepId: 's1', durationMs: 1000 } },
+    { seq: 4, role: 'reasoning', content: '思考 B', created_at: 1300, metadata: { turnId: 'u1', stepId: 's1', durationMs: 1000 } },
+    { seq: 5, role: 'tool', tool_name: 'Bash', content: '{"command":"npm test"}', created_at: 1500, metadata: { turnId: 'u1', stepId: 's1', status: 'done', durationMs: 2000 } },
+    { seq: 6, role: 'reasoning', content: '思考 C', created_at: 3600, metadata: { turnId: 'u1', stepId: 's2', durationMs: 800 } },
+    { seq: 7, role: 'tool', tool_name: 'Read', content: '{"path":"a.js"}', created_at: 4500, metadata: { turnId: 'u1', stepId: 's2', status: 'done', durationMs: 600 } },
+    { seq: 8, role: 'assistant', content: '测试已通过', created_at: 6000, metadata: { turnId: 'u1', stepId: 's3' } },
+    { seq: 9, role: 'tool', tool_name: 'Bash', content: '{"command":"git status"}', created_at: 6100, metadata: { turnId: 'u1', stepId: 's4', status: 'done', durationMs: 200 } }
+  ]
+  const liveFoldTranscript = buildChatTranscript(foldSource, { busy: true })
+  assert.equal(liveFoldTranscript.some(t => t.type === 'process-fold'), false, '正在运行的当前回合过程保持展开')
+  const doneFoldTranscript = buildChatTranscript(foldSource, { busy: false })
+  const foldHeaders = doneFoldTranscript.filter(t => t.type === 'process-fold')
+  assert.equal(foldHeaders.length, 1, '只有连续多块的中间过程段折叠成一条，末尾单个工具卡不折叠')
+  const foldHeader = foldHeaders[0]
+  assert.match(foldHeader.summary, /^思考 3 段 · 运行了 1 条命令 · 读取了 1 个文件$/)
+  assert.equal(foldHeader.items.length, 5, '折叠头汇总全部子项供时长计算')
+  assert.equal('message' in foldHeader, false, '折叠头不带 message 以免干扰 endTimeLabel / lastAssistantContent')
+  const foldChildren = doneFoldTranscript.filter(t => t.foldKey)
+  assert.equal(foldChildren.length, 4)
+  assert.ok(foldChildren.every(t => t.foldKey === foldHeader.key), '内联子项 foldKey 指向折叠头 key，展开时回到原穿插位置')
+  const headerIdx = doneFoldTranscript.indexOf(foldHeader)
+  assert.deepEqual(doneFoldTranscript.slice(headerIdx, headerIdx + 5).map(t => t.type), ['process-fold', 'reasoning-group', 'activity', 'reasoning-group', 'activity'])
+  assert.equal(doneFoldTranscript[doneFoldTranscript.length - 1].type, 'activity', '末尾单工具卡不被折叠')
+  // 运行中但属于上一轮（在最新 user 之前）的过程也要折叠
+  const twoTurns = [
+    ...foldSource,
+    { seq: 10, role: 'user', content: '再问一句', created_at: 7000, metadata: { turnId: 'u2' } },
+    { seq: 11, role: 'reasoning', content: '新一轮思考', created_at: 7100, metadata: { turnId: 'u2', stepId: 'n1' } },
+    { seq: 12, role: 'tool', tool_name: 'Bash', content: '{}', created_at: 7200, metadata: { turnId: 'u2', stepId: 'n1', status: 'running' } }
+  ]
+  const busyNextTurn = buildChatTranscript(twoTurns, { busy: true })
+  assert.equal(busyNextTurn.filter(t => t.type === 'process-fold').length, 1, '新回合运行时，上一轮的过程段也应折叠')
+  assert.equal(busyNextTurn.filter(t => t.foldKey === busyNextTurn.find(t => t.type === 'process-fold').key).length, 4)
+  assert.ok(!busyNextTurn.some(t => t.foldKey && t.message?.content === '新一轮思考'), '当前新回合的思考与工具不折叠')
+
   const service = new ChatService(database, { home })
   assert.equal(await service.indexKimi(wire), true)
   const project = database.saveProject({ name: 'Chat check', status: '进行中' })

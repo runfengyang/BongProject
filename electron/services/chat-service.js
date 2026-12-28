@@ -14,7 +14,8 @@ const MAX_MESSAGE_CHARS = 40000
 const CHAT_PARSER_VERSION = 11
 // OpenCode 增量同步断点格式版本：v2 修复了断点落在回合中间时丢消息的问题；
 // v3 只把已落定消息写入本地，旧版（≤ v2）断点一律作废并回退全量同步，顺带重写已重复追加的历史会话。
-const OPENCODE_SYNC_VERSION = 3
+// v4 写入真实压缩后上下文；v5 在 metadata 写入 itemId / stepId 供精确去重与按步骤穿插。
+const OPENCODE_SYNC_VERSION = 5
 const CHAT_TITLE = "COALESCE(NULLIF(custom_title, ''), title)"
 const MAX_TITLE_LENGTH = 200
 const MAX_SELECTED_SESSIONS = 500
@@ -1033,7 +1034,7 @@ class ChatService {
         updatedAt,
         archived: session.archived ? 1 : 0,
         isHub
-      }, list, usage, options.syncMeta || null)
+      }, list, usage, options.syncMeta || null, options.compactionCandidates || [])
       return 1
     }
     this.saveSession({
@@ -1054,6 +1055,9 @@ class ChatService {
       isHub
     }, list, usage, { syncMeta: options.syncMeta || null })
     this.db.prepare('UPDATE chat_sessions SET is_archived = ? WHERE id = ?').run(session.archived ? 1 : 0, id)
+    if (Array.isArray(options.compactionCandidates) && options.compactionCandidates.length) {
+      this.resolvePendingCompactionTokens(id, options.compactionCandidates)
+    }
     return 1
   }
 
@@ -1074,7 +1078,7 @@ class ChatService {
     } catch { return null }
   }
 
-  appendOpenCodeMessages(session, messages = [], usageRows = [], syncMeta = null) {
+  appendOpenCodeMessages(session, messages = [], usageRows = [], syncMeta = null, compactionCandidates = []) {
     const now = Date.now()
     const run = this.db.transaction(() => {
       const current = this.db.prepare('SELECT COUNT(*) AS n FROM chat_messages WHERE session_id = ?').get(session.id)?.n || 0
@@ -1084,6 +1088,7 @@ class ChatService {
       messages.forEach((message, index) => {
         insertMessage.run(session.id, existing + 1 + index, message.role, String(message.content ?? '').slice(0, MAX_MESSAGE_CHARS), message.createdAt || null, message.toolName || '', JSON.stringify(message.metadata || {}))
       })
+      this.resolvePendingCompactionTokens(session.id, compactionCandidates)
       if (messages.length) {
         const upsertUsage = this.db.prepare(`INSERT INTO token_usage (session_id, day, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
           VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1100,6 +1105,33 @@ class ChatService {
           session.archived ? 1 : 0, now, CHAT_PARSER_VERSION, Number(session.isHub) || 0, meta, session.id)
     })
     run()
+  }
+
+  // 压缩刚同步落库时下一步 assistant 可能还没完成（只有摘要 token，没有真实压缩后上下文）。
+  // 后续增量同步拿到该压缩之后的 assistant prompt tokens 时原地补写 tokensAfter / tokensAfterReal，不增删行。
+  resolvePendingCompactionTokens(sessionId, candidates = []) {
+    const sorted = (Array.isArray(candidates) ? candidates : [])
+      .map(c => ({ at: Number(c?.at) || 0, tokens: Number(c?.tokens) || 0 }))
+      .filter(c => c.at > 0 && c.tokens > 0)
+      .sort((a, b) => a.at - b.at)
+    if (!sorted.length) return 0
+    const rows = this.db.prepare("SELECT seq, created_at, metadata_json FROM chat_messages WHERE session_id = ? AND role = 'compaction'").all(sessionId)
+    if (!rows.length) return 0
+    const update = this.db.prepare('UPDATE chat_messages SET metadata_json = ? WHERE session_id = ? AND seq = ?')
+    let updated = 0
+    for (const row of rows) {
+      let meta = null
+      try { meta = JSON.parse(row.metadata_json || '{}') } catch { meta = {} }
+      if (meta.tokensAfterReal) continue
+      const at = Number(row.created_at) || 0
+      const hit = sorted.find(c => c.at > at)
+      if (!hit) continue
+      meta.tokensAfter = hit.tokens
+      meta.tokensAfterReal = true
+      update.run(JSON.stringify(meta), sessionId, row.seq)
+      updated += 1
+    }
+    return updated
   }
 
   pruneOpenCodeSessions(validSourceIds) {

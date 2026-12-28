@@ -81,6 +81,16 @@ assert.equal(localTasks.listEvents(project.id).length, 0)
 new LocalTaskService(database.db, tmp)
 assert.equal(localTasks.list(project.id).length, 1)
 
+// 项目内创建提醒（list_id 非空）自动带上项目名标签；普通本地任务不自动加
+const taggedReminder = localTasks.create(project.id, { title: '带标签提醒', list_id: 1, tags: '重点, #自定义' })
+const taggedReminderTags = String(taggedReminder.tags).split(',').map(s => s.trim())
+assert.ok(taggedReminderTags.includes('重点') && taggedReminderTags.includes('自定义'), '保留用户原有标签并去掉多余 # 前缀')
+assert.ok(taggedReminderTags.includes(project.name), '提醒自动加入项目名标签（侧边栏显示为 #项目名）')
+const dupTagReminder = localTasks.create(project.id, { title: '已有项目标签', list_id: 1, tags: project.name })
+assert.equal(String(dupTagReminder.tags).split(',').map(s => s.trim()).filter(t => t === project.name).length, 1, '项目标签已存在时不重复追加')
+const plainTask = localTasks.create(project.id, { title: '纯本地任务' })
+assert.ok(!String(plainTask.tags).split(',').map(s => s.trim()).includes(project.name), '不带 list_id 的本地任务不自动加项目标签')
+
 database.db.close()
 fs.rmSync(tmp, { recursive: true, force: true })
 console.log('activity check passed')

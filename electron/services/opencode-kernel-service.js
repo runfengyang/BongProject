@@ -10,20 +10,24 @@ const Database = require('better-sqlite3')
 const START_TIMEOUT = 30000
 const REQUEST_TIMEOUT = 20000
 const UPLOAD_LIMIT = 200 * 1024 * 1024
-// 与 chat-service.js 的 OPENCODE_SYNC_VERSION 保持一致；v3 修复未完成消息被重复追加。
-const OPENCODE_SYNC_VERSION = 3
+// 与 chat-service.js 的 OPENCODE_SYNC_VERSION 保持一致；v4 写入真实压缩后上下文 tokensAfterReal 并去重压缩卡片。
+// v5 在 metadata 写入 itemId / stepId，文本 created_at 对齐文本 part 起点，供按 itemId 精确去重与按步骤穿插。
+const OPENCODE_SYNC_VERSION = 5
 // 全局技能清单瘦身（skill-listing.json 可关闭）：OpenCode 每个会话都会把已注册技能的
 // name+description 注入 system prompt，用户 ~/.agents/skills 等目录里的几百个通用技能约 3 万 tokens。
 // 把它们镜像到 profile/skill-index/，仅在 frontmatter 加 metadata.opencode/autoinvoke: false（不进自动清单，
 // 但仍在 /api/skill 与 skill 工具里可加载），只保留常用白名单自动列出。
 const SKILL_LISTING_VERSION = 1
+// 注意：不要把 using-superpowers / brainstorming / test-driven-development 等强制流程技能放进默认自动列表——
+// 它们要求模型每次回复前必须先调用技能，压缩失忆后会被反复全文重载（单次数万 token）导致上下文循环爆炸。
+// 这些技能仍保留在 skill 工具可解析与按需加载范围内（autoinvoke: false 只是不进 core/skill-guidance 列表）。
 const DEFAULT_SKILL_AUTO_LIST = [
-  'using-superpowers', 'bongproject', 'writing-style-english', 'verification-before-completion',
-  'pdf', 'brainstorming', 'plot-style', 'data_coding_style', 'get-available-resources',
-  'test-driven-development', 'latex-document-skill', 'parallel-web', 'finance-library',
+  'bongproject', 'writing-style-english',
+  'pdf', 'plot-style', 'data_coding_style', 'get-available-resources',
+  'latex-document-skill', 'parallel-web', 'finance-library',
   'my-chinese-style', 'latex-table', 'blocked-page-recovery', 'paper-taste', 'docx',
   'improve-writing', 'bencho-ui', 'statistical-analysis', 'grounded-citations', 'writing-skills',
-  'ponytail', 'matlab', 'citation-management', 'audit-paper', 'systematic-debugging'
+  'ponytail', 'matlab', 'citation-management', 'audit-paper'
 ]
 const MEDIA_TYPES = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
@@ -277,6 +281,17 @@ function toolContentText(content) {
 function inputText(input) {
   if (typeof input === 'string') return input
   try { return JSON.stringify(input ?? {}, null, 2) } catch { return String(input ?? '') }
+}
+
+function stepIdFromItemId(itemId) {
+  const match = String(itemId || '').match(/^(.*):(?:text|reasoning|tool):/)
+  return match ? match[1] : ''
+}
+
+function itemIdentityMeta(item) {
+  const itemId = String(item?.item_id || '').trim()
+  const stepId = String(item?.step_id || stepIdFromItemId(itemId) || '').trim()
+  return { ...(itemId ? { itemId } : {}), ...(stepId ? { stepId } : {}) }
 }
 
 function skillList(value) {
@@ -859,7 +874,35 @@ class OpenCodeKernelService {
     }
     if (this.migrateCustomProviderAttachments(config)) changed = true
     if (this.ensureMcpConfig(config)) changed = true
+    if (this.ensureContextBudgetConfig(config)) changed = true
     if (changed) this.writeConfigFile(config)
+  }
+
+  // 上下文防爆炸预算：关闭后台预写摘要（省未命中也烧 token 的后台调用）、压缩保留尾部从 16k 提到 32k（减少失忆重读），
+  // 单次工具输出上限从默认 2000 行 / 50KB 收到 600 行 / 32KB（OpenCode 截断时会把全文落盘并附路径，模型可分页读回）。
+  // 已存在的用户自定义键值优先，只在缺省项上补默认。
+  ensureContextBudgetConfig(config) {
+    if (!config || typeof config !== 'object') return false
+    let changed = false
+    const prevCompaction = config.compaction && typeof config.compaction === 'object' && !Array.isArray(config.compaction) ? config.compaction : {}
+    const prevKeep = prevCompaction.keep && typeof prevCompaction.keep === 'object' && !Array.isArray(prevCompaction.keep) ? prevCompaction.keep : {}
+    const nextCompaction = {
+      auto: true,
+      background: false,
+      ...prevCompaction,
+      keep: { tokens: 32768, ...prevKeep }
+    }
+    if (JSON.stringify(prevCompaction) !== JSON.stringify(nextCompaction)) {
+      config.compaction = nextCompaction
+      changed = true
+    }
+    const prevToolOutput = config.tool_output && typeof config.tool_output === 'object' && !Array.isArray(config.tool_output) ? config.tool_output : {}
+    const nextToolOutput = { max_lines: 600, max_bytes: 32768, ...prevToolOutput }
+    if (JSON.stringify(prevToolOutput) !== JSON.stringify(nextToolOutput)) {
+      config.tool_output = nextToolOutput
+      changed = true
+    }
+    return changed
   }
 
   // bongproject MCP（项目/文献/资产/PDF 编辑等）与 extraMcpServers（如 magic-scraper 抓取/下载工具）随 App 启动写入 profile 配置。
@@ -3078,6 +3121,25 @@ class OpenCodeKernelService {
       : null
     if (current) turns.push(current)
     let lastContext = { key: '', tokens: 0 }
+    const contextPromptOf = message => {
+      const t = message?.tokens
+      if (!t || typeof t !== 'object') return 0
+      return (Number(t.input) || 0) + (Number(t.cache?.read) || 0) + (Number(t.cache?.write) || 0)
+    }
+    // 每个压缩消息后第一条带 token 统计的 assistant 的 prompt 量 = 真实压缩后上下文（摘要本身只占其中几千 token）。
+    const compactAfterById = new Map()
+    let pendingCompactIds = []
+    for (const m of messages) {
+      if (!m || !m.type) continue
+      if (m.type === 'compaction') { pendingCompactIds.push(String(m.id)); continue }
+      if (pendingCompactIds.length && m.type === 'assistant') {
+        const used = contextPromptOf(m)
+        if (used > 0) {
+          for (const id of pendingCompactIds) compactAfterById.set(id, used)
+          pendingCompactIds = []
+        }
+      }
+    }
     const ensureTurn = message => {
       if (current) return current
       const id = String(message?.id || `pre_${options.sessionId || 'session'}`)
@@ -3136,6 +3198,7 @@ class OpenCodeKernelService {
         // 实时事件里的 item_id 用同类型序号（text/reasoning 各自从 0 计数），历史转换必须用同一套编号，
         // 否则订阅中途刷新时同一段话会以 index 编号和 ordinal 编号各出现一次（重复语句）。
         const typeOrdinals = { text: 0, reasoning: 0 }
+        let lastReasoningEnd = 0
         content.forEach(part => {
           if (!part) return
           if (part.type === 'text') {
@@ -3145,14 +3208,18 @@ class OpenCodeKernelService {
               item_id: `${message.id}:text:${ordinal}`,
               type: 'assistant_message',
               text: String(part.text || ''),
-              created_at: created,
-              step_index: 0
+              // HTTP /message 的 text part 不带 time 字段（时间只在 session_part.time_created 列）；
+              // 同一条消息内文本紧跟前序 reasoning 完成，用最后一段推理完成时间对齐 SSE session.text.started 的 created。
+              created_at: Number(part.time?.created) || lastReasoningEnd || created,
+              step_index: 0,
+              step_id: String(message.id)
             })
           } else if (part.type === 'reasoning') {
             const ordinal = typeOrdinals.reasoning++
-            if (!String(part.text || '').trim()) return
             const start = Number(part.time?.created) || created
             const end = Number(part.time?.completed) || Number(message.time?.completed) || 0
+            if (end > lastReasoningEnd) lastReasoningEnd = end
+            if (!String(part.text || '').trim()) return
             turn.items.push({
               item_id: `${message.id}:reasoning:${ordinal}`,
               type: 'reasoning',
@@ -3160,7 +3227,8 @@ class OpenCodeKernelService {
               started_at: start,
               ended_at: end || null,
               duration_ms: end && end >= start ? end - start : 0,
-              step_index: 0
+              step_index: 0,
+              step_id: String(message.id)
             })
           } else if (part.type === 'tool') {
             const state = part.state || {}
@@ -3183,7 +3251,8 @@ class OpenCodeKernelService {
               ended_at: endedAt,
               duration_ms: endedAt && endedAt >= startedAt ? endedAt - startedAt : 0,
               display: toolDisplay(rawName, state.input),
-              step_index: 0
+              step_index: 0,
+              step_id: String(message.id)
             })
           }
         })
@@ -3208,12 +3277,14 @@ class OpenCodeKernelService {
           const promptTokens = (Number(compactTokens.input) || 0) + (Number(compactTokens.cache?.read) || 0) + (Number(compactTokens.cache?.write) || 0)
           const compactModel = modelKey(message.model)
           const modelContext = lastContext.key && (!compactModel || lastContext.key === compactModel) ? lastContext.tokens : 0
+          const afterContext = compactAfterById.get(String(message.id)) || 0
           turn.items.push({
             item_id: String(message.id),
             type: 'system',
             summary: String(message.summary),
             tokens_before: Math.max(modelContext, promptTokens),
-            tokens_after: Number(compactTokens.output) || 0,
+            tokens_after: afterContext || (Number(compactTokens.output) || 0),
+            tokens_after_real: afterContext > 0,
             compaction_reason: String(message.reason || ''),
             compacted_count: 0,
             created_at: Number(message.time?.created) || null
@@ -3337,9 +3408,9 @@ class OpenCodeKernelService {
             }
           })
         } else if (item.type === 'assistant_message') {
-          messages.push({ role: 'assistant', content: String(item.text || ''), createdAt: created, metadata: { turnId: turn.turn_id, ordinal: turn.ordinal } })
+          messages.push({ role: 'assistant', content: String(item.text || ''), createdAt: created, metadata: { turnId: turn.turn_id, ordinal: turn.ordinal, ...itemIdentityMeta(item) } })
         } else if (item.type === 'reasoning') {
-          messages.push({ role: 'reasoning', content: String(item.text || ''), createdAt: created, metadata: { turnId: turn.turn_id, ordinal: turn.ordinal, durationMs: Number(item.duration_ms) || 0 } })
+          messages.push({ role: 'reasoning', content: String(item.text || ''), createdAt: created, metadata: { turnId: turn.turn_id, ordinal: turn.ordinal, ...itemIdentityMeta(item), durationMs: Number(item.duration_ms) || 0 } })
         } else if (item.type === 'tool_call') {
           messages.push({
             role: 'tool',
@@ -3349,6 +3420,7 @@ class OpenCodeKernelService {
             metadata: {
               turnId: turn.turn_id,
               ordinal: turn.ordinal,
+              ...itemIdentityMeta(item),
               toolCallId: String(item.item_id || ''),
               status: item.status === 'ended' ? (item.outcome === 'failed' ? 'error' : 'done') : 'running',
               result: String(item.output || '').slice(0, 40000),
@@ -3358,7 +3430,7 @@ class OpenCodeKernelService {
             }
           })
         } else if (item.type === 'system' && item.summary) {
-          messages.push({ role: 'compaction', content: String(item.summary), createdAt: created, metadata: { turnId: turn.turn_id, tokensBefore: Number(item.tokens_before) || 0, tokensAfter: Number(item.tokens_after) || 0, compactionReason: String(item.compaction_reason || ''), tokensBasis: 2, compactedCount: Number(item.compacted_count) || 0 } })
+          messages.push({ role: 'compaction', content: String(item.summary), createdAt: created, metadata: { turnId: turn.turn_id, ...itemIdentityMeta(item), tokensBefore: Number(item.tokens_before) || 0, tokensAfter: Number(item.tokens_after) || 0, tokensAfterReal: Boolean(item.tokens_after_real), compactionReason: String(item.compaction_reason || ''), tokensBasis: 2, compactedCount: Number(item.compacted_count) || 0 } })
         }
       }
       if (turn.error?.message) {
@@ -3419,18 +3491,31 @@ class OpenCodeKernelService {
     return { full: true }
   }
 
+  compactionCandidatesFrom(messages = []) {
+    const out = []
+    for (const m of Array.isArray(messages) ? messages : []) {
+      if (!m || m.type !== 'assistant' || !m.tokens) continue
+      const tokens = (Number(m.tokens.input) || 0) + (Number(m.tokens.cache?.read) || 0) + (Number(m.tokens.cache?.write) || 0)
+      const at = Number(m.time?.created) || 0
+      if (at > 0 && tokens > 0) out.push({ at, tokens })
+    }
+    return out
+  }
+
   async getSessionDelta(sessionId, checkpoint) {
     const session = await this.getSession(sessionId)
     const since = await this.fetchMessagesSince(sessionId, checkpoint)
     if (since.full) return { full: true }
     const settled = settledSyncMessages(since.messages)
-    if (!settled.length) return { full: false, session, messages: [], usage: [], syncMeta: checkpoint }
+    const compactionCandidates = this.compactionCandidatesFrom(settled)
+    if (!settled.length) return { full: false, session, messages: [], usage: [], compactionCandidates, syncMeta: checkpoint }
     const turns = (await this.convertMessagesToTurns(settled, { sessionId, initialTurn: { turn_id: checkpoint.turnId, ordinal: checkpoint.ordinal } })) || []
     return {
       full: false,
       session,
       messages: this.chatMessagesFromTurns(turns),
       usage: this.usageRowsFromMessages(settled, modelKey(session?.model)),
+      compactionCandidates,
       syncMeta: this.syncMetaFrom(settled, turns, checkpoint)
     }
   }
@@ -3441,7 +3526,7 @@ class OpenCodeKernelService {
     const turns = (await this.convertMessagesToTurns(rawMessages, { sessionId })) || []
     const usage = this.usageRowsFromMessages(rawMessages, modelKey(session?.model))
     const messages = this.chatMessagesFromTurns(turns)
-    return { session, turns, messages, usage, messageCount: messages.length, syncMeta: this.syncMetaFrom(rawMessages, turns) }
+    return { session, turns, messages, usage, compactionCandidates: this.compactionCandidatesFrom(rawMessages), messageCount: messages.length, syncMeta: this.syncMetaFrom(rawMessages, turns) }
   }
 
   /* ------------------------------------------------------------------ */
@@ -4417,4 +4502,4 @@ function contentText(content) {
   return content.filter(part => part?.type === 'text').map(part => String(part.text || '')).filter(Boolean).join('\n')
 }
 
-module.exports = { OpenCodeKernelService, OpenCodeApiError, resolveBundledBinary, parseModelRef, normalizeToolName, stripAttachmentContext, pluginEntryFromText }
+module.exports = { OpenCodeKernelService, OpenCodeApiError, resolveBundledBinary, parseModelRef, normalizeToolName, stripAttachmentContext, pluginEntryFromText, DEFAULT_SKILL_AUTO_LIST }

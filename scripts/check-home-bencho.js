@@ -63,3 +63,41 @@ test('home submission card hides duplicate top filter when flipped to list', () 
   assert.match(card, /<div v-if="!flipped" class="top-seg" role="tablist" aria-label="投稿状态筛选">/)
   assert.match(card, /<div class="top-seg back-seg" role="tablist" aria-label="列表状态筛选">/)
 })
+
+test('submission status stamps have 5 distinct colors and larger designed pills', () => {
+  const card = read('src/components/SubmissionCard.vue')
+  const colors = ['is-admin', 'is-review', 'is-revise', 'is-accepted', 'is-rejected'].map(cls => {
+    const m = card.match(new RegExp(`\\.bp-spine-scope \\.sp-stamp\\.${cls}\\{[^}]*--st-c:([^;\\s}]+)`))
+    assert.ok(m, `${cls} must define --st-c`)
+    return m[1]
+  })
+  assert.equal(new Set(colors).size, 5, '五种状态颜色互不相同（初审/外审/返修不再共用蓝色）')
+  assert.match(card, /\.sp-stamp::before\{ content:''/)
+  assert.match(card, /\.sp-stamp\{ --st-c:[^}]*font-size:11\.5px/)
+})
+
+test('carousel inner cards grow 15% while outer submission panel keeps original height', () => {
+  const overview = read('src/views/ProjectOverviewView.vue')
+  assert.match(overview, /\.bp-home-subs \{ position: absolute; inset-block: 0; inset-inline-end: 0; width: var\(--bp-subs-width\); min-width: 0; height: auto; \}/)
+  assert.doesNotMatch(overview, /height: 115%/)
+  const card = read('src/components/SubmissionCard.vue')
+  assert.match(card, /\.car-slot \{ position: absolute; left: 50%; top: 50%; width: 176px; height: 226\.55px;/)
+  assert.match(card, /display:flex;width:176px;height:226\.55px;overflow:hidden/)
+  assert.match(card, /\.car-stage \{ position: relative; width: 100%; max-width: 384px; height: 239px;/)
+})
+
+test('mono theme desaturates reminder and habit icons to low saturation', () => {
+  const css = read('src/styles/bongmaster.css')
+  assert.match(css, /html\[data-theme='mono'\] \.rm-list-badge,[^}]*filter: saturate\(\.22\) !important/)
+  assert.match(css, /html\[data-theme='mono'\] \.work-habit-icon,[^}]*filter: saturate\(\.2\) !important/)
+})
+
+test('hub AI landing uses 6 random doodle title variants', () => {
+  const view = read('src/views/AiChatView.vue')
+  assert.match(view, /const BONG_AI_TITLE_VARIANTS = \['03', '04', '06', '09', '3A', '3C'\]/)
+  assert.match(view, /watch\(hubLanding, visible => \{ if \(visible\) pickBongTitleVariant\(\) \}, \{ immediate: true \}\)/)
+  assert.doesNotMatch(view, /class="bp-hub-landing-word"/)
+  for (const marker of ['d3-p1', 'bp-d4', 'bp-d6', 'd9-halftone', 'bongTitleVariant === \'3A\'', 'd="M8 31 277 3 228 110 25 99Z"']) {
+    assert.ok(view.includes(marker), `title variant marker ${marker} present`)
+  }
+})

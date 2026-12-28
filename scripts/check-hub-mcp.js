@@ -32,7 +32,8 @@ async function main() {
       }
     }
     const hubCapabilities = new HubCapabilitiesService({ kernel: fakeKernel, learningService, userData: tmp, home: tmp, tokenUsage: () => ({ total: 12345, today: 100, activeDays: 3, peak: 5000, models: [{ model: 'm', tokens: 12345, share: 1 }], days: [{ day: '2026-12-28', tokens: 12345 }] }) })
-    new PlannerHubService(database, { bongmaster: null, localTasks, userData: tmp })
+    const plannerEvents = []
+    const plannerHub = new PlannerHubService(database, { bongmaster: null, localTasks, userData: tmp, onChange: scope => plannerEvents.push(scope) })
 
     // Workspace root sample file -> 资料库产物
     fs.writeFileSync(path.join(hubCapabilities.workspaceDir, 'deck-output.pptx'), 'fake-pptx-content-for-library-check')
@@ -41,6 +42,7 @@ async function main() {
     bridge = await listenForHubBridge(tmp, createHubBridgeHandler({
       getHubCapabilities: () => hubCapabilities,
       getLearning: () => learningService,
+      getPlannerHub: () => plannerHub,
       emitChange: () => { changedEvents += 1 }
     }))
     assert.ok(bridge.available && fs.existsSync(bridge.path), 'hub bridge socket listening')
@@ -64,7 +66,15 @@ async function main() {
 
     const listed = await client.listTools()
     const names = new Set(listed.tools.map(t => t.name))
-    for (const expected of ['hub_overview', 'hub_plugin_install', 'hub_plugin_repair', 'hub_plugin_set_icon', 'hub_skill_edit', 'hub_connector_save', 'hub_toolset_set_permission', 'hub_library_list', 'hub_library_set_hidden', 'hub_ai_profile', 'hub_memory_update']) {
+    for (const expected of [
+      'hub_overview', 'hub_plugin_install', 'hub_plugin_repair', 'hub_plugin_set_icon', 'hub_skill_edit', 'hub_connector_save', 'hub_toolset_set_permission', 'hub_library_list', 'hub_library_set_hidden', 'hub_ai_profile', 'hub_memory_update',
+      'hub_reminder_list', 'hub_reminder_create', 'hub_reminder_update', 'hub_reminder_complete', 'hub_reminder_delete', 'hub_reminder_restore',
+      'hub_reminder_list_create', 'hub_reminder_list_update', 'hub_reminder_list_delete', 'hub_reminder_section_save', 'hub_reminder_section_delete',
+      'hub_reminder_subtask_save', 'hub_reminder_subtask_delete',
+      'hub_calendar_events', 'hub_calendar_event_create', 'hub_calendar_event_update', 'hub_calendar_event_delete', 'hub_calendar_event_restore',
+      'hub_calendar_create', 'hub_calendar_update', 'hub_calendar_delete',
+      'hub_task_list', 'hub_task_create', 'hub_task_update', 'hub_task_delete'
+    ]) {
       assert.ok(names.has(expected), `MCP server exposes ${expected}`)
     }
 
@@ -154,6 +164,163 @@ async function main() {
     const prof = await call('hub_ai_profile')
     assert.ok(prof.tokenUsage && prof.tokenUsage.total === 12345, 'aiProfile 返回 hub tokenUsage')
     assert.ok(prof.heatmaps.length > 350 && Array.isArray(prof.timeline), 'aiProfile 返回热力图与成长时间线')
+
+    // ---- 主页提醒 / 日历 / 任务看板 MCP 全链路（stdio MCP -> unix socket -> PlannerHubService -> 本地 SQLite） ----
+    {
+      const today = new Date().toLocaleDateString('sv-SE')
+      const tomorrow = new Date(Date.parse(`${today}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)
+      const plannerChangedBefore = plannerEvents.length
+      const toolChangedBefore = changedEvents
+
+      // 提醒默认今日 + 默认列表；列表/日期/优先级/子任务/分组/完成重复下一条/软删恢复/列表移动兜底
+      const r1 = await call('hub_reminder_create', { title: '吃晚饭' })
+      assert.equal(r1.date, today, 'hub_reminder_create 不传 date 默认今天')
+      assert.ok(r1.list_id > 0 && r1.list_id === r1.list_id, '默认进入本地提醒列表')
+      assert.deepEqual(r1.subtasks, [])
+
+      const rl = await call('hub_reminder_list', { date: today })
+      assert.equal(rl.today, today)
+      assert.ok(rl.reminders.some(r => r.id === r1.id && r.title === '吃晚饭'), 'hub_reminder_list 按今日日期能查到新提醒')
+      assert.ok(rl.lists.some(l => l.id === r1.list_id), 'hub_reminder_list 同时返回提醒列表 lists')
+
+      const list1 = await call('hub_reminder_list_create', { name: '工作提醒', color: 'red' })
+      const r2 = await call('hub_reminder_create', { title: '写周报', listName: '工作提醒', date: today, dueTime: '18:00', priority: '高', recurrenceType: 'daily', notes: '本周进展' })
+      assert.equal(r2.list_id, list1.id, 'listName 解析为列表 id')
+      assert.equal(r2.list_name, '工作提醒')
+      assert.equal(r2.due_time, '18:00')
+      assert.equal(r2.priority, '高')
+      await assert.rejects(call('hub_reminder_create', { title: '坏列表', listName: '不存在列表xyz' }), '未知 listName 报错')
+      await assert.rejects(call('hub_reminder_create', { title: '坏时间', dueTime: '25:00' }), '非法 dueTime 报错')
+      await assert.rejects(call('hub_reminder_create', { title: '坏日期', date: '12月28日' }), '非 YYYY-MM-DD date 报错')
+
+      const s1 = await call('hub_reminder_subtask_save', { reminderId: r2.id, title: '汇总数据' })
+      const s1Done = await call('hub_reminder_subtask_save', { id: s1.id, isCompleted: true })
+      assert.ok(s1Done.is_completed, '子任务可标记完成')
+      let singleR = (await call('hub_reminder_list', { id: r2.id })).reminders[0]
+      assert.equal(singleR.subtasks.length, 1)
+      assert.equal(singleR.subtasks[0].title, '汇总数据')
+      await call('hub_reminder_subtask_delete', { id: s1.id })
+      singleR = (await call('hub_reminder_list', { id: r2.id })).reminders[0]
+      assert.equal(singleR.subtasks.length, 0, '子任务删除后不再返回')
+
+      const sec = await call('hub_reminder_section_save', { listId: list1.id, name: '本周' })
+      const r2sec = await call('hub_reminder_update', { id: r2.id, sectionId: sec.id })
+      assert.equal(r2sec.section_id, sec.id)
+      assert.equal(r2sec.section_name, '本周')
+      const sec2 = await call('hub_reminder_section_save', { id: sec.id, name: '下周' })
+      assert.equal(sec2.name, '下周')
+      await call('hub_reminder_section_delete', { id: sec.id })
+      singleR = (await call('hub_reminder_list', { id: r2.id })).reminders[0]
+      assert.equal(singleR.section_id, null, '删除分组后提醒保留但 section_id 清空')
+
+      await call('hub_reminder_update', { id: r1.id, listName: '工作提醒', title: '吃晚饭（改）' })
+      assert.equal((await call('hub_reminder_list', { query: '吃晚饭' })).reminders[0].title, '吃晚饭（改）')
+      assert.equal((await call('hub_reminder_list', { listId: list1.id, completed: 'open' })).total, 2, '按列表+未完成过滤正确')
+      assert.equal((await call('hub_reminder_list', { completed: 'done' })).total, 0)
+
+      const doneR2 = await call('hub_reminder_complete', { id: r2.id })
+      assert.equal(doneR2.reminder.is_completed, true)
+      assert.ok(doneR2.next && doneR2.next.date === tomorrow && !doneR2.next.is_completed && doneR2.next.title === '写周报', '每日重复提醒完成时自动生成明天的新提醒')
+      const undoneR2 = await call('hub_reminder_complete', { id: r2.id, completed: false })
+      assert.equal(undoneR2.reminder.is_completed, false)
+
+      await call('hub_reminder_delete', { id: r1.id })
+      assert.equal((await call('hub_reminder_list', { completed: 'all', query: '吃晚饭' })).total, 0, '软删后提醒列表查不到')
+      const restoredR = await call('hub_reminder_restore', { id: r1.id })
+      assert.equal(restoredR.restored, 1)
+      assert.equal((await call('hub_reminder_list', { completed: 'all', query: '吃晚饭' })).total, 1, '恢复后可查到')
+
+      await call('hub_reminder_list_update', { id: list1.id, name: '工作清单' })
+      assert.ok((await call('hub_reminder_list', {})).lists.some(l => l.id === list1.id && l.name === '工作清单'))
+      await call('hub_reminder_list_delete', { id: list1.id })
+      assert.ok(!(await call('hub_reminder_list', {})).lists.some(l => l.id === list1.id), '删除提醒列表后列表消失')
+      const r2AfterListDel = await call('hub_reminder_list', { id: r2.id })
+      assert.ok(r2AfterListDel.reminders[0].list_id !== list1.id && r2AfterListDel.reminders[0].list_id > 0, '删除列表后原提醒移到兜底列表而不被删除')
+      assert.equal(plannerEvents.length > plannerChangedBefore, true, 'PlannerHubService 自身发出 reminders 变更事件驱动 UI 刷新')
+      assert.equal(changedEvents, toolChangedBefore, 'planner 写操作不重复发 hub-tools 广播')
+
+      // 日历：分类 CRUD、计时/全天/跨午夜默认结束时间、重复单次取消与整系列删除恢复
+      const cal2 = await call('hub_calendar_create', { name: '工作日历', color: '#ff0000' })
+      const ev1 = await call('hub_calendar_event_create', { title: '下午会', startDate: today, startTime: '15:00', calendarName: '工作日历' })
+      assert.equal(ev1.end_time, '16:00', '只给 startTime 时默认结束时间 +1 小时')
+      assert.equal(ev1.all_day, false)
+      assert.equal(ev1.calendar_id, cal2.id)
+      const evAllDay = await call('hub_calendar_event_create', { title: '交报告', startDate: today })
+      assert.equal(evAllDay.all_day, true, '未给时间默认全天日程')
+      const evCross = await call('hub_calendar_event_create', { title: '跨午夜', startDate: today, startTime: '23:30' })
+      assert.equal(evCross.end_time, '00:00')
+      assert.equal(evCross.end_date, tomorrow, '跨午夜日程结束日期自动顺延到次日')
+      await assert.rejects(call('hub_calendar_event_create', { title: '坏时间', startDate: today, startTime: '25:00' }), '非法 startTime 报错')
+      await assert.rejects(call('hub_calendar_event_create', { title: '无日期日程' }), '缺 startDate 报错')
+      const evKindRem = await call('hub_calendar_event_create', { title: '日历提醒条目', startDate: today, kind: 'reminder', startTime: '09:00' })
+      assert.equal(evKindRem.all_day, true)
+
+      const dayEvents = await call('hub_calendar_events', { startDate: today, endDate: today })
+      assert.ok(dayEvents.events.some(e => e.id === ev1.id && e.calendar_name === '工作日历'), '日历区间查询返回事件并带日历名')
+      assert.ok(dayEvents.calendars.some(c => c.id === cal2.id))
+      const qEvents = await call('hub_calendar_events', { startDate: today, endDate: today, query: '下午会' })
+      assert.equal(qEvents.total, 1)
+
+      const updEv = await call('hub_calendar_event_update', { id: ev1.id, startTime: '16:30', endTime: '17:30', location: '会议室A' })
+      assert.equal(updEv.start_time, '16:30')
+      assert.equal(updEv.end_time, '17:30')
+      assert.equal(updEv.location, '会议室A')
+
+      const standup = await call('hub_calendar_event_create', { title: '每日站会', startDate: today, startTime: '09:30', recurrenceType: 'daily' })
+      const delThis = await call('hub_calendar_event_delete', { id: standup.id, scope: 'this', occurrenceDate: today })
+      assert.equal(delThis.type, 'override')
+      const afterSkip = await call('hub_calendar_events', { startDate: today, endDate: today })
+      assert.ok(afterSkip.overrides.some(o => Number(o.event_id) === standup.id && Number(o.is_cancelled) === 1), '重复日程单次取消写入 is_cancelled override')
+      await call('hub_calendar_event_restore', { snapshot: delThis })
+
+      const delAll = await call('hub_calendar_event_delete', { id: standup.id })
+      assert.equal(delAll.type, 'all')
+      assert.equal((await call('hub_calendar_events', { query: '每日站会' })).total, 0)
+      const restoredEv = await call('hub_calendar_event_restore', { snapshot: delAll })
+      assert.equal(restoredEv.ok, true)
+      assert.ok((await call('hub_calendar_events', { query: '每日站会' })).events.some(e => e.id === standup.id), '整系列删除后可通过 snapshot 恢复')
+
+      const updCal = await call('hub_calendar_update', { id: cal2.id, name: '工作日历改' })
+      assert.equal(updCal.name, '工作日历改')
+      assert.equal(await call('hub_calendar_delete', { id: cal2.id }), true)
+      const evMoved = await call('hub_calendar_events', { query: '下午会' })
+      assert.equal(evMoved.total, 1, '删除日历分类后原日程移到其他分类保留')
+      assert.notEqual(evMoved.events[0].calendar_id, cal2.id)
+      assert.ok(plannerEvents.includes('calendar'), '日历写操作触发 calendar 实时事件')
+
+      // 任务看板
+      database.saveProject({ name: 'AI 测试项目' })
+      const projRow = plannerHub.getAllProjects().find(p => p.name === 'AI 测试项目')
+      assert.ok(projRow?.id > 0)
+      const t1 = await call('hub_task_create', { name: '整理文献', projectName: 'AI 测试项目', dueDate: today, priority: '高' })
+      assert.equal(t1.project_id, projRow.id)
+      assert.equal(t1.project_name, 'AI 测试项目')
+      assert.equal(t1.status, '待办')
+      assert.equal((await call('hub_task_list', { projectId: projRow.id, status: '待办' })).total, 1)
+      const t1Done = await call('hub_task_update', { id: t1.id, status: '已完成' })
+      assert.equal(t1Done.status, '已完成')
+      assert.equal((await call('hub_task_list', { status: '已完成' })).total >= 1, true)
+      await call('hub_task_delete', { id: t1.id })
+      assert.equal((await call('hub_task_list', { query: '整理文献' })).total, 0, '任务软删后列表不显示')
+      await call('hub_task_update', { id: t1.id, restore: true })
+      assert.equal((await call('hub_task_list', { query: '整理文献' })).total, 1, '任务恢复后可查到')
+      assert.ok(plannerEvents.includes('tasks'), '任务写操作触发 tasks 实时事件')
+
+      const ovAfter = await call('hub_overview')
+      assert.ok(ovAfter.planner && ovAfter.planner.today === today && typeof ovAfter.planner.openReminders === 'number', 'hub_overview 带提醒概况')
+    }
+
+    // Static wiring guards: main.js passes getPlannerHub + correct hubCtx guidance; GlobalHubRail screenshot right-click menu
+    {
+      const mainSrc = fs.readFileSync(path.resolve(__dirname, '../electron/main.js'), 'utf8')
+      assert.ok(mainSrc.includes('getPlannerHub: () => plannerHub'), 'main.js passes getPlannerHub to hub bridge handler')
+      assert.ok(mainSrc.includes('hub_reminder_*') && mainSrc.includes('hub_calendar_*'), 'hub AI context mentions hub_reminder_*/hub_calendar_* tools')
+      assert.ok(!mainSrc.includes('你可以通过 bongproject MCP 工具查询和管理项目、文献、资产、任务、提醒、日历与笔记'), 'hub AI context no longer misleads model to bongproject MCP for reminders/calendar')
+      const railSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/GlobalHubRail.vue'), 'utf8')
+      assert.ok(railSrc.includes('@contextmenu.prevent.stop="openShotMenu"'), 'GlobalHubRail screenshot button has contextmenu handler')
+      assert.ok(railSrc.includes('bp-shot-context-menu') && railSrc.includes('隐藏窗口截图') && railSrc.includes('hideMainWindow: true'), 'GlobalHubRail screenshot context menu offers hidden-window capture')
+      assert.ok(railSrc.includes('watch(() => route.fullPath, closeShotMenu)'), 'GlobalHubRail persistent rail closes shot menu on route change')
+    }
 
     // hub-tools MCP config only in hub workspace and preserves disabled flag
     const entry = { command: ['/usr/bin/true'], environment: { BONGPROJECT_USER_DATA: tmp, ELECTRON_RUN_AS_NODE: '1' } }

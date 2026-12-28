@@ -73,7 +73,7 @@ function normalizedContent(message) {
 }
 
 function bodyKeyOf(role, content, turn, step) {
-  if (role !== 'assistant' && role !== 'reasoning' && role !== 'tool' && role !== 'error') return ''
+  if (role !== 'assistant' && role !== 'reasoning' && role !== 'tool' && role !== 'error' && role !== 'compaction') return ''
   if (!content) return ''
   // 撤回后本地索引的 turnId 会和服务端 ordinal 错位，长内容改为按内容对齐，避免同一段话显示两遍
   if (content.length >= CONTENT_ANCHOR_MIN) return `${role}|${step}|${content}`
@@ -109,6 +109,13 @@ function userPillKey(message) {
 // 内容或 metadata 换了才重算。历史数组 / 实时克隆对象保持引用稳定时，整段去重几乎是纯查表。
 const messageInfoCache = new WeakMap()
 
+function stepIdOf(message) {
+  const direct = String(message?.metadata?.stepId || '').trim()
+  if (direct) return direct
+  const match = String(message?.metadata?.itemId || '').match(/^(.*):(?:text|reasoning|tool):/)
+  return match ? match[1] : ''
+}
+
 function messageInfo(message) {
   const cached = messageInfoCache.get(message)
   if (cached && cached.content === message?.content && cached.metadata === message?.metadata) return cached
@@ -123,7 +130,9 @@ function messageInfo(message) {
     normalized,
     blank: isBlankContent(message?.content),
     bodyKey: bodyKeyOf(role, normalized, turn, step),
-    userKey: role === 'user' ? userKeyOf(message, normalized) : ''
+    userKey: role === 'user' ? userKeyOf(message, normalized) : '',
+    itemId: role === 'user' ? '' : String(message?.metadata?.itemId || '').trim(),
+    stepId: stepIdOf(message)
   }
   messageInfoCache.set(message, info)
   return info
@@ -179,22 +188,24 @@ export function mergeChatMessages(history = [], live = []) {
   const rows = history || []
   const cached = historyKeyCache.get(rows)
   let keys = cached && cached.count === rows.length ? cached : null
+  const remember = (map, key, message) => {
+    if (!key) return
+    const at = Number(message?.created_at) || 0
+    const list = map.get(key)
+    if (list) list.push(at)
+    else map.set(key, [at])
+  }
   if (!keys) {
     const seenUsers = new Map()
     const seenBody = new Map()
-    const remember = (map, key, message) => {
-      if (!key) return
-      const at = Number(message?.created_at) || 0
-      const list = map.get(key)
-      if (list) list.push(at)
-      else map.set(key, [at])
-    }
+    const seenItemIds = new Set()
     for (const message of rows) {
       const info = messageInfo(message)
       if (info.role === 'user') remember(seenUsers, info.userKey, message)
       remember(seenBody, info.bodyKey, message)
+      if (info.itemId) seenItemIds.add(info.itemId)
     }
-    keys = { count: rows.length, seenUsers, seenBody }
+    keys = { count: rows.length, seenUsers, seenBody, seenItemIds }
     historyKeyCache.set(rows, keys)
   }
   const seen = (map, key, message) => {
@@ -204,18 +215,88 @@ export function mergeChatMessages(history = [], live = []) {
     if (!at || list.some(time => !time)) return true
     return list.some(time => Math.abs(at - time) < DUPLICATE_TIME_WINDOW)
   }
+  const seenItemIds = new Set(keys.seenItemIds)
+  const liveBody = new Map()
   const merged = []
   for (const message of live || []) {
     if (!message) continue
     const info = messageInfo(message)
-    if (info.bodyKey && seen(keys.seenBody, info.bodyKey, message)) continue
-    if (info.role !== 'user') { merged.push(message); continue }
-    if (!seen(keys.seenUsers, info.userKey, message)) merged.push(message)
+    if (info.role === 'user') {
+      if (!seen(keys.seenUsers, info.userKey, message)) merged.push(message)
+      continue
+    }
+    if (info.itemId && seenItemIds.has(info.itemId)) continue
+    if (info.bodyKey && (seen(keys.seenBody, info.bodyKey, message) || seen(liveBody, info.bodyKey, message))) {
+      if (info.itemId) seenItemIds.add(info.itemId)
+      continue
+    }
+    if (info.itemId) seenItemIds.add(info.itemId)
+    merged.push(message)
+    remember(liveBody, info.bodyKey, message)
   }
   return rows.length ? rows.concat(merged) : merged
 }
 
-export function buildChatTranscript(messages) {
+const PROCESS_GROUP_TYPES = new Set(['reasoning-group', 'activity'])
+
+// 回合结束后把同一回合内连续的思考/工具卡片折成一条「执行过程」摘要。
+// 头部作为普通 transcript 项放在最前，子项保留在原位置并带 foldKey（视图按 openGroups[foldKey] 控制显隐），
+// 因此 turnActions / Markdown 导出 / fileChanges / endTimeLabel 等遍历 transcript 的逻辑完全不受影响。
+function foldProcessRuns(items, busy) {
+  const lastUserIndex = busy ? items.findLastIndex(item => item.type === 'user') : -1
+  const out = []
+  let run = []
+  let runStartIndex = -1
+  let runTurnId = ''
+  const runTurnOf = item => String((item.items || [])[0]?.metadata?.turnId || '')
+
+  const flush = () => {
+    if (!run.length) return
+    const foldable = run.length >= 2 && !(busy && lastUserIndex >= 0 && runStartIndex > lastUserIndex)
+    if (!foldable) {
+      out.push(...run)
+      run = []
+      return
+    }
+    const key = `process-fold-${run[0].key}`
+    const counts = createActivityCounts()
+    let reasoningCount = 0
+    const flatItems = []
+    const hasTools = run.some(group => group.type === 'activity')
+    for (const group of run) {
+      for (const entry of group.items || []) {
+        flatItems.push(entry)
+        if (group.type === 'reasoning-group') reasoningCount += 1
+        else addActivity(counts, entry)
+      }
+    }
+    const parts = []
+    if (reasoningCount) parts.push(`思考 ${reasoningCount} 段`)
+    if (hasTools) parts.push(activitySummary(counts))
+    out.push({ type: 'process-fold', key, summary: parts.join(' · ') || '过程记录', items: flatItems })
+    for (const group of run) out.push({ ...group, foldKey: key })
+    run = []
+  }
+
+  items.forEach((item, index) => {
+    if (!PROCESS_GROUP_TYPES.has(item.type)) {
+      flush()
+      out.push(item)
+      return
+    }
+    const turnId = runTurnOf(item)
+    if (run.length && turnId !== runTurnId) flush()
+    if (!run.length) {
+      runStartIndex = index
+      runTurnId = turnId
+    }
+    run.push(item)
+  })
+  flush()
+  return out
+}
+
+export function buildChatTranscript(messages, options = {}) {
   const transcript = []
   const reasoningByTurn = new Map()
   const commentaryByTurn = new Map()
@@ -238,14 +319,16 @@ export function buildChatTranscript(messages) {
     }
     if (info.role === 'reasoning') {
       const turnId = String(message.metadata?.turnId || '')
-      const key = turnId || `reasoning-${message.seq}`
+      // 有 stepId（OpenCode 单条 assistant 消息）时按 LLM 步分组，插在它自己的文本/工具位置；
+      // 没有 stepId 的旧数据回退按 turnId 合并，保持原有行为。
+      const key = info.stepId || turnId || `seq:${message.seq}`
       const existing = reasoningByTurn.get(key)
       if (existing) {
         existing.items.push(message)
         existing.summary = `思考过程 · ${existing.items.length} 段`
         continue
       }
-      const group = { type: 'reasoning-group', key: `reasoning-${turnId || message.seq}`, items: [message], summary: '思考过程' }
+      const group = { type: 'reasoning-group', key: `reasoning-${info.stepId || turnId || message.seq}`, items: [message], summary: '思考过程' }
       reasoningByTurn.set(key, group)
       transcript.push(group)
       continue
@@ -267,7 +350,7 @@ export function buildChatTranscript(messages) {
     if (info.role === 'tool' || info.role === 'tool_result') {
       const turnId = String(message.metadata?.turnId || '')
       const step = Number(message.metadata?.step) || 0
-      const groupKey = turnId || `step:${step || message.seq}`
+      const groupKey = info.stepId || turnId || `step:${step || message.seq}`
       const createdAt = message.created_at || message.metadata?.createdAt || null
       const previous = activityByTurn.get(groupKey)
       if (previous) {
@@ -294,5 +377,6 @@ export function buildChatTranscript(messages) {
     transcript.push({ type: info.role, key: `${info.role}-${message.seq}`, message })
   }
   const last = transcript[transcript.length - 1]
-  return transcript.filter(item => item.type !== 'error' || item === last)
+  const visible = transcript.filter(item => item.type !== 'error' || item === last)
+  return foldProcessRuns(visible, Boolean(options?.busy))
 }

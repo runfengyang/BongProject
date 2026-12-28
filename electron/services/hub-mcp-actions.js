@@ -29,9 +29,219 @@ function updateSkillMarkdown(raw, { description, content }) {
   return `---\n${fm.trim()}\n---\n\n${body.replace(/^\n+/, '')}`
 }
 
+const pickField = (obj, ...keys) => {
+  for (const k of keys) if (obj?.[k] !== undefined) return obj[k]
+  return undefined
+}
+
+const localTodayKey = () => new Date().toLocaleDateString('sv-SE')
+
+function checkDateKey(value, field) {
+  if (value === undefined) return undefined
+  if (value === null || value === '') return ''
+  const s = String(value).trim().slice(0, 10)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new Error(`${field} 日期格式应为 YYYY-MM-DD`)
+  return s
+}
+
+function checkClockTime(value, field) {
+  if (value === undefined) return undefined
+  if (value === null || value === '') return ''
+  const s = String(value).trim()
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(s)) throw new Error(`${field} 时间格式应为 24 小时制 HH:mm`)
+  return s
+}
+
+function shiftKeyDays(dateKey, days) {
+  const ms = Date.parse(`${dateKey}T00:00:00Z`) + days * 86400000
+  return new Date(ms).toISOString().slice(0, 10)
+}
+
+function resolveNamedId(items, id, name, label) {
+  if (id !== undefined && id !== null && id !== '') return Number(id)
+  if (name !== undefined && name !== null && String(name).trim()) {
+    const needle = String(name).trim().toLowerCase()
+    const hit = items.find(i => String(i.name || '').toLowerCase() === needle)
+      || items.find(i => String(i.name || '').toLowerCase().includes(needle))
+    if (!hit) throw new Error(`${label}「${name}」不存在，可选：${items.map(i => i.name).join('、') || '（空）'}`)
+    return Number(hit.id)
+  }
+  return undefined
+}
+
+function hubIdsFrom(args = {}) {
+  const raw = args.ids !== undefined ? args.ids : (args.id !== undefined ? [args.id] : [])
+  const ids = (Array.isArray(raw) ? raw : [raw]).map(Number).filter(n => Number.isInteger(n) && n > 0)
+  if (!ids.length) throw new Error('缺少有效的 id 或 ids（正整数）')
+  return ids
+}
+
+const REMINDER_PRIORITIES = new Set(['无', '低', '中', '高'])
+function normalizeReminderPriority(value) {
+  if (value === undefined) return undefined
+  const raw = String(value).trim()
+  const alias = { none: '无', low: '低', medium: '中', high: '高' }[raw.toLowerCase()] || raw
+  if (!REMINDER_PRIORITIES.has(alias)) throw new Error('priority 只能是 无 / 低 / 中 / 高')
+  return alias
+}
+
+function reminderPatchFrom(args = {}) {
+  const patch = {}
+  const put = (k, v) => { if (v !== undefined) patch[k] = v }
+  if (args.title !== undefined) put('title', String(args.title).trim())
+  put('list_id', pickField(args, 'listId', 'list_id'))
+  put('section_id', pickField(args, 'sectionId', 'section_id'))
+  put('date', checkDateKey(args.date, 'date'))
+  put('due_time', checkClockTime(pickField(args, 'dueTime', 'due_time'), 'dueTime'))
+  put('remind_time', checkClockTime(pickField(args, 'remindTime', 'remind_time'), 'remindTime'))
+  put('priority', normalizeReminderPriority(args.priority))
+  put('notes', args.notes !== undefined ? String(args.notes) : undefined)
+  put('tags', args.tags !== undefined ? String(args.tags) : undefined)
+  put('url', args.url !== undefined ? String(args.url) : undefined)
+  const flagged = pickField(args, 'isFlagged', 'is_flagged')
+  if (flagged !== undefined) put('is_flagged', Boolean(flagged))
+  const completed = pickField(args, 'isCompleted', 'is_completed')
+  if (completed !== undefined) put('is_completed', Boolean(completed))
+  put('recurrence_type', pickField(args, 'recurrenceType', 'recurrence_type'))
+  put('recurrence_value', pickField(args, 'recurrenceValue', 'recurrence_value'))
+  put('recurrence_end_date', checkDateKey(pickField(args, 'recurrenceEndDate', 'recurrence_end_date'), 'recurrenceEndDate'))
+  put('project_id', pickField(args, 'projectId', 'project_id'))
+  return patch
+}
+
+function reminderView(r) {
+  return {
+    id: r.id,
+    title: r.title,
+    date: r.date || '',
+    due_time: r.due_time || '',
+    remind_time: r.remind_time || '',
+    is_completed: Boolean(r.is_completed),
+    priority: r.priority || '无',
+    is_flagged: Boolean(r.is_flagged),
+    list_id: r.list_id ?? null,
+    list_name: r.list_name || '',
+    section_id: r.section_id ?? null,
+    section_name: r.section_name || '',
+    tags: r.tags || '',
+    notes: r.notes || '',
+    url: r.url || '',
+    recurrence_type: r.recurrence_type || 'none',
+    recurrence_value: r.recurrence_value || '',
+    recurrence_end_date: r.recurrence_end_date || '',
+    project_id: r.project_id || 0
+  }
+}
+
+function attachReminderSubtasks(p, views) {
+  if (!views.length) return views
+  const map = new Map()
+  for (const s of p.getDailySubtasksByTaskIds(views.map(v => v.id))) {
+    const key = Number(s.daily_task_id)
+    if (!map.has(key)) map.set(key, [])
+    map.get(key).push({ id: s.id, reminder_id: key, title: s.title, is_completed: Boolean(s.is_completed) })
+  }
+  for (const v of views) v.subtasks = map.get(Number(v.id)) || []
+  return views
+}
+
+function eventPatchFrom(args = {}) {
+  const patch = {}
+  const put = (k, v) => { if (v !== undefined) patch[k] = v }
+  if (args.title !== undefined) put('title', String(args.title).trim())
+  put('kind', args.kind)
+  put('calendar_id', pickField(args, 'calendarId', 'calendar_id'))
+  put('start_date', checkDateKey(pickField(args, 'startDate', 'start_date'), 'startDate'))
+  put('end_date', checkDateKey(pickField(args, 'endDate', 'end_date'), 'endDate'))
+  put('start_time', checkClockTime(pickField(args, 'startTime', 'start_time'), 'startTime'))
+  put('end_time', checkClockTime(pickField(args, 'endTime', 'end_time'), 'endTime'))
+  const allDay = pickField(args, 'allDay', 'all_day')
+  if (allDay !== undefined) put('all_day', Boolean(allDay))
+  put('location', args.location !== undefined ? String(args.location) : undefined)
+  put('notes', args.notes !== undefined ? String(args.notes) : undefined)
+  put('recurrence_type', pickField(args, 'recurrenceType', 'recurrence_type'))
+  put('recurrence_value', pickField(args, 'recurrenceValue', 'recurrence_value'))
+  const recEnd = pickField(args, 'recurrenceEndDate', 'recurrence_end_date')
+  if (recEnd !== undefined) put('recurrence_end_date', checkDateKey(recEnd, 'recurrenceEndDate') || null)
+  return patch
+}
+
+function eventView(e, calMap) {
+  return {
+    id: e.id,
+    calendar_id: e.calendar_id,
+    calendar_name: calMap?.get(Number(e.calendar_id)) || '',
+    title: e.title,
+    kind: e.kind || 'event',
+    start_date: e.start_date,
+    end_date: e.end_date || e.start_date,
+    start_time: e.start_time || '',
+    end_time: e.end_time || '',
+    all_day: Boolean(e.all_day),
+    location: e.location || '',
+    notes: e.notes || '',
+    recurrence_type: e.recurrence_type || 'none',
+    recurrence_value: e.recurrence_value || '',
+    recurrence_end_date: e.recurrence_end_date || null,
+    project_id: e.project_id || 0
+  }
+}
+
+function taskPatchFrom(args = {}) {
+  const patch = {}
+  const put = (k, v) => { if (v !== undefined) patch[k] = v }
+  const name = pickField(args, 'name', 'title')
+  if (name !== undefined) put('name', String(name).trim())
+  put('project_id', pickField(args, 'projectId', 'project_id'))
+  put('status', args.status)
+  put('priority', args.priority)
+  put('due_date', checkDateKey(pickField(args, 'dueDate', 'due_date'), 'dueDate'))
+  const desc = pickField(args, 'description', 'notes')
+  if (desc !== undefined) put('description', String(desc))
+  put('tags', args.tags !== undefined ? String(args.tags) : undefined)
+  const est = pickField(args, 'estimatedMinutes', 'estimated_minutes')
+  if (est !== undefined) put('estimated_minutes', Number(est) || 0)
+  put('assignee', args.assignee !== undefined ? String(args.assignee) : undefined)
+  const completed = pickField(args, 'isCompleted', 'is_completed')
+  if (completed !== undefined) put('is_completed', Boolean(completed))
+  return patch
+}
+
+function taskView(t) {
+  return {
+    id: t.id,
+    project_id: t.project_id,
+    project_name: t.project_name || '',
+    name: t.name,
+    status: t.status,
+    priority: t.priority,
+    due_date: t.due_date || '',
+    description: t.description || '',
+    tags: t.tags || '',
+    assignee: t.assignee || '',
+    estimated_minutes: t.estimated_minutes || 0,
+    is_archived: Boolean(t.is_archived)
+  }
+}
+
+function reminderListPayloadFrom(args = {}) {
+  const out = {}
+  if (args.name !== undefined) out.name = String(args.name).trim()
+  if (args.color !== undefined) out.color = String(args.color)
+  if (args.icon !== undefined) out.icon = String(args.icon)
+  const iconType = pickField(args, 'iconType', 'icon_type')
+  if (iconType !== undefined) out.icon_type = iconType
+  if (args.kind !== undefined) out.kind = args.kind
+  const pinned = pickField(args, 'isPinned', 'is_pinned')
+  if (pinned !== undefined) out.is_pinned = Boolean(pinned)
+  const order = pickField(args, 'sortOrder', 'sort_order')
+  if (order !== undefined) out.sort_order = Number(order) || 0
+  return out
+}
+
 // 供主进程桥接调用：主页 AI 专属 MCP 的全部动作都映射到主进程里的实时服务。
 // 绝不读写 BongMaster 库；技能/插件/连接器/工具集改动都只作用于大总管 workspace / hub 目录。
-function createHubBridgeHandler({ getHubCapabilities, getLearning, emitChange = () => {} }) {
+function createHubBridgeHandler({ getHubCapabilities, getLearning, getPlannerHub, emitChange = () => {} }) {
   const svc = () => {
     const s = getHubCapabilities()
     if (!s) throw new Error('主页 AI 工具服务尚未就绪')
@@ -42,6 +252,11 @@ function createHubBridgeHandler({ getHubCapabilities, getLearning, emitChange = 
     if (!l) throw new Error('学习服务尚未就绪')
     return l
   }
+  const planner = () => {
+    const p = typeof getPlannerHub === 'function' ? getPlannerHub() : null
+    if (!p) throw new Error('主页提醒/日历服务尚未就绪')
+    return p
+  }
 
   const actions = {
     hub_overview: {
@@ -51,6 +266,20 @@ function createHubBridgeHandler({ getHubCapabilities, getLearning, emitChange = 
         const info = learning().info({ hub: true })
         const counts = h.libraryItems({ limit: 1 }).counts
         const profile = h.aiProfile()
+        let plannerSummary = null
+        try {
+          if (typeof getPlannerHub === 'function' && getPlannerHub()) {
+            const p = getPlannerHub()
+            const t = localTodayKey()
+            const rems = p.getReminders()
+            plannerSummary = {
+              today: t,
+              openReminders: rems.filter(r => !r.is_completed).length,
+              todayReminders: rems.filter(r => !r.is_completed && r.date === t).length,
+              openTasks: p.getAllTasks().filter(x => x.status !== '已完成' && !x.is_archived).length
+            }
+          }
+        } catch { plannerSummary = null }
         return {
           plugins: plugins.plugins,
           connectors: mcps.servers,
@@ -58,7 +287,8 @@ function createHubBridgeHandler({ getHubCapabilities, getLearning, emitChange = 
           skills: { learnedCount: info.learned?.length || 0, learned: (info.learned || []).map(s => ({ dir: s.dir, name: s.name, description: s.description })) },
           learningEnabled: info.enabled,
           libraryCounts: counts,
-          aiProfile: profile.stats
+          aiProfile: profile.stats,
+          planner: plannerSummary
         }
       }
     },
@@ -165,6 +395,255 @@ function createHubBridgeHandler({ getHubCapabilities, getLearning, emitChange = 
     hub_library_list: { run: async args => svc().libraryItems(args || {}) },
     hub_library_set_hidden: { write: true, domain: 'library', run: async ({ paths, hidden = true } = {}) => svc().librarySetHidden({ paths, hidden }) },
     hub_library_delete_file: { write: true, domain: 'library', run: async ({ path: filePath } = {}) => svc().libraryDeleteFile(filePath) },
+
+    // ---- 主页「提醒」「日历」「任务看板」：直接走 PlannerHubService（本地库，服务自身 emit 触发 hub:changed 刷新界面，勿重复 emitChange） ----
+    hub_reminder_list: { run: async (args = {}) => {
+      const p = planner()
+      const lists = p.getReminderLists()
+      const sections = p.getReminderSections().map(s => ({ id: s.id, list_id: s.list_id, name: s.name, sort_order: s.sort_order, is_collapsed: s.is_collapsed }))
+      if (args.id !== undefined && args.id !== null && args.id !== '') {
+        const r = p.getReminderByHubId(Number(args.id))
+        if (!r || r.deleted_at) throw new Error(`提醒不存在或已删除：${args.id}`)
+        return { today: localTodayKey(), lists, sections, total: 1, reminders: attachReminderSubtasks(p, [reminderView(r)]) }
+      }
+      const completed = args.completed || 'open'
+      const date = args.date ? checkDateKey(args.date, 'date') : ''
+      const from = args.from ? checkDateKey(args.from, 'from') : ''
+      const to = args.to ? checkDateKey(args.to, 'to') : ''
+      const needle = String(args.query || '').trim().toLowerCase()
+      let rows = p.getReminders().filter(r => {
+        if (completed === 'open' && r.is_completed) return false
+        if (completed === 'done' && !r.is_completed) return false
+        if (args.listId !== undefined && Number(r.list_id) !== Number(args.listId)) return false
+        if (args.sectionId !== undefined && Number(r.section_id) !== Number(args.sectionId)) return false
+        if (date && r.date !== date) return false
+        if ((from || to) && !r.date) return false
+        if (from && r.date < from) return false
+        if (to && r.date > to) return false
+        if (needle && !`${r.title} ${r.notes} ${r.tags}`.toLowerCase().includes(needle)) return false
+        return true
+      })
+      if (date || from || to) {
+        rows = [...rows].sort((a, b) => String(a.date || '9999').localeCompare(String(b.date || '9999')) || String(a.due_time || '99:99').localeCompare(String(b.due_time || '99:99')))
+      }
+      const limit = Math.min(1000, Math.max(1, Number(args.limit) || 200))
+      const total = rows.length
+      rows = rows.slice(0, limit)
+      return { today: localTodayKey(), lists, sections, total, reminders: attachReminderSubtasks(p, rows.map(reminderView)) }
+    } },
+    hub_reminder_create: { run: async (args = {}) => {
+      const p = planner()
+      const data = reminderPatchFrom(args)
+      if (!data.title) throw new Error('提醒标题 title 不能为空')
+      if (args.date === undefined) data.date = localTodayKey()
+      const listId = resolveNamedId(p.getReminderLists(), data.list_id, args.listName ?? args.list_name, '提醒列表')
+      if (listId !== undefined) data.list_id = listId
+      const created = p.createReminder(data)
+      return attachReminderSubtasks(p, [reminderView(created)])[0]
+    } },
+    hub_reminder_update: { run: async (args = {}) => {
+      const p = planner()
+      const id = Number(args.id)
+      if (!Number.isInteger(id) || id <= 0) throw new Error('缺少有效的提醒 id')
+      const patch = reminderPatchFrom(args)
+      if (args.listName !== undefined || args.list_name !== undefined) {
+        patch.list_id = resolveNamedId(p.getReminderLists(), undefined, args.listName ?? args.list_name, '提醒列表')
+      }
+      if (!Object.keys(patch).length) {
+        const cur = p.getReminderByHubId(id)
+        if (!cur || cur.deleted_at) throw new Error(`提醒不存在：${id}`)
+        return attachReminderSubtasks(p, [reminderView(cur)])[0]
+      }
+      const updated = p.updateReminder(id, patch)
+      if (!updated) throw new Error(`提醒不存在：${id}`)
+      return attachReminderSubtasks(p, [reminderView(updated)])[0]
+    } },
+    hub_reminder_complete: { run: async (args = {}) => {
+      const p = planner()
+      const id = Number(args.id)
+      if (!Number.isInteger(id) || id <= 0) throw new Error('缺少有效的提醒 id')
+      const res = p.toggleReminderComplete(id, args.completed !== undefined ? Boolean(args.completed) : true)
+      if (!res) throw new Error(`提醒不存在：${id}`)
+      return { reminder: reminderView(res.reminder), next: res.next ? reminderView(res.next) : null }
+    } },
+    hub_reminder_delete: { run: async (args = {}) => {
+      const p = planner()
+      const ids = hubIdsFrom(args)
+      for (const id of ids) p.deleteReminder(id)
+      return { ok: true, deletedIds: ids }
+    } },
+    hub_reminder_restore: { run: async (args = {}) => {
+      const p = planner()
+      return p.restoreReminders(hubIdsFrom(args))
+    } },
+    hub_reminder_list_create: { run: async (args = {}) => planner().createReminderList(reminderListPayloadFrom(args)) },
+    hub_reminder_list_update: { run: async (args = {}) => {
+      const updated = planner().updateReminderList(Number(args.id), reminderListPayloadFrom(args))
+      if (!updated) throw new Error(`提醒列表不存在：${args.id}`)
+      return updated
+    } },
+    hub_reminder_list_delete: { run: async (args = {}) => planner().deleteReminderList(Number(args.id)) },
+    hub_reminder_section_save: { run: async (args = {}) => {
+      const p = planner()
+      if (args.id !== undefined && args.id !== null && args.id !== '') {
+        const patch = {}
+        if (args.name !== undefined) patch.name = String(args.name).trim()
+        if (args.isCollapsed !== undefined || args.is_collapsed !== undefined) patch.is_collapsed = Boolean(pickField(args, 'isCollapsed', 'is_collapsed')) ? 1 : 0
+        const updated = p.updateReminderSection(Number(args.id), patch)
+        if (!updated) throw new Error(`提醒分组不存在：${args.id}`)
+        return updated
+      }
+      const listId = resolveNamedId(p.getReminderLists(), args.listId ?? args.list_id, args.listName ?? args.list_name, '提醒列表')
+      if (!listId) throw new Error('新建提醒分组需要 listId 或 listName')
+      return p.createReminderSection(listId, { name: String(args.name || '分组').trim() || '分组' })
+    } },
+    hub_reminder_section_delete: { run: async (args = {}) => planner().deleteReminderSection(Number(args.id)) },
+    hub_reminder_subtask_save: { run: async (args = {}) => {
+      const p = planner()
+      if (args.id !== undefined && args.id !== null && args.id !== '') {
+        const patch = {}
+        if (args.title !== undefined) patch.title = String(args.title).trim()
+        const completed = pickField(args, 'isCompleted', 'is_completed')
+        if (completed !== undefined) patch.is_completed = completed ? 1 : 0
+        const updated = p.updateDailySubtask(Number(args.id), patch)
+        if (!updated) throw new Error(`子任务不存在：${args.id}`)
+        return updated
+      }
+      const reminderId = Number(args.reminderId ?? args.reminder_id)
+      if (!Number.isInteger(reminderId) || reminderId <= 0) throw new Error('新建子任务需要所属提醒的 reminderId')
+      return p.createDailySubtask(reminderId, { title: String(args.title || '').trim(), is_completed: pickField(args, 'isCompleted', 'is_completed') ? 1 : 0 })
+    } },
+    hub_reminder_subtask_delete: { run: async (args = {}) => planner().deleteDailySubtask(Number(args.id)) },
+
+    hub_calendar_events: { run: async (args = {}) => {
+      const p = planner()
+      const today = localTodayKey()
+      const startDate = checkDateKey(pickField(args, 'startDate', 'start_date', 'from'), 'startDate') || today
+      const endDate = checkDateKey(pickField(args, 'endDate', 'end_date', 'to'), 'endDate') || shiftKeyDays(startDate, 13)
+      const data = p.getCalendarData(startDate, endDate)
+      const calMap = new Map((data.calendars || []).map(c => [Number(c.id), c.name || '']))
+      const calendarId = pickField(args, 'calendarId', 'calendar_id')
+      const needle = String(args.query || '').trim().toLowerCase()
+      const events = (data.events || []).filter(e => {
+        if (calendarId !== undefined && Number(e.calendar_id) !== Number(calendarId)) return false
+        if (args.kind && e.kind !== args.kind) return false
+        if (needle && !`${e.title} ${e.notes} ${e.location}`.toLowerCase().includes(needle)) return false
+        return true
+      }).map(e => eventView(e, calMap))
+      const overrides = (data.overrides || []).filter(o => !o.occurrence_date || (o.occurrence_date >= startDate && o.occurrence_date <= endDate))
+      return { today, startDate, endDate, calendars: data.calendars || [], total: events.length, events, overrides }
+    } },
+    hub_calendar_event_create: { run: async (args = {}) => {
+      const p = planner()
+      const data = eventPatchFrom(args)
+      if (!data.title) throw new Error('日程标题 title 不能为空')
+      if (!data.start_date) throw new Error('开始日期 startDate 必填（YYYY-MM-DD）')
+      data.end_date = data.end_date || data.start_date
+      const calId = resolveNamedId(p.calendarList(), data.calendar_id, args.calendarName ?? args.calendar_name, '日历分类')
+      if (calId !== undefined) data.calendar_id = calId
+      if (data.all_day === undefined) data.all_day = data.kind === 'reminder' ? true : !data.start_time
+      if (data.all_day !== true && data.start_time && !data.end_time) {
+        const [h, m] = data.start_time.split(':').map(Number)
+        const total = h * 60 + m + 60
+        if (total < 1440) data.end_time = `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
+        else {
+          data.end_time = '00:00'
+          data.end_date = shiftKeyDays(data.end_date || data.start_date, 1)
+        }
+      }
+      return eventView(p.createCalendarEvent(data))
+    } },
+    hub_calendar_event_update: { run: async (args = {}) => {
+      const p = planner()
+      const id = Number(args.id)
+      if (!Number.isInteger(id) || id <= 0) throw new Error('缺少有效的日程 id')
+      const data = eventPatchFrom(args)
+      if (args.calendarName !== undefined || args.calendar_name !== undefined) {
+        data.calendar_id = resolveNamedId(p.calendarList(), undefined, args.calendarName ?? args.calendar_name, '日历分类')
+      }
+      if ((data.start_time || data.end_time) && data.all_day === undefined) data.all_day = false
+      const updated = p.updateCalendarEvent(id, data, {
+        scope: args.scope || 'all',
+        occurrenceDate: args.occurrenceDate ?? args.occurrence_date
+      })
+      const calMap = new Map(p.calendarList().map(c => [Number(c.id), c.name || '']))
+      return updated && updated.id !== undefined && updated.start_date !== undefined ? eventView(updated, calMap) : updated
+    } },
+    hub_calendar_event_delete: { run: async (args = {}) => {
+      const p = planner()
+      const id = Number(args.id)
+      if (!Number.isInteger(id) || id <= 0) throw new Error('缺少有效的日程 id')
+      return p.deleteCalendarEvent(id, { scope: args.scope || 'all', occurrenceDate: args.occurrenceDate ?? args.occurrence_date })
+    } },
+    hub_calendar_event_restore: { run: async (args = {}) => {
+      const snapshot = args.snapshot && typeof args.snapshot === 'object' ? args.snapshot : null
+      if (!snapshot) throw new Error('需要 hub_calendar_event_delete 返回的 snapshot 对象')
+      return { ok: Boolean(planner().restoreCalendarEvents(snapshot)) }
+    } },
+    hub_calendar_create: { run: async (args = {}) => planner().createCalendar({
+      name: String(args.name || '').trim(),
+      color: args.color || '#3b82f6',
+      ...(args.isVisible !== undefined || args.is_visible !== undefined ? { is_visible: Boolean(pickField(args, 'isVisible', 'is_visible')) } : {})
+    }) },
+    hub_calendar_update: { run: async (args = {}) => {
+      const data = {}
+      if (args.name !== undefined) data.name = String(args.name).trim()
+      if (args.color !== undefined) data.color = String(args.color)
+      if (args.isVisible !== undefined || args.is_visible !== undefined) data.is_visible = Boolean(pickField(args, 'isVisible', 'is_visible')) ? 1 : 0
+      const updated = planner().updateCalendar(Number(args.id), data)
+      if (!updated) throw new Error(`日历分类不存在：${args.id}`)
+      return updated
+    } },
+    hub_calendar_delete: { run: async (args = {}) => planner().deleteCalendar(Number(args.id)) },
+
+    hub_task_list: { run: async (args = {}) => {
+      const p = planner()
+      const needle = String(args.query || '').trim().toLowerCase()
+      const status = args.status || 'all'
+      let rows = p.getAllTasks().filter(t => {
+        if (!args.includeArchived && t.is_archived) return false
+        if (status !== 'all' && t.status !== status) return false
+        if (args.projectId !== undefined && Number(t.project_id) !== Number(args.projectId)) return false
+        if (needle && !`${t.name} ${t.description} ${t.tags} ${t.project_name}`.toLowerCase().includes(needle)) return false
+        return true
+      })
+      const limit = Math.min(1000, Math.max(1, Number(args.limit) || 200))
+      const total = rows.length
+      rows = rows.slice(0, limit).map(taskView)
+      return { total, tasks: rows }
+    } },
+    hub_task_create: { run: async (args = {}) => {
+      const p = planner()
+      const data = taskPatchFrom(args)
+      if (!data.name) throw new Error('任务名称 name 不能为空')
+      const pid = resolveNamedId(p.getAllProjects(), data.project_id, args.projectName ?? args.project_name, '项目')
+      data.project_id = pid || 0
+      return taskView(p.createTask(data))
+    } },
+    hub_task_update: { run: async (args = {}) => {
+      const p = planner()
+      if (args.restore) return p.restoreEntities('tasks', hubIdsFrom(args))
+      const id = Number(args.id)
+      if (!Number.isInteger(id) || id <= 0) throw new Error('缺少有效的任务 id')
+      const data = taskPatchFrom(args)
+      if (args.projectName !== undefined || args.project_name !== undefined) {
+        data.project_id = resolveNamedId(p.getAllProjects(), undefined, args.projectName ?? args.project_name, '项目')
+      }
+      if (!Object.keys(data).length) {
+        const cur = p.getAllTasks().find(t => Number(t.id) === id)
+        if (!cur) throw new Error(`任务不存在：${id}`)
+        return taskView(cur)
+      }
+      const updated = p.updateTask(id, data)
+      if (!updated) throw new Error(`任务不存在：${id}`)
+      return taskView(updated)
+    } },
+    hub_task_delete: { run: async (args = {}) => {
+      const p = planner()
+      const ids = hubIdsFrom(args)
+      for (const id of ids) p.deleteTask(id)
+      return { ok: true, deletedIds: ids }
+    } },
 
     hub_ai_profile: { run: async () => svc().aiProfile() }
   }

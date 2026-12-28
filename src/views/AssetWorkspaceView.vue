@@ -2322,10 +2322,10 @@ const contextMenuItems = computed(() => {
       { caption: `已选 ${count} 项` },
       item('copy-many', '复制', 'copy', { shortcut: '⌘C' }),
       item('cut-many', '剪切', 'cut', { shortcut: '⌘X' }),
-      item('copy-path-many', '复制路径', 'copy'),
+      item('trash-many', `移到废纸篓（${count} 项）`, 'trash', { danger: true, shortcut: '⌘⌫' }),
       item('share-many', '共享…', 'share'),
       separator,
-      item('trash-many', `移到废纸篓（${count} 项）`, 'trash', { danger: true, shortcut: '⌘⌫' })
+      item('copy-path-many', '复制路径', 'copy')
     ]
   }
   if (target.type === 'folder') {
@@ -2338,7 +2338,7 @@ const contextMenuItems = computed(() => {
       item('folder-size', '计算文件夹大小', 'details'),
       item('paste', '粘贴到此文件夹', 'paste', { disabled: !pasteTargetAvailable(target) }),
       item('reveal-target', '在 Finder 中显示', 'pin'),
-      item('copy-path', '复制路径', 'copy'),
+      item('trash', '移到废纸篓', 'trash', { disabled: !mutable, shortcut: '⌘⌫', danger: true }),
       item('share', '共享…', 'share', { disabled: !entry?.available }),
       ...(contextHasOnline ? [item('pull-local', '下载此文件夹到本地', 'download')] : []),
       separator,
@@ -2346,7 +2346,7 @@ const contextMenuItems = computed(() => {
       item('cut', '剪切', 'cut', { disabled: !mutable, shortcut: '⌘X' }),
       item('rename', '重命名', 'rename', { disabled: !mutable, shortcut: 'F2' }),
       item('compress', '压缩为 ZIP', 'archive', { disabled: !mutable }),
-      item('trash', '移到废纸篓', 'trash', { disabled: !mutable, shortcut: '⌘⌫', danger: true })
+      item('copy-path', '复制路径', 'copy')
     ]
   }
   if (target.type === 'file') {
@@ -2358,7 +2358,7 @@ const contextMenuItems = computed(() => {
     item('quick-preview', '快速预览', 'eye', { disabled: !entry?.available, shortcut: 'Space' }),
     item('file-details', '文件详情', 'details'),
     item('reveal-target', '在 Finder 中显示', 'pin'),
-    item('copy-path', '复制路径', 'copy'),
+    item('trash', '移到废纸篓', 'trash', { disabled: !mutable, shortcut: '⌘⌫', danger: true }),
     item('share', '共享…', 'share', { disabled: !entry?.available }),
     ...(target.file.state === 'online' ? [item('pull-local', '下载到本地', 'download')] : []),
     separator,
@@ -2366,7 +2366,7 @@ const contextMenuItems = computed(() => {
     item('cut', '剪切', 'cut', { disabled: !mutable, shortcut: '⌘X' }),
     item('rename', '重命名', 'rename', { disabled: !mutable, shortcut: 'F2' }),
     item('compress', '压缩为 ZIP', 'archive', { disabled: !mutable }),
-    item('trash', '移到废纸篓', 'trash', { disabled: !mutable, shortcut: '⌘⌫', danger: true })
+    item('copy-path', '复制路径', 'copy')
   ]
   }
   return []

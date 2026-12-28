@@ -624,13 +624,13 @@ async function syncOpenCodeSessionNow(id) {
     try {
       const delta = await opencodeKernel.getSessionDelta(id, checkpoint)
       if (delta && !delta.full && delta.session) {
-        chatService.upsertOpenCodeSession(delta.session, delta.messages || [], delta.usage || [], { append: true, syncMeta: delta.syncMeta })
+        chatService.upsertOpenCodeSession(delta.session, delta.messages || [], delta.usage || [], { append: true, syncMeta: delta.syncMeta, compactionCandidates: delta.compactionCandidates || [] })
         return { incremental: true, messages: (delta.messages || []).length }
       }
     } catch { /* 断点不可用时回退全量同步 */ }
   }
   const data = await opencodeKernel.getSessionSync(id)
-  chatService.upsertOpenCodeSession(data.session, data.messages || [], data.usage || [], { syncMeta: data.syncMeta || null })
+  chatService.upsertOpenCodeSession(data.session, data.messages || [], data.usage || [], { syncMeta: data.syncMeta || null, compactionCandidates: data.compactionCandidates || [] })
   return { incremental: false, messages: (data.messages || []).length }
 }
 
@@ -784,6 +784,23 @@ function projectSessionContext(projectId, cwd) {
     `这是 BongProject 项目「${project?.name || id}」中的对话。该项目共挂载了 ${seen.size} 个本地目录：`,
     ...rows,
     '这些目录都属于同一个项目；如需读取或操作当前工作目录以外的目录，请直接使用上面对应的绝对路径。'
+  ].join('\n')
+}
+
+function hubContextInstructionText() {
+  const projects = database.db.prepare('SELECT id, name, status, focus FROM projects ORDER BY focus DESC, updated_at DESC LIMIT 60').all()
+  const sources = database.db.prepare("SELECT project_id, path FROM sources WHERE kind = 'directory'").all()
+  const projectRows = projects.map(p => {
+    const dirs = sources.filter(s => s.project_id === p.id).map(s => s.path).slice(0, 4)
+    return `- #${p.id} ${p.name}（${p.status}${p.focus === 1 ? '，焦点' : ''}）${dirs.length ? `：${dirs.join('、')}` : ''}`
+  })
+  return [
+    '你是 BongProject 主页的「AI 大总管」，负责跨项目协调、任务与日程统筹、文献与资料整理以及通用研究与自动化工作。',
+    '你的技能集独立于各个项目内部的 skill，并与「学习」功能打通（长期记忆与已沉淀的学习技能对你生效）。',
+    '主页「提醒」页（提醒事项）、「日历」页（日程）和「任务看板」页的数据与增删改，必须使用 hub-tools MCP 的 hub_reminder_*、hub_calendar_*、hub_task_* 工具（工具不直接可见时，在 Code Mode 里 search 命名空间 "hub-tools" 或关键词 reminder / calendar / task，再用 execute 调用）。bongproject MCP 没有提醒、日历或任务工具，不要去 bongproject 里搜这些功能。',
+    'bongproject MCP 用于项目、文献、资产/文件、项目便签（note_*，需 projectId）、投稿、PDF、LaTeX 和会话检索；涉及具体项目文件时，使用下方对应的项目目录绝对路径。',
+    '当前 BongProject 项目一览：',
+    ...projectRows
   ].join('\n')
 }
 
@@ -2221,20 +2238,7 @@ function setupHandlers() {
     const session = await kernel.createSession(input)
     if (kernel === opencodeKernel && session?.id) {
       if (input?.hub) {
-        const projects = database.db.prepare('SELECT id, name, status, focus FROM projects ORDER BY focus DESC, updated_at DESC LIMIT 60').all()
-        const sources = database.db.prepare("SELECT project_id, path FROM sources WHERE kind = 'directory'").all()
-        const projectRows = projects.map(p => {
-          const dirs = sources.filter(s => s.project_id === p.id).map(s => s.path).slice(0, 4)
-          return `- #${p.id} ${p.name}（${p.status}${p.focus === 1 ? '，焦点' : ''}）${dirs.length ? `：${dirs.join('、')}` : ''}`
-        })
-        const hubCtx = [
-          '你是 BongProject 主页的「AI 大总管」，负责跨项目协调、任务与日程统筹、文献与资料整理以及通用研究与自动化工作。',
-          '你的技能集独立于各个项目内部的 skill，并与「学习」功能打通（长期记忆与已沉淀的学习技能对你生效）。',
-          '你可以通过 bongproject MCP 工具查询和管理项目、文献、资产、任务、提醒、日历与笔记；涉及具体项目文件时，使用下方对应的项目目录绝对路径。',
-          '当前 BongProject 项目一览：',
-          ...projectRows
-        ].join('\n')
-        await opencodeKernel.setInstructionEntry(session.id, 'bongproject-hub-context', hubCtx).catch(() => {})
+        await opencodeKernel.setInstructionEntry(session.id, 'bongproject-hub-context', hubContextInstructionText()).catch(() => {})
       } else {
         const context = projectSessionContext(input?.projectId, session.cwd || input?.cwd)
         if (context) await opencodeKernel.setInstructionEntry(session.id, 'bongproject-project-context', context).catch(() => {})
@@ -3046,6 +3050,18 @@ if (!app.requestSingleInstanceLock()) {
       Promise.resolve(opencodeKernel?.reapplyProjectSkillPermissions?.())
         .catch(error => console.warn('[project-skills] 项目专属技能权限同步跳过：', error?.message || error))
     }, 16000).unref()
+    // 已有主页会话同步最新 bongproject-hub-context（修正提醒/日历工具指引，只写指令条目不触发回合）。
+    setTimeout(() => {
+      Promise.resolve().then(async () => {
+        if (!opencodeKernel || !database?.db) return
+        await opencodeKernel.ensureStarted()
+        const rows = database.db.prepare("SELECT source_session_id FROM chat_sessions WHERE COALESCE(is_hub, 0) = 1 AND source = 'opencode' LIMIT 200").all()
+        const text = hubContextInstructionText()
+        for (const row of rows) {
+          if (row?.source_session_id) await opencodeKernel.setInstructionEntry(row.source_session_id, 'bongproject-hub-context', text).catch(() => {})
+        }
+      }).catch(() => {})
+    }, 12000).unref()
     codexImportService = new CodexImportService({
       chatService,
       kernel: opencodeKernel,
@@ -3153,6 +3169,7 @@ if (!app.requestSingleInstanceLock()) {
       hubBridge = await listenForHubBridge(app.getPath('userData'), createHubBridgeHandler({
         getHubCapabilities: () => hubCapabilities,
         getLearning: () => learningService,
+        getPlannerHub: () => plannerHub,
         emitChange: domain => {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hub:changed', { scope: 'hub-tools', domain })
         }

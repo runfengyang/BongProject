@@ -106,10 +106,13 @@ function resetSideWidth() {
 }
 
 const messages = computed(() => store.sideMessages || [])
-const transcript = computed(() => buildChatTranscript(messages.value))
+const transcript = computed(() => buildChatTranscript(messages.value, { busy: busy.value }))
 const openGroups = reactive({})
 function isGroupOpen(item) {
   return Boolean(item && openGroups[item.key])
+}
+function isFoldItemOpen(item) {
+  return !item?.foldKey || Boolean(openGroups[item.foldKey])
 }
 function onGroupToggle(item, event) {
   if (!item) return
@@ -301,9 +304,12 @@ function activityIcon(summary) {
 function compactSummary(message) {
   const before = Number(message.metadata?.tokensBefore) || 0
   const after = Number(message.metadata?.tokensAfter) || 0
-  if (!before || !after) return ''
+  if (!after) return ''
   const format = value => value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(value)
-  return `${format(before)} → ${format(after)} tokens · -${format(Math.max(0, before - after))}`
+  if (message.metadata?.tokensAfterReal) {
+    return before ? `${format(before)} → ${format(after)} tokens · -${format(Math.max(0, before - after))}` : `压缩后 ${format(after)} tokens`
+  }
+  return before ? `压缩前 ${format(before)} · 摘要 ${format(after)} tokens` : `摘要 ${format(after)} tokens`
 }
 
 function toggleRail() {
@@ -977,7 +983,15 @@ onBeforeUnmount(() => {
               <p v-for="part in item.items" :key="part.seq" class="bp-side-row-part">{{ part.content }}</p>
             </div>
           </details>
-          <details v-else-if="item.type === 'reasoning-group'" class="bp-side-row" @toggle="onGroupToggle(item, $event)">
+          <details v-else-if="item.type === 'process-fold'" class="bp-side-row bp-side-process-fold" @toggle="onGroupToggle(item, $event)">
+            <summary>
+              <span class="bp-side-row-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 8 4.5-8 4.5-8-4.5L12 3Z"/><path d="m4 12 8 4.5 8-4.5"/><path d="m4 16.5 8 4.5 8-4.5"/></svg></span>
+              <span class="bp-side-row-main">{{ item.summary }}</span>
+              <span v-if="groupDuration(item)" class="bp-side-row-time">{{ groupDuration(item) }}</span>
+              <svg class="bp-side-row-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m9 6 6 6-6 6"/></svg>
+            </summary>
+          </details>
+          <details v-else-if="item.type === 'reasoning-group' && isFoldItemOpen(item)" class="bp-side-row" @toggle="onGroupToggle(item, $event)">
             <summary>
               <span class="bp-side-row-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9.5 18h5"/><path d="M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.5.4.9 1 .9 1.6V17h5.4v-1.6c0-.6.4-1.2.9-1.6A6 6 0 0 0 12 3Z"/></svg></span>
               <span class="bp-side-row-main">{{ item.summary }}</span>
@@ -1005,7 +1019,7 @@ onBeforeUnmount(() => {
               <p>{{ item.message.content }}<span v-if="item.message.metadata?.code"> · {{ item.message.metadata.code }}</span></p>
             </div>
           </div>
-          <details v-else-if="item.type === 'activity'" class="bp-side-row" :class="{ 'is-running': activityRunning(item) }" @toggle="onGroupToggle(item, $event)">
+          <details v-else-if="item.type === 'activity' && isFoldItemOpen(item)" class="bp-side-row" :class="{ 'is-running': activityRunning(item) }" @toggle="onGroupToggle(item, $event)">
             <summary>
               <span class="bp-side-row-icon" aria-hidden="true">
                 <svg v-if="activityIcon(item.summary) === 'bash'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>
@@ -1056,7 +1070,7 @@ onBeforeUnmount(() => {
               </details>
             </div>
           </details>
-          <details v-if="sideFileChanges.get(item.key)" class="bp-side-filechanges">
+          <details v-if="sideFileChanges.get(item.key) && isFoldItemOpen(item)" class="bp-side-filechanges">
             <summary class="bp-side-filechanges-head">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13.5 6.5 4 4"/></svg>
               <span>{{ sideFileChanges.get(item.key).changes.length }} 个文件已修改</span>

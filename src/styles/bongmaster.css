@@ -259,6 +259,13 @@ html[data-theme='mono'] {
   --bm-navbar-position: center 42%;
 }
 
+html[data-theme='mono'] .rm-list-badge,
+html[data-theme='mono'] .habit-row-icon,
+html[data-theme='mono'] .habit-big-icon { filter: saturate(.22) !important; }
+html[data-theme='mono'] .work-habit-icon,
+html[data-theme='mono'] .rm-smart-tile,
+html[data-theme='mono'] .rm-smart-tile:hover { filter: saturate(.2) !important; }
+
 /* ============================================
    Global Styles
    ============================================ */

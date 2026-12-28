@@ -529,7 +529,7 @@ async function openFly(entry, sourceEl) {
   flySourceEl = sourceEl || null
   flySourceId = entry.id
   const src = sourceEl?.getBoundingClientRect?.()
-  const from = src && src.width ? src : { left: innerWidth / 2 - 88, top: innerHeight / 2 - 98, width: 176, height: 197 }
+  const from = src && src.width ? src : { left: innerWidth / 2 - 88, top: innerHeight / 2 - 98, width: 176, height: 226.55 }
   flyAnim.value = false
   Object.assign(flyStyle, { display: 'flex', left: `${from.left}px`, top: `${from.top}px`, width: `${from.width}px`, height: `${from.height}px`, borderRadius: '13px' })
   await nextTick()
@@ -992,7 +992,7 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
 .bp-submission-card .car-stage:active { cursor: grabbing; }
 .bp-submission-card .car-stage:focus-visible { outline: 2px solid #2231dd; outline-offset: 2px; border-radius: 14px; }
 .bp-submission-card .car-track { position: absolute; inset: 0; }
-.bp-submission-card .car-slot { position: absolute; left: 50%; top: 47%; width: 176px; height: 197px; will-change: transform; }
+.bp-submission-card .car-slot { position: absolute; left: 50%; top: 50%; width: 176px; height: 226.55px; will-change: transform; }
 .bp-submission-card .car-float { width: 100%; height: 100%; animation: subsCardFloat var(--dur, 6s) ease-in-out var(--delay, 0s) infinite alternate; animation-play-state: var(--play, running); }
 .bp-submission-card .car-stage:active .car-float { animation-play-state: paused; }
 @keyframes subsCardFloat { from { transform: translateY(-3px); } to { transform: translateY(5px); } }
@@ -1083,7 +1083,7 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
 }
 
 .bp-spine-scope .sp-card{ --jc:#545e68;--jc-soft:rgba(84,94,104,.1);
-  display:flex;width:176px;height:197px;overflow:hidden;
+  display:flex;width:176px;height:226.55px;overflow:hidden;
   border:1px solid color-mix(in srgb,var(--jc) 26%,rgba(23,24,26,.14));
   border-radius:13px;background:var(--paper);
   box-shadow:0 1px 2px rgba(23,24,26,.05),0 12px 24px -16px rgba(23,24,26,.28);
@@ -1092,15 +1092,16 @@ watch(() => flipped.value, v => { if (v) listStatus.value = statusFilter.value }
   transition:border-color .18s ease; }
 .bp-spine-scope .sp-card:hover{ border-color:color-mix(in srgb,var(--jc) 62%,transparent) }
 .bp-spine-scope .sp-paper{ display:flex;flex-direction:column;flex:1;min-width:0;padding:9px 10px 8px 10px;background:linear-gradient(180deg,#fffefa 0%,#fbfaf5 100%) }
-.bp-spine-scope .sp-top{ display:flex;align-items:center;justify-content:space-between;gap:4px;min-height:18px }
+.bp-spine-scope .sp-top{ display:flex;align-items:center;justify-content:space-between;gap:4px;min-height:24px }
 .bp-spine-scope .sp-abs{ font:500 .58rem/1 var(--mono);color:var(--ink-5);white-space:nowrap }
 .bp-spine-scope .sp-abs b{ color:#946715;font-weight:700;letter-spacing:.3px;margin-left:2px }
-.bp-spine-scope .sp-stamp{ display:inline-flex;align-items:center;height:18px;padding:0 5px;border:1px solid currentColor;border-radius:4px;font-size:.61rem;line-height:1;font-weight:650;white-space:nowrap }
-.bp-spine-scope .sp-stamp.is-review{ background:rgba(138,106,37,.08);color:#7a5e20 }
-.bp-spine-scope .sp-stamp.is-admin{ background:rgba(63,79,196,.08);color:#3a48b0 }
-.bp-spine-scope .sp-stamp.is-revise{ background:rgba(63,79,196,.08);color:#3a48b0 }
-.bp-spine-scope .sp-stamp.is-accepted{ background:rgba(21,128,61,.09);color:#12763a }
-.bp-spine-scope .sp-stamp.is-rejected{ background:rgba(184,67,28,.09);color:#a83d19 }
+.bp-spine-scope .sp-stamp{ --st-c:#2b5cb8;display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border:1px solid color-mix(in srgb,var(--st-c) 28%,transparent);border-radius:999px;background:color-mix(in srgb,var(--st-c) 10%,#ffffff);color:var(--st-c);box-shadow:0 1px 2px rgba(23,24,26,.05),inset 0 1px 0 rgba(255,255,255,.75);font-size:11.5px;line-height:1;font-weight:650;letter-spacing:.02em;white-space:nowrap }
+.bp-spine-scope .sp-stamp::before{ content:'';width:5px;height:5px;border-radius:50%;background:currentColor;flex:none;box-shadow:0 0 0 2px color-mix(in srgb,var(--st-c) 14%,transparent) }
+.bp-spine-scope .sp-stamp.is-admin{ --st-c:#2b5cb8 }
+.bp-spine-scope .sp-stamp.is-review{ --st-c:#a06a12 }
+.bp-spine-scope .sp-stamp.is-revise{ --st-c:#7c3aed }
+.bp-spine-scope .sp-stamp.is-accepted{ --st-c:#15803d }
+.bp-spine-scope .sp-stamp.is-rejected{ --st-c:#c23a26 }
 .bp-spine-scope .sp-title{ display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden;min-height:5.12em;margin-top:6px;color:#1d1c19;font-family:var(--serif);font-size:.78rem;line-height:1.28;font-weight:600;letter-spacing:-.01em;overflow-wrap:anywhere;text-wrap:pretty }
 .bp-spine-scope .sp-stage{ display:flex;align-items:center;gap:7px;min-height:44px;margin-top:7px;padding:5px 7px;border-left:2px solid var(--jc);border-radius:0 7px 7px 0;background:color-mix(in srgb,var(--jc) 8%,#f7f5ef) }
 .bp-spine-scope .sp-stage-num{ min-width:24px;color:var(--jc);font:600 1.5rem/1 var(--serif);letter-spacing:-.05em;font-variant-numeric:lining-nums tabular-nums }

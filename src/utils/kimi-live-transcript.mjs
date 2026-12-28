@@ -131,6 +131,12 @@ function markTurnChanged(state, turn) {
 
 function convertTurnMessages(turn, turnId, ordinal, isLastTurn, seqBase) {
   const messages = []
+  const identityMeta = item => {
+    const itemId = String(item?.item_id || '').trim()
+    const match = itemId.match(/^(.*):(?:text|reasoning|tool):/)
+    const stepId = String(item?.step_id || (match ? match[1] : '')).trim()
+    return { ...(itemId ? { itemId } : {}), ...(stepId ? { stepId } : {}) }
+  }
   const push = message => {
     message.seq = seqBase + messages.length
     messages.push(message)
@@ -180,7 +186,7 @@ function convertTurnMessages(turn, turnId, ordinal, isLastTurn, seqBase) {
         role: 'assistant',
         content: textOf(item.text),
         created_at: timeOf(item.created_at),
-        metadata: { ...turnMetadata, step }
+        metadata: { ...turnMetadata, ...identityMeta(item), step }
       })
       continue
     }
@@ -190,7 +196,7 @@ function convertTurnMessages(turn, turnId, ordinal, isLastTurn, seqBase) {
         role: 'reasoning',
         content: textOf(item.text),
         created_at: timeOf(item.started_at || item.created_at),
-        metadata: { ...turnMetadata, step, durationMs: durationOf(item) }
+        metadata: { ...turnMetadata, ...identityMeta(item), step, durationMs: durationOf(item) }
       })
       continue
     }
@@ -204,6 +210,7 @@ function convertTurnMessages(turn, turnId, ordinal, isLastTurn, seqBase) {
         created_at: timeOf(item.started_at || item.created_at),
         metadata: {
           ...turnMetadata,
+          ...identityMeta(item),
           step,
           toolCallId: String(item.item_id || ''),
           status: toolStatus(item),
@@ -238,8 +245,10 @@ function convertTurnMessages(turn, turnId, ordinal, isLastTurn, seqBase) {
         created_at: timeOf(item.created_at),
         metadata: {
           ...turnMetadata,
+          ...identityMeta(item),
           tokensBefore: Number(item.tokens_before) || 0,
           tokensAfter: Number(item.tokens_after) || 0,
+          tokensAfterReal: Boolean(item.tokens_after_real),
           compactionReason: String(item.compaction_reason || ''),
           compactedCount: Number(item.compacted_count) || 0
         }

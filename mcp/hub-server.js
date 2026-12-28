@@ -36,7 +36,7 @@ function createHubMcpServer() {
   }
 
   // ---- 只读：查看各页面信息 ----
-  tool('hub_overview', '主页「大总管」管理总览：一次返回插件（含就绪状态与失败原因）、连接器、工具集权限、已学技能、资料库统计、我的 AI 统计。建议先调用它了解现状。', {}, 'hub_overview', { readOnly: true })
+  tool('hub_overview', '主页「大总管」管理总览：一次返回插件（含就绪状态与失败原因）、连接器、工具集权限、已学技能、资料库统计、我的 AI 统计及提醒概况（planner）。提醒/日历/任务明细与增删改请用 hub_reminder_* / hub_calendar_* / hub_task_*。', {}, 'hub_overview', { readOnly: true })
   tool('hub_plugin_list', '列出主页 AI 已配置的 OpenCode 插件及其真实状态（ready、icon 当前图标、postinstall 二进制安装结果、MCP 连接状态与错误原因）；传 marketQuery 可同时搜索 npm 插件市场。', {
     marketQuery: z.string().optional().describe('可选：要搜索的插件市场关键词')
   }, 'hub_plugin_list', { readOnly: true })
@@ -137,6 +137,187 @@ function createHubMcpServer() {
   tool('hub_library_delete_file', '【会真实删除磁盘文件且不可恢复】只有用户明确要求删除该文件本身时才调用；若只是从资料库列表移除请改用 hub_library_set_hidden。', {
     path: z.string().min(1).describe('要删除的本地文件绝对路径')
   }, 'hub_library_delete_file', { destructive: true })
+
+  // ---- 主页「提醒」（提醒事项 / reminder / todo）与「日历」（日程 / calendar / event）与「任务看板」（task） ----
+  // 这些数据就是左侧全局导航「提醒」页（/hub/reminders）、「日历」页（/hub/calendar）、「任务看板」页（/hub/tasks）看到的数据。
+  const idOrIds = {
+    id: z.number().int().positive().optional().describe('单条 id'),
+    ids: z.array(z.number().int().positive()).optional().describe('多条 id 数组（与 id 二选一）')
+  }
+  const reminderCommon = {
+    title: z.string().optional().describe('提醒标题'),
+    listId: z.number().int().positive().optional().describe('所属提醒列表 id（从 hub_reminder_list 的 lists 里查）'),
+    listName: z.string().optional().describe('所属提醒列表名称（与 listId 二选一；名称不存在会报错并列出可选列表）'),
+    sectionId: z.number().int().positive().nullable().optional().describe('列表内分组 section id（可选，null 清除分组）'),
+    date: z.string().optional().describe('提醒日期 YYYY-MM-DD；不传默认今天，传空字符串 "" 表示无日期'),
+    dueTime: z.string().optional().describe('截止时间 HH:mm（24 小时制，如 18:30）'),
+    remindTime: z.string().optional().describe('提醒时间 HH:mm（24 小时制）'),
+    priority: z.enum(['无', '低', '中', '高']).optional().describe('优先级，默认 无'),
+    notes: z.string().optional().describe('备注'),
+    tags: z.string().optional().describe('标签，多个用逗号分隔'),
+    url: z.string().optional().describe('相关链接'),
+    isFlagged: z.boolean().optional().describe('是否旗标/重要标记'),
+    isCompleted: z.boolean().optional().describe('是否已完成（勾选完成推荐用 hub_reminder_complete，重复提醒会自动排下一次）'),
+    recurrenceType: z.enum(['none', 'daily', 'weekdays', 'weekly', 'monthly', 'yearly', 'custom']).optional().describe('重复规则：none 不重复 / daily 每天 / weekdays 工作日 / weekly 每周 / monthly 每月 / yearly 每年 / custom 自定义间隔'),
+    recurrenceValue: z.string().optional().describe('weekly 时填星期几（周一=1…周日=7，逗号分隔如 "1,3,5"）；custom 时填 "间隔:单位"（单位 days/weeks/months/years，如 "2:weeks"）'),
+    recurrenceEndDate: z.string().optional().describe('重复截止日期 YYYY-MM-DD'),
+    projectId: z.number().int().nonnegative().optional().describe('关联项目 id（默认 0 不关联具体项目）')
+  }
+  tool('hub_reminder_list', '查询主页「提醒」页的提醒事项（只读；同时返回提醒列表 lists、分组 sections 和 reminders，每条自带 subtasks 子任务）。支持按日期、区间、列表、完成状态、关键词筛选。提醒 reminder / todo / 待办 / 今日提醒 都查这个；新建用 hub_reminder_create。返回的 today 是本地今天日期 YYYY-MM-DD。', {
+    id: z.number().int().positive().optional().describe('指定提醒 id 精确查询单条'),
+    listId: z.number().int().positive().optional().describe('只看某个提醒列表'),
+    sectionId: z.number().int().positive().optional().describe('只看某个分组'),
+    date: z.string().optional().describe('只看某一天 YYYY-MM-DD（如今日提醒传 today）'),
+    from: z.string().optional().describe('起始日期 YYYY-MM-DD（含当天，按提醒 date 过滤）'),
+    to: z.string().optional().describe('截止日期 YYYY-MM-DD（含当天）'),
+    completed: z.enum(['open', 'done', 'all']).optional().describe('open 未完成（默认）/ done 已完成 / all 全部'),
+    query: z.string().optional().describe('关键词，匹配标题、备注、标签'),
+    limit: z.number().int().min(1).max(1000).optional().describe('最多返回条数，默认 200')
+  }, 'hub_reminder_list', { readOnly: true })
+  tool('hub_reminder_create', '在主页「提醒」页新建一条提醒事项（reminder / todo / 提醒我… / 今日提醒）。例如「今天提醒我吃晚饭」→ title="吃晚饭"，date 传今天日期。默认进默认提醒列表，可用 listId 或 listName 指定列表。', {
+    ...reminderCommon,
+    title: z.string().min(1).describe('提醒标题')
+  }, 'hub_reminder_create')
+  tool('hub_reminder_update', '修改主页「提醒」页已有提醒的标题、日期、时间、优先级、所属列表、备注、标签、重复规则等（只传要改的字段）。勾选完成/取消完成请用 hub_reminder_complete（会处理重复提醒下一条）。', {
+    id: z.number().int().positive().describe('要修改的提醒 id'),
+    ...reminderCommon
+  }, 'hub_reminder_update')
+  tool('hub_reminder_complete', '完成或取消完成主页「提醒」页的某条提醒（toggle complete / mark done）。重复提醒在完成时会按规则自动生成下一次提醒并一并返回 next。', {
+    id: z.number().int().positive().describe('提醒 id'),
+    completed: z.boolean().optional().describe('true 标记完成（默认），false 取消完成恢复未完成')
+  }, 'hub_reminder_complete')
+  tool('hub_reminder_delete', '删除主页「提醒」页的提醒（软删除，会进入提醒页「最近删除」，可用 hub_reminder_restore 恢复）。', idOrIds, 'hub_reminder_delete', { destructive: true })
+  tool('hub_reminder_restore', '恢复主页「提醒」页最近删除的提醒。', idOrIds, 'hub_reminder_restore')
+  tool('hub_reminder_list_create', '在主页「提醒」页左侧新建一个提醒列表（list / 清单，如「购物」「工作」）。注意这是提醒列表，不是新建提醒本身（新建提醒用 hub_reminder_create）。', {
+    name: z.string().min(1).describe('列表名称'),
+    color: z.string().optional().describe('颜色 key（如 blue/red/green 等，默认 blue）'),
+    icon: z.string().optional().describe('图标名或 emoji'),
+    iconType: z.enum(['list', 'emoji']).optional(),
+    kind: z.enum(['standard', 'shopping']).optional().describe('standard 普通列表 / shopping 购物清单'),
+    isPinned: z.boolean().optional().describe('是否置顶列表')
+  }, 'hub_reminder_list_create')
+  tool('hub_reminder_list_update', '重命名或修改主页「提醒」页的提醒列表属性（颜色、图标、置顶等）。', {
+    id: z.number().int().positive().describe('提醒列表 id'),
+    name: z.string().optional(),
+    color: z.string().optional(),
+    icon: z.string().optional(),
+    iconType: z.enum(['list', 'emoji']).optional(),
+    kind: z.enum(['standard', 'shopping']).optional(),
+    isPinned: z.boolean().optional(),
+    sortOrder: z.number().int().optional()
+  }, 'hub_reminder_list_update')
+  tool('hub_reminder_list_delete', '删除主页「提醒」页的一个提醒列表分类（列表里的提醒不会被删，会自动移到兜底默认列表）。', {
+    id: z.number().int().positive().describe('提醒列表 id')
+  }, 'hub_reminder_list_delete', { destructive: true })
+  tool('hub_reminder_section_save', '新建或重命名提醒列表内的分组（section）：传 id 修改已有分组，不传 id 则传 listId（或 listName）新建分组。', {
+    id: z.number().int().positive().optional().describe('已有分组 id（不传则新建）'),
+    listId: z.number().int().positive().optional().describe('新建时所属提醒列表 id'),
+    listName: z.string().optional().describe('新建时所属提醒列表名称'),
+    name: z.string().optional().describe('分组名称'),
+    isCollapsed: z.boolean().optional().describe('是否折叠（仅修改时有效）')
+  }, 'hub_reminder_section_save')
+  tool('hub_reminder_section_delete', '删除提醒列表内的分组（分组内提醒不会被删，只清除分组归属）。', {
+    id: z.number().int().positive().describe('分组 id')
+  }, 'hub_reminder_section_delete', { destructive: true })
+  tool('hub_reminder_subtask_save', '给某条提醒添加子任务（subtask 步骤），或更新已有子任务的标题/完成状态：传 id 更新，不传 id 用 reminderId + title 新建。', {
+    id: z.number().int().positive().optional().describe('已有子任务 id（不传则新建）'),
+    reminderId: z.number().int().positive().optional().describe('所属提醒 id（新建时必填）'),
+    title: z.string().optional().describe('子任务标题'),
+    isCompleted: z.boolean().optional().describe('子任务是否完成')
+  }, 'hub_reminder_subtask_save')
+  tool('hub_reminder_subtask_delete', '删除提醒下的某个子任务。', {
+    id: z.number().int().positive().describe('子任务 id')
+  }, 'hub_reminder_subtask_delete', { destructive: true })
+
+  const eventCommon = {
+    title: z.string().optional().describe('日程标题'),
+    kind: z.enum(['event', 'class', 'reminder']).optional().describe('event 普通日程（默认）/ class 课程 / reminder 日历里的提醒条目（强制全天；若要建「提醒」页的提醒请用 hub_reminder_create）'),
+    calendarId: z.number().int().positive().optional().describe('日历分类 id（从 hub_calendar_events 的 calendars 里查）'),
+    calendarName: z.string().optional().describe('日历分类名称（与 calendarId 二选一）'),
+    startDate: z.string().optional().describe('开始日期 YYYY-MM-DD'),
+    endDate: z.string().optional().describe('结束日期 YYYY-MM-DD，默认等于 startDate'),
+    startTime: z.string().optional().describe('开始时间 HH:mm（24 小时制；提供时间则默认非全天）'),
+    endTime: z.string().optional().describe('结束时间 HH:mm（未传时新建默认开始后 1 小时）'),
+    allDay: z.boolean().optional().describe('是否全天；不传时有 startTime 则 false、否则 true（kind=reminder 恒为 true）'),
+    location: z.string().optional().describe('地点'),
+    notes: z.string().optional().describe('日程备注/描述'),
+    recurrenceType: z.enum(['none', 'daily', 'weekdays', 'weekly', 'monthly', 'yearly', 'lunarYearly']).optional().describe('重复：none 不重复 / daily 每天 / weekdays 工作日 / weekly 每周 / monthly 每月 / yearly 每年 / lunarYearly 农历每年'),
+    recurrenceValue: z.string().optional().describe('weekly 时星期几 1-7 逗号分隔（如 "1,3,5"）；lunarYearly 时 "农历月,日"（如 "8,15"）'),
+    recurrenceEndDate: z.string().optional().describe('重复截止日期 YYYY-MM-DD')
+  }
+  const eventScopeFields = {
+    scope: z.enum(['all', 'this', 'future']).optional().describe('重复日程作用范围：all 整个系列（默认）/ this 仅这一次 / future 这次及以后（后两者需传 occurrenceDate）'),
+    occurrenceDate: z.string().optional().describe('原发生日期 YYYY-MM-DD（重复日程修改/取消单次或本次及以后时必填）')
+  }
+  tool('hub_calendar_events', '查询主页「日历」页的日程与日历分类（calendar / event / schedule / 日程 / 日历事件）。返回 calendars 日历分类、events 原始日程（重复日程带 recurrence_type 规则）与 overrides 单次例外/取消记录。默认查今天起 14 天。注意：日历页叠加显示的「提醒」和「任务」分别用 hub_reminder_list / hub_task_list 查询。', {
+    startDate: z.string().optional().describe('区间开始 YYYY-MM-DD（默认今天）'),
+    endDate: z.string().optional().describe('区间结束 YYYY-MM-DD（默认开始后 14 天；查整月可传月初到月末）'),
+    calendarId: z.number().int().positive().optional().describe('只查某个日历分类 id'),
+    kind: z.enum(['event', 'class', 'reminder']).optional().describe('只查某种类型'),
+    query: z.string().optional().describe('关键词，匹配标题、备注、地点')
+  }, 'hub_calendar_events', { readOnly: true })
+  tool('hub_calendar_event_create', '在主页「日历」页新建日程 / 会议 / 课程 / 日历提醒（create calendar event / schedule / 添加日程）。日期用 YYYY-MM-DD，时间用 24 小时 HH:mm；不给时间就按全天日程创建（如「周五交报告」），给 startTime 就按计时日程创建（如「明天下午3点开会」→ startTime="15:00"）。', {
+    ...eventCommon,
+    title: z.string().min(1).describe('日程标题'),
+    startDate: z.string().min(10).describe('开始日期 YYYY-MM-DD')
+  }, 'hub_calendar_event_create')
+  tool('hub_calendar_event_update', '修改主页「日历」页的日程（update calendar event / 改期 / 调整时间）。重复日程默认改整个系列（scope=all），只改单次传 scope="this" + occurrenceDate，改本次及以后传 scope="future" + occurrenceDate。', {
+    id: z.number().int().positive().describe('日程 id'),
+    ...eventCommon,
+    ...eventScopeFields
+  }, 'hub_calendar_event_update')
+  tool('hub_calendar_event_delete', '删除主页「日历」页的日程（delete calendar event）。重复日程可用 scope 只取消单次或取消本次及以后。返回的 snapshot 可传给 hub_calendar_event_restore 撤销恢复。', {
+    id: z.number().int().positive().describe('日程 id'),
+    ...eventScopeFields
+  }, 'hub_calendar_event_delete', { destructive: true })
+  tool('hub_calendar_event_restore', '恢复刚通过 hub_calendar_event_delete 删除的日程（传入其返回的 snapshot 对象）。', {
+    snapshot: z.record(z.string(), z.any()).describe('hub_calendar_event_delete 返回的完整快照对象')
+  }, 'hub_calendar_event_restore')
+  tool('hub_calendar_create', '在主页「日历」新建一个日历分类（calendar category，如「工作」「健身」，带颜色），不是新建日程事件（新建日程用 hub_calendar_event_create）。', {
+    name: z.string().min(1).describe('日历分类名称'),
+    color: z.string().optional().describe('颜色 hex，如 #3b82f6'),
+    isVisible: z.boolean().optional().describe('默认是否可见')
+  }, 'hub_calendar_create')
+  tool('hub_calendar_update', '重命名日历分类或修改颜色、可见性（calendar category）。', {
+    id: z.number().int().positive().describe('日历分类 id'),
+    name: z.string().optional(),
+    color: z.string().optional(),
+    isVisible: z.boolean().optional()
+  }, 'hub_calendar_update')
+  tool('hub_calendar_delete', '删除一个日历分类（calendar category）：分类里的日程会自动移到其他保留的日历分类，不会删除日程本身；至少要保留一个日历分类。', {
+    id: z.number().int().positive().describe('日历分类 id')
+  }, 'hub_calendar_delete', { destructive: true })
+
+  const taskCommon = {
+    name: z.string().optional().describe('任务名称'),
+    projectId: z.number().int().nonnegative().optional().describe('所属项目 id（0 表示不关联项目）'),
+    projectName: z.string().optional().describe('所属项目名称（与 projectId 二选一）'),
+    status: z.enum(['待办', '进行中', '已完成']).optional().describe('任务状态'),
+    priority: z.enum(['高', '中', '低']).optional().describe('优先级'),
+    dueDate: z.string().optional().describe('截止日期 YYYY-MM-DD'),
+    description: z.string().optional().describe('任务描述'),
+    tags: z.string().optional().describe('标签，逗号分隔'),
+    estimatedMinutes: z.number().int().nonnegative().optional().describe('预计耗时（分钟）'),
+    assignee: z.string().optional().describe('负责人')
+  }
+  tool('hub_task_list', '查询主页「任务看板」页的任务（task / 项目任务，区别于「提醒」页的提醒事项；日历页叠加显示的任务也在这里）。', {
+    projectId: z.number().int().nonnegative().optional().describe('只看某个项目的任务'),
+    status: z.enum(['待办', '进行中', '已完成', 'all']).optional().describe('按状态筛选，默认 all 全部'),
+    includeArchived: z.boolean().optional().describe('是否包含已归档任务，默认 false'),
+    query: z.string().optional().describe('关键词，匹配名称、描述、标签、项目名'),
+    limit: z.number().int().min(1).max(1000).optional().describe('最多返回条数，默认 200')
+  }, 'hub_task_list', { readOnly: true })
+  tool('hub_task_create', '在主页「任务看板」新建任务（create task；要建带提醒日期的提醒事项请用 hub_reminder_create，要建日历日程请用 hub_calendar_event_create）。', {
+    ...taskCommon,
+    name: z.string().min(1).describe('任务名称')
+  }, 'hub_task_create')
+  tool('hub_task_update', '修改任务看板任务的名称、状态（待办/进行中/已完成）、截止日期、优先级、所属项目、描述等；传 restore=true 可恢复已删除任务。', {
+    id: z.number().int().positive().optional().describe('任务 id（restore 多条时可用 ids）'),
+    ids: z.array(z.number().int().positive()).optional(),
+    restore: z.boolean().optional().describe('true 表示恢复已软删的任务（配 id 或 ids）'),
+    ...taskCommon
+  }, 'hub_task_update')
+  tool('hub_task_delete', '删除任务看板的任务（软删除，可用 hub_task_update 传 restore=true 恢复）。', idOrIds, 'hub_task_delete', { destructive: true })
 
   return server
 }

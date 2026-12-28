@@ -227,14 +227,25 @@ class LocalTaskService {
   create(projectId, input = {}) {
     const title = String(input.title || '').trim().slice(0, 300)
     if (!title) throw new Error('请填写任务标题')
+    const listId = input.list_id ? Number(input.list_id) : null
+    let tags = String(input.tags || '').trim()
+    if (listId) {
+      let projectTag = ''
+      try { projectTag = String(this.db.prepare('SELECT name FROM projects WHERE id = ?').get(Number(projectId))?.name || '').trim().replace(/^#+/, '') } catch { projectTag = '' }
+      if (projectTag) {
+        const parts = tags.split(/[,，]/).map(part => part.trim().replace(/^#+/, '')).filter(Boolean)
+        if (!parts.includes(projectTag)) parts.push(projectTag)
+        tags = parts.join(', ')
+      }
+    }
     const result = this.db.prepare(`INSERT INTO project_tasks (project_id, list_id, title, notes, tags, date, due_time, remind_time, priority,
       is_completed, is_flagged, url, recurrence_type, recurrence_value, recurrence_end_date, repeat_from_completion)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       Number(projectId),
-      input.list_id ? Number(input.list_id) : null,
+      listId,
       title,
       String(input.notes || ''),
-      String(input.tags || '').slice(0, 500),
+      tags.slice(0, 500),
       String(input.date || ''),
       String(input.due_time || ''),
       String(input.remind_time || ''),

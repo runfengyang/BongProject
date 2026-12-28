@@ -60,6 +60,30 @@ const activeId = computed(() => {
 
 const showScreenshot = capability('screenshot')
 const isMacPlatform = computed(() => window.electronAPI?.hub?.platform === 'darwin' || navigator.platform.includes('Mac'))
+const shotMenu = ref({ visible: false, x: 0, y: 0 })
+
+function closeShotMenu() {
+  if (!shotMenu.value.visible) return
+  shotMenu.value = { visible: false, x: 0, y: 0 }
+}
+
+function openShotMenu(event) {
+  const width = 188
+  const height = 48
+  shotMenu.value = {
+    visible: true,
+    x: Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8)),
+    y: Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8))
+  }
+}
+
+function onShotMenuPointerDown(event) {
+  if (shotMenu.value.visible && !(event.target instanceof Element && event.target.closest('.bp-shot-context-menu'))) closeShotMenu()
+}
+
+function onShotMenuKeydown(event) {
+  if (event.key === 'Escape') closeShotMenu()
+}
 
 function setRailLink(el, id) {
   const node = el?.$el || el
@@ -87,16 +111,25 @@ function scheduleRailGlider() {
   nextTick(() => window.requestAnimationFrame(updateRailGlider))
 }
 
-async function startScreenshot() {
+async function startScreenshot(options = {}) {
   if (!window.electronAPI?.startScreenshot) return
-  await window.electronAPI.startScreenshot({ hideMainWindow: false, projectId: 0 }).catch(() => {})
+  await window.electronAPI.startScreenshot({ hideMainWindow: Boolean(options.hideMainWindow), projectId: 0 }).catch(() => {})
+}
+
+function startHiddenScreenshot() {
+  closeShotMenu()
+  startScreenshot({ hideMainWindow: true })
 }
 
 let railResizeObserver = null
 watch(activeId, scheduleRailGlider)
+watch(() => route.fullPath, closeShotMenu)
 onMounted(() => {
   scheduleRailGlider()
   window.addEventListener('resize', scheduleRailGlider)
+  window.addEventListener('blur', closeShotMenu)
+  document.addEventListener('pointerdown', onShotMenuPointerDown)
+  document.addEventListener('keydown', onShotMenuKeydown)
   if (window.ResizeObserver && railRef.value) {
     railResizeObserver = new ResizeObserver(scheduleRailGlider)
     railResizeObserver.observe(railRef.value)
@@ -104,6 +137,9 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   window.removeEventListener('resize', scheduleRailGlider)
+  window.removeEventListener('blur', closeShotMenu)
+  document.removeEventListener('pointerdown', onShotMenuPointerDown)
+  document.removeEventListener('keydown', onShotMenuKeydown)
   railResizeObserver?.disconnect()
 })
 </script>
@@ -126,7 +162,7 @@ onBeforeUnmount(() => {
     >
       <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" v-html="item.icon"></svg>
     </RouterLink>
-    <button v-if="showScreenshot" type="button" class="bp-rail-shot" :title="`截图 · 捕获区域（${isMacPlatform ? '⌘⇧X' : 'Ctrl+Shift+X'}）`" aria-label="截图 · 捕获区域" @click="startScreenshot">
+    <button v-if="showScreenshot" type="button" class="bp-rail-shot" :title="`截图 · 捕获区域（${isMacPlatform ? '⌘⇧X' : 'Ctrl+Shift+X'}，右键更多）`" aria-label="截图 · 捕获区域" @click="startScreenshot()" @contextmenu.prevent.stop="openShotMenu">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M6.6 3.5v12.9a1 1 0 0 0 1 1h12.9"/>
         <path d="M3.5 6.6h12.9a1 1 0 0 1 1 1v12.9"/>
@@ -134,6 +170,14 @@ onBeforeUnmount(() => {
       </svg>
     </button>
     <ThemeDock class="bp-rail-theme" />
+    <Teleport to="body">
+      <div v-if="shotMenu.visible" class="bp-overview-menu bp-shot-context-menu bp-cmenu" :style="{ left: `${shotMenu.x}px`, top: `${shotMenu.y}px` }" role="menu" aria-label="截图选项" @click.stop @contextmenu.prevent>
+        <button type="button" class="bp-overview-menu-item" role="menuitem" @click="startHiddenScreenshot">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5l17 17"/><path d="M10.6 5.5h2.8a2 2 0 0 1 1.7 1l.5 1h2.4a2 2 0 0 1 2 2v6.2"/><path d="M18.9 18.5H6.5a2 2 0 0 1-2-2V9.5a2 2 0 0 1 2-2h.4"/><path d="M9.1 10.4a2.8 2.8 0 0 0 3.9 3.9"/></svg>
+          <span>隐藏窗口截图</span>
+        </button>
+      </div>
+    </Teleport>
   </nav>
 </template>
 

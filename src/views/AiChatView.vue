@@ -246,6 +246,9 @@ const openGroups = reactive({})
 function isGroupOpen(item) {
   return Boolean(item && openGroups[item.key])
 }
+function isFoldItemOpen(item) {
+  return !item?.foldKey || Boolean(openGroups[item.foldKey])
+}
 function onGroupToggle(item, event) {
   if (!item) return
   const open = Boolean(event?.target?.open)
@@ -603,7 +606,7 @@ const windowed = computed(() => {
 const windowedMessages = computed(() => windowed.value.messages)
 const selectedHiddenEarlier = ref(0)
 const hiddenMessageCount = computed(() => draftMode.value ? 0 : windowed.value.hiddenCount + selectedHiddenEarlier.value)
-const transcript = computed(() => buildChatTranscript(windowedMessages.value))
+const transcript = computed(() => buildChatTranscript(windowedMessages.value, { busy: busyNow.value }))
 // 只有“最后一条是助手消息且正在运行”时才在文字末尾画光标；停在工具行上时不画。
 const streamingKey = computed(() => {
   if (!busyNow.value) return ''
@@ -1088,6 +1091,13 @@ const sidebarEntries = computed(() => {
 })
 const hubNavVisible = computed(() => !props.globalMode || props.hubTab === 'chat')
 const hubLanding = computed(() => props.globalMode && props.hubTab === 'chat' && draftMode.value && !draftSessionOwned.value)
+const BONG_AI_TITLE_VARIANTS = ['03', '04', '06', '09', '3A', '3C']
+const bongTitleVariant = ref('')
+function pickBongTitleVariant() {
+  const pool = BONG_AI_TITLE_VARIANTS.filter(id => id !== bongTitleVariant.value)
+  bongTitleVariant.value = pool[Math.floor(Math.random() * pool.length)] || BONG_AI_TITLE_VARIANTS[0]
+}
+watch(hubLanding, visible => { if (visible) pickBongTitleVariant() }, { immediate: true })
 function selectHubTab(id) {
   closeSessionMenu(false)
   closeHubFolderMenu()
@@ -1456,9 +1466,12 @@ function messageTime(message) {
 function compactSummary(message) {
   const before = Number(message.metadata?.tokensBefore) || 0
   const after = Number(message.metadata?.tokensAfter) || 0
-  if (!before || !after) return ''
+  if (!after) return ''
   const format = value => value >= 1000 ? `${(value / 1000).toFixed(1).replace(/\.0$/, '')}k` : String(value)
-  return `${format(before)} → ${format(after)} tokens · -${format(Math.max(0, before - after))}`
+  if (message.metadata?.tokensAfterReal) {
+    return before ? `${format(before)} → ${format(after)} tokens · -${format(Math.max(0, before - after))}` : `压缩后 ${format(after)} tokens`
+  }
+  return before ? `压缩前 ${format(before)} · 摘要 ${format(after)} tokens` : `摘要 ${format(after)} tokens`
 }
 function onThreadScroll() {
   if (threadMenu.value.visible) closeThreadMenu()
@@ -3865,7 +3878,16 @@ watch(transcriptRef, (element, previous) => {
                 </div>
               </details>
 
-              <details v-else-if="item.type === 'reasoning-group'" class="bp-chat-msg bp-chat-reasoning" @toggle="onGroupToggle(item, $event)">
+              <details v-else-if="item.type === 'process-fold'" class="bp-chat-msg bp-chat-activity bp-chat-process-fold" @toggle="onGroupToggle(item, $event)">
+                <summary>
+                  <span class="bp-chat-row-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 8 4.5-8 4.5-8-4.5L12 3Z"/><path d="m4 12 8 4.5 8-4.5"/><path d="m4 16.5 8 4.5 8-4.5"/></svg></span>
+                  <span class="bp-chat-activity-copy"><span class="bp-chat-activity-main">{{ item.summary }}</span></span>
+                  <span v-if="groupDuration(item)" class="bp-chat-row-time">{{ groupDuration(item) }}</span>
+                  <svg class="bp-chat-activity-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m9 6 6 6-6 6"/></svg>
+                </summary>
+              </details>
+
+              <details v-else-if="item.type === 'reasoning-group' && isFoldItemOpen(item)" class="bp-chat-msg bp-chat-reasoning" @toggle="onGroupToggle(item, $event)">
                 <summary>
                   <span class="bp-chat-row-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9.5 18h5"/><path d="M10.5 21h3"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.5.4.9 1 .9 1.6V17h5.4v-1.6c0-.6.4-1.2.9-1.6A6 6 0 0 0 12 3Z"/></svg></span>
                   <span>{{ item.summary }}</span>
@@ -3898,7 +3920,7 @@ watch(transcriptRef, (element, previous) => {
                 <button type="button" class="bp-chat-error-dismiss" aria-label="关闭这条错误提示" @click="dismissedErrors[errorKeyOf(item)] = true">×</button>
               </div>
 
-              <details v-else-if="item.type === 'activity'" class="bp-chat-msg bp-chat-activity" :class="{ 'is-running': activityRunning(item) }" @toggle="onGroupToggle(item, $event)">
+              <details v-else-if="item.type === 'activity' && isFoldItemOpen(item)" class="bp-chat-msg bp-chat-activity" :class="{ 'is-running': activityRunning(item) }" @toggle="onGroupToggle(item, $event)">
                 <summary>
                   <span class="bp-chat-row-icon" aria-hidden="true">
                     <svg v-if="activityIcon(item.summary) === 'bash'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>
@@ -3952,7 +3974,7 @@ watch(transcriptRef, (element, previous) => {
                   </details>
                 </div>
               </details>
-              <details v-if="fileChangesByItem.get(item.key)" class="bp-chat-filechanges">
+              <details v-if="fileChangesByItem.get(item.key) && isFoldItemOpen(item)" class="bp-chat-filechanges">
                 <summary class="bp-chat-filechanges-head">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13.5 6.5 4 4"/></svg>
                   <span>{{ fileChangesByItem.get(item.key).changes.length }} 个文件已修改</span>
@@ -4006,7 +4028,106 @@ watch(transcriptRef, (element, previous) => {
           最新消息
         </button>
       </div>
-      <div v-if="hubLanding" class="bp-hub-landing-hero" aria-hidden="true"><span class="bp-hub-landing-word">BONG AI</span></div>
+      <div v-if="hubLanding" class="bp-hub-landing-hero" aria-hidden="true">
+        <svg v-if="bongTitleVariant === '03'" class="bp-title-doodle" viewBox="0 0 560 136" role="img" aria-label="Bong AI" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <clipPath id="d3-p1"><rect x="6" y="10" width="196" height="116" rx="4" /></clipPath>
+            <clipPath id="d3-p2"><rect x="208" y="10" width="174" height="116" rx="4" /></clipPath>
+            <clipPath id="d3-p3"><rect x="388" y="10" width="166" height="116" rx="4" /></clipPath>
+          </defs>
+          <g clip-path="url(#d3-p1)">
+            <rect x="6" y="10" width="196" height="116" fill="#521A36" />
+            <circle cx="22" cy="128" r="50" fill="#2348C8" />
+          </g>
+          <g clip-path="url(#d3-p2)">
+            <rect x="208" y="10" width="174" height="116" fill="#2348C8" />
+            <circle cx="366" cy="130" r="54" fill="#F2C12E" />
+            <path d="M208 42 225 10 208 10Z" fill="#FFF4DA" />
+            <path d="M332 126 382 88 382 126Z" fill="#E5482D" />
+          </g>
+          <g clip-path="url(#d3-p3)">
+            <rect x="388" y="10" width="166" height="116" fill="#521A36" />
+            <circle cx="543" cy="126" r="46" fill="#2348C8" />
+            <circle cx="542" cy="25" r="13" fill="#FFF4DA" />
+          </g>
+          <g fill="#FFF4DA" font-family="'Hoefler Text','Baskerville',serif" font-weight="900">
+            <text x="16" y="107" font-size="124" transform="rotate(-3 58 70)">B</text>
+            <text x="110" y="101" font-size="110" transform="rotate(4 140 70)">o</text>
+            <text x="170" y="106" font-size="110" transform="rotate(-2 202 70)">n</text>
+            <text x="234" y="100" font-size="110" transform="rotate(3 264 80)">g</text>
+          </g>
+          <text x="400" y="101" font-family="'Avenir Next','Futura',sans-serif" font-weight="900" font-size="86" letter-spacing="0.01em" fill="#F2C12E">AI</text>
+          <g fill="none" stroke="#FFF4DA" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M32 128 C30 114 34 105 40 97" />
+            <path d="M37 122 C52 118 61 108 62 100 C49 100 39 108 37 122Z" fill="#F2C12E" />
+            <path d="M35 108 C20 104 15 94 16 87 C28 89 36 97 35 108Z" fill="#2348C8" />
+            <path d="M38 100 C38 88 43 80 49 75 C52 86 48 95 38 100Z" fill="#FFF4DA" />
+          </g>
+        </svg>
+        <svg v-else-if="bongTitleVariant === '04'" class="bp-title-doodle bp-d4" viewBox="0 0 560 136" role="img" aria-label="Bong AI" xmlns="http://www.w3.org/2000/svg">
+          <g fill="#F2C12E" transform="translate(6 6)"><path d="M42 1h14v14h-14ZM56 1h14v14h-14ZM70 1h14v14h-14ZM84 1h14v14h-14ZM42 15h14v14h-14ZM98 15h14v14h-14ZM42 29h14v14h-14ZM98 29h14v14h-14ZM42 43h14v14h-14ZM56 43h14v14h-14ZM70 43h14v14h-14ZM84 43h14v14h-14ZM42 57h14v14h-14ZM98 57h14v14h-14ZM42 71h14v14h-14ZM98 71h14v14h-14ZM42 85h14v14h-14ZM56 85h14v14h-14ZM70 85h14v14h-14ZM84 85h14v14h-14ZM140 15h14v14h-14ZM154 15h14v14h-14ZM168 15h14v14h-14ZM126 29h14v14h-14ZM182 29h14v14h-14ZM126 43h14v14h-14ZM182 43h14v14h-14ZM126 57h14v14h-14ZM182 57h14v14h-14ZM126 71h14v14h-14ZM182 71h14v14h-14ZM140 85h14v14h-14ZM154 85h14v14h-14ZM168 85h14v14h-14ZM210 15h14v14h-14ZM238 15h14v14h-14ZM252 15h14v14h-14ZM210 29h14v14h-14ZM224 29h14v14h-14ZM266 29h14v14h-14ZM210 43h14v14h-14ZM266 43h14v14h-14ZM210 57h14v14h-14ZM266 57h14v14h-14ZM210 71h14v14h-14ZM266 71h14v14h-14ZM210 85h14v14h-14ZM266 85h14v14h-14ZM308 15h14v14h-14ZM322 15h14v14h-14ZM336 15h14v14h-14ZM294 29h14v14h-14ZM350 29h14v14h-14ZM294 43h14v14h-14ZM350 43h14v14h-14ZM294 57h14v14h-14ZM350 57h14v14h-14ZM308 71h14v14h-14ZM322 71h14v14h-14ZM336 71h14v14h-14ZM350 71h14v14h-14ZM350 85h14v14h-14ZM294 99h14v14h-14ZM350 99h14v14h-14ZM308 113h14v14h-14ZM322 113h14v14h-14ZM336 113h14v14h-14ZM406 1h14v14h-14ZM420 1h14v14h-14ZM434 1h14v14h-14ZM392 15h14v14h-14ZM448 15h14v14h-14ZM392 29h14v14h-14ZM448 29h14v14h-14ZM392 43h14v14h-14ZM406 43h14v14h-14ZM420 43h14v14h-14ZM434 43h14v14h-14ZM448 43h14v14h-14ZM392 57h14v14h-14ZM448 57h14v14h-14ZM392 71h14v14h-14ZM448 71h14v14h-14ZM392 85h14v14h-14ZM448 85h14v14h-14ZM476 1h14v14h-14ZM490 1h14v14h-14ZM504 1h14v14h-14ZM490 15h14v14h-14ZM490 29h14v14h-14ZM490 43h14v14h-14ZM490 57h14v14h-14ZM490 71h14v14h-14ZM476 85h14v14h-14ZM490 85h14v14h-14ZM504 85h14v14h-14Z" /></g>
+          <path d="M42 1h14v14h-14ZM56 1h14v14h-14ZM70 1h14v14h-14ZM84 1h14v14h-14ZM42 15h14v14h-14ZM98 15h14v14h-14ZM42 29h14v14h-14ZM98 29h14v14h-14ZM42 43h14v14h-14ZM56 43h14v14h-14ZM70 43h14v14h-14ZM84 43h14v14h-14ZM42 57h14v14h-14ZM98 57h14v14h-14ZM42 71h14v14h-14ZM98 71h14v14h-14ZM42 85h14v14h-14ZM56 85h14v14h-14ZM70 85h14v14h-14ZM84 85h14v14h-14ZM140 15h14v14h-14ZM154 15h14v14h-14ZM168 15h14v14h-14ZM126 29h14v14h-14ZM182 29h14v14h-14ZM126 43h14v14h-14ZM182 43h14v14h-14ZM126 57h14v14h-14ZM182 57h14v14h-14ZM126 71h14v14h-14ZM182 71h14v14h-14ZM140 85h14v14h-14ZM154 85h14v14h-14ZM168 85h14v14h-14ZM210 15h14v14h-14ZM238 15h14v14h-14ZM252 15h14v14h-14ZM210 29h14v14h-14ZM224 29h14v14h-14ZM266 29h14v14h-14ZM210 43h14v14h-14ZM266 43h14v14h-14ZM210 57h14v14h-14ZM266 57h14v14h-14ZM210 71h14v14h-14ZM266 71h14v14h-14ZM210 85h14v14h-14ZM266 85h14v14h-14ZM308 15h14v14h-14ZM322 15h14v14h-14ZM336 15h14v14h-14ZM294 29h14v14h-14ZM350 29h14v14h-14ZM294 43h14v14h-14ZM350 43h14v14h-14ZM294 57h14v14h-14ZM350 57h14v14h-14ZM308 71h14v14h-14ZM322 71h14v14h-14ZM336 71h14v14h-14ZM350 71h14v14h-14ZM350 85h14v14h-14ZM294 99h14v14h-14ZM350 99h14v14h-14ZM308 113h14v14h-14ZM322 113h14v14h-14ZM336 113h14v14h-14Z" fill="var(--bp-ink)" />
+          <path d="M406 1h14v14h-14ZM420 1h14v14h-14ZM434 1h14v14h-14ZM392 15h14v14h-14ZM448 15h14v14h-14ZM392 29h14v14h-14ZM448 29h14v14h-14ZM392 43h14v14h-14ZM406 43h14v14h-14ZM420 43h14v14h-14ZM434 43h14v14h-14ZM448 43h14v14h-14ZM392 57h14v14h-14ZM448 57h14v14h-14ZM392 71h14v14h-14ZM448 71h14v14h-14ZM392 85h14v14h-14ZM448 85h14v14h-14ZM476 1h14v14h-14ZM490 1h14v14h-14ZM504 1h14v14h-14ZM490 15h14v14h-14ZM490 29h14v14h-14ZM490 43h14v14h-14ZM490 57h14v14h-14ZM490 71h14v14h-14ZM476 85h14v14h-14ZM490 85h14v14h-14ZM504 85h14v14h-14Z" class="bp-d4-ai" fill="#E5482D" />
+          <g fill="#F2C12E" transform="translate(518 13)">
+            <rect x="6" y="0" width="6" height="6" /><rect x="0" y="6" width="18" height="6" /><rect x="6" y="12" width="6" height="6" />
+          </g>
+        </svg>
+        <svg v-else-if="bongTitleVariant === '06'" class="bp-title-doodle bp-d6" viewBox="0 0 560 136" role="img" aria-label="Bong AI" xmlns="http://www.w3.org/2000/svg">
+          <g transform="translate(20 -3) scale(1.06)">
+            <g fill="none" stroke="var(--d6-blue, #2348C8)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+              <g transform="rotate(-3 90 67)">
+                <path d="M72 103 V31 H92 A18 18 0 0 1 92 67 H72" />
+                <path d="M92 67 H98 A18.5 18.5 0 0 1 98 104 H72" />
+              </g>
+              <ellipse cx="172" cy="77" rx="25" ry="26" fill="var(--d6-red, #E5482D)" stroke="none" transform="rotate(2 172 77)" />
+              <path d="M225 104 V55 M225 68 C225 42 266 42 266 68 V104" transform="rotate(-1 245 78)" />
+              <g transform="rotate(2 318 79)">
+                <ellipse cx="318" cy="79" rx="24" ry="24" />
+                <path d="M342 55 V100 C342 122 322 128 302 116" />
+              </g>
+              <path d="M402 104 L430 31 L458 104 M412 82 H448" />
+              <path d="M493 31 V104" transform="rotate(1 493 67)" />
+            </g>
+          </g>
+          <path d="M40 7 C41 1 42 0 48 -1 C42 -2 41 -3 40 -9 C39 -3 38 -2 32 -1 C38 0 39 1 40 7Z" fill="var(--d6-red, #E5482D)" transform="translate(505 8)" />
+          <path d="M40 7 C41 1 42 0 48 -1 C42 -2 41 -3 40 -9 C39 -3 38 -2 32 -1 C38 0 39 1 40 7Z" fill="var(--d6-blue, #2348C8)" transform="translate(38 34) scale(.7)" />
+          <path d="M40 7 C41 1 42 0 48 -1 C42 -2 41 -3 40 -9 C39 -3 38 -2 32 -1 C38 0 39 1 40 7Z" fill="var(--d6-red, #E5482D)" transform="translate(535 52) scale(.55)" />
+        </svg>
+        <svg v-else-if="bongTitleVariant === '09'" class="bp-title-doodle bp-d9" viewBox="0 0 560 136" role="img" aria-label="Bong AI" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <pattern id="d9-halftone" width="5" height="5" patternUnits="userSpaceOnUse">
+              <rect width="5" height="5" fill="var(--d9-ht, #B4CBDC)" />
+              <circle cx="2.5" cy="2.5" r="1.2" fill="var(--d9-dot, #86A8C2)" />
+            </pattern>
+            <clipPath id="d9-frame"><rect x="17" y="6" width="526" height="124" rx="3" /></clipPath>
+            <clipPath id="d9-panel">
+              <path d="M34 36 H407 L403 42 397 41 393 48 388 47 384 55 379 57 376 64 371 67 368 74 363 77 359 86 355 89 351 97 347 101 343 110 339 113 335 120 331 130 H34 Z" />
+            </clipPath>
+          </defs>
+          <g clip-path="url(#d9-frame)">
+            <rect x="17" y="6" width="526" height="124" fill="var(--d9-paper, #F1EADC)" />
+            <g clip-path="url(#d9-panel)">
+              <rect x="34" y="36" width="375" height="94" fill="url(#d9-halftone)" />
+            </g>
+            <path d="M34 130 V117 L47 115 56 117 67 113 79 115 91 112 104 114 116 116 129 113 141 116 154 114 167 112 181 115 194 113 207 117 220 114 233 118 247 116 260 119 273 117 286 120 299 118 311 121 324 119 336 122 349 120 362 123 374 121 385 124 393 123 V130 Z" fill="var(--d9-tear, #F9F4E8)" />
+            <path d="M436 33 H469" stroke="var(--d9-note, #42698A)" stroke-width="1.1" />
+            <text x="42" y="95" font-family="'Didot','Bodoni 72','Baskerville',serif" font-weight="400" font-size="112" letter-spacing="-0.04em" fill="var(--d9-ink, #1F405E)">Bong</text>
+            <text x="312" y="95" font-family="'Didot','Bodoni 72','Baskerville',serif" font-weight="400" font-size="112" letter-spacing="-0.04em" fill="var(--d9-ink, #1F405E)">AI</text>
+            <rect x="17.5" y="6.5" width="525" height="123" rx="3" fill="none" stroke="var(--d9-rule, #9DB7CA)" stroke-width="1" />
+          </g>
+        </svg>
+        <svg v-else-if="bongTitleVariant === '3A'" class="bp-title" viewBox="0 0 400 134" role="img" aria-label="Bong AI" xmlns="http://www.w3.org/2000/svg">
+          <rect class="cut" x="205" y="37" width="188" height="95" />
+          <text class="slant" x="17" y="87" transform="rotate(-2 17 87)" textLength="229" lengthAdjust="spacingAndGlyphs">Bong</text>
+          <text x="252" y="115" font-size="86" fill="#141b2d" textLength="102" lengthAdjust="spacingAndGlyphs">AI</text>
+        </svg>
+        <svg v-else class="bp-title" viewBox="0 0 400 134" role="img" aria-label="Bong AI" xmlns="http://www.w3.org/2000/svg">
+          <path fill="#2348c8" d="M8 31 277 3 228 110 25 99Z" />
+          <path fill="#f2c12e" d="M228 110 277 3 275 73Z" />
+          <text class="slant" x="37" y="86" font-size="91" fill="#fff9ec" textLength="196" lengthAdjust="spacingAndGlyphs" transform="rotate(-3 37 86)">Bong</text>
+          <text x="256" y="126" font-size="102" textLength="131" lengthAdjust="spacingAndGlyphs">AI</text>
+        </svg>
+      </div>
       <KimiInteractionCards v-if="(selected || draftMode) && !hubLanding && hubNavVisible && kimi.interactionList.length" :interactions="kimi.interactionList" @resolved="scheduleSettle(160)" />
       <KimiComposer :key="chatMode" ref="composerRef" v-if="(selected || draftMode)" v-show="hubNavVisible" :project-id="composerProjectId" :session="selected" :draft-mode="draftMode" :draft-owner="draftOwnerId" :pending-session-id="pendingSessionApiId" :roots="kimiRoots" :disabled="importedReadOnly" :hub-mode="globalMode" @sent="onComposerSent" @error="onComposerError" @fork="forkCurrent" @login="openKimiSettings('account')" @expand="composerExpanded = $event" @preview-image="openImagePreview" @browse-plugins="onBrowsePlugins" />
       <div v-if="globalMode && hubTab !== 'chat'" class="bp-hub-ai-main-host"><slot name="hub-panels" /></div>
@@ -6018,8 +6139,15 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
 .bp-hub-folder-modal input:focus { border-color: var(--bm-primary); box-shadow: 0 0 0 3px color-mix(in srgb, var(--bm-primary) 12%, transparent); }
 .bp-hub-folder-modal-foot { display: flex; justify-content: flex-end; gap: 8px; }
 .bp-chat-main.is-hub-landing { justify-content: center; padding-bottom: 8vh; }
-.bp-chat-main.is-hub-landing > .bp-hub-landing-hero { display: flex; justify-content: center; width: 100%; margin-bottom: 24px; }
-.bp-hub-landing-word { font-size: 44px; font-weight: 800; letter-spacing: .12em; line-height: 1; color: var(--bm-text-primary); user-select: none; }
+.bp-chat-main.is-hub-landing > .bp-hub-landing-hero { display: flex; align-items: center; justify-content: center; width: 100%; margin-bottom: 24px; }
+.bp-hub-landing-hero .bp-title-doodle { --bp-ink: #182338; display: block; height: clamp(78px, 10.5vh, 112px); width: auto; max-width: 100%; aspect-ratio: 560 / 136; margin: 0; overflow: visible; animation: bpTitleSettle .72s cubic-bezier(.22,.61,.36,1) both; }
+.bp-hub-landing-hero .bp-title { --bp-ink: #182338; display: block; height: clamp(78px, 10.5vh, 112px); width: auto; max-width: 100%; aspect-ratio: 400 / 134; margin: 0; overflow: visible; fill: var(--bp-ink); font: 400 108px Didot,'Bodoni 72',Baskerville,'Hoefler Text',serif; letter-spacing: -.045em; animation: bpTitleSettle .7s cubic-bezier(.22,.61,.36,1) both; }
+.bp-hub-landing-hero .bp-title .slant { font-style: italic; }
+.bp-hub-landing-hero .bp-title .cut { clip-path: polygon(51% 39%, 98% 27%, 93% 95%, 55% 98%); fill: #f2c12e; }
+.bp-hub-landing-hero .bp-d9 { --d9-paper: #F1EADC; --d9-ink: #1F405E; --d9-ht: #B4CBDC; --d9-dot: #86A8C2; --d9-tear: #F9F4E8; --d9-note: #42698A; --d9-rule: #9DB7CA; }
+.bp-hub-landing-hero .bp-d4 .bp-d4-ai { fill: #E5482D; }
+@keyframes bpTitleSettle { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) { .bp-hub-landing-hero .bp-title, .bp-hub-landing-hero .bp-title-doodle { animation: none; } }
 .bp-chat .bp-chat-main.is-hub-landing > .bp-kimi-composer { width: min(calc(100% - 48px), 760px) !important; max-width: 760px !important; margin: 0 auto !important; }
 .bp-hub-side-sec { display: inline-flex; align-items: center; align-self: flex-start; gap: 4px; height: 28px; margin: 8px 0 4px 4px; padding: 0 8px; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-muted); font-size: 12px; font-weight: 600; cursor: pointer; }
 .bp-hub-side-sec:first-child { margin-top: 0; }
