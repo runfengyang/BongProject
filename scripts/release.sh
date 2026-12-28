@@ -18,7 +18,9 @@ fi
 export GIT_TERMINAL_PROMPT=0
 REPO="${GH_REPO:-$(gh repo view --json nameWithOwner -q .nameWithOwner </dev/null)}"
 
-npm version "$VERSION" --no-git-tag-version
+if [ "$(node -p "require('./package.json').version")" != "$VERSION" ]; then
+  npm version "$VERSION" --no-git-tag-version
+fi
 npm run build:release:mac -- --variant=public
 git add package.json package-lock.json
 git diff --cached --quiet || git commit -m "chore: release v$VERSION"

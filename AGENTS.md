@@ -66,7 +66,7 @@ Bundled runtime resources are intentionally git-ignored and must exist locally f
 ## Release flow
 
 - Repo: `https://github.com/runfengyang/BongProject` (public, owner `runfengyang`, default branch `main`, license MIT).
-- `scripts/release.sh` / `npm run release -- 1.0.10 "notes"` (**public release only**):
+- `scripts/release.sh` / `npm run release -- 1.0.10 "notes"` (**public release only**; 多行 notes 直接跑 `bash scripts/release.sh <ver> "$NOTES"`，`npm run release --` 会把多行 `$2` 按空白拆散；脚本已幂等支持版本号提前 bump 好的情况——版本相同跳过 `npm version`、无暂存差异跳过 commit):
   - requires a clean working tree and `GIT_TERMINAL_PROMPT=0`;
   - `npm version <ver> --no-git-tag-version`, builds ONLY public zip (`npm run build:release:mac -- --variant=public` → `dist-electron/BongProject-<ver>-arm64-mac.zip`), commits `package.json`/`package-lock.json` (`chore: release v<ver>`);
   - writes notes file (custom notes or recent commits + public package description + first-install `sudo ditto` command);
