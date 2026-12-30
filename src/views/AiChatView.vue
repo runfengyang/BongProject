@@ -31,6 +31,7 @@ import KimiSideChat from '../components/kimi/KimiSideChat.vue'
 import KimiCommentChip from '../components/kimi/KimiCommentChip.vue'
 import PluginGlyph from '../components/kimi/PluginGlyph.vue'
 import { pluginGlyphKind } from '../utils/plugin-glyph.mjs'
+import { splitPluginMarkers, stripPluginMarkers } from '../utils/plugin-inline.mjs'
 import SelectionCommentPopover from '../components/kimi/SelectionCommentPopover.vue'
 import ChatEmojiPicker from '../components/kimi/ChatEmojiPicker.vue'
 import { parseWechatEmoji, wechatEmojiSrc } from '../utils/wechat-emoji.mjs'
@@ -536,7 +537,8 @@ const pendingMessages = computed(() => visiblePending.value.map((item, index) =>
       images: attachments.filter(attachment => attachment.kind === 'image').map(attachment => ({ ...attachment, src: '' })),
       attachments,
       skills,
-      ...(item.plugin ? { plugin: item.plugin } : {})
+      ...(item.plugin ? { plugin: item.plugin } : {}),
+      ...(Array.isArray(item.plugins) && item.plugins.length ? { plugins: item.plugins } : {})
     }
   }
 }))
@@ -1259,22 +1261,43 @@ function userMessageParts(message) {
   const content = String(message?.content || '')
   const skills = userSkills(message)
   const pluginBadge = userPluginBadge(message)
-  const key = `${content}\u0000${skills.map(skill => skill.name).join('\u0001')}\u0000${pluginBadge ? `${pluginBadge.packageName}:${pluginBadge.label}:${pluginBadge.icon || ''}` : ''}`
+  const pluginMetaList = [
+    ...(Array.isArray(message?.metadata?.plugins) ? message.metadata.plugins : []),
+    ...(pluginBadge ? [pluginBadge] : [])
+  ].filter(Boolean)
+  const key = `${content}\u0000${skills.map(skill => skill.name).join('\u0001')}\u0000${pluginBadge ? `${pluginBadge.packageName}:${pluginBadge.label}:${pluginBadge.icon || ''}` : ''}\u0000${pluginMetaList.map(p => `${p.packageName || ''}:${p.label || ''}:${p.icon || ''}`).join('\u0002')}`
   const cached = userSegmentCache.get(key)
   if (cached) return cached
   let base = []
   if (content) base = content.includes('评论') ? parseCommentSegments(content) : [{ type: 'text', text: content }]
+  const resolveInlinePlugin = label => {
+    const needle = String(label || '').toLowerCase()
+    const hit = pluginMetaList.find(p => String(p.label || '').toLowerCase() === needle || String(p.packageName || '').toLowerCase() === needle)
+    if (hit) {
+      const hitLabel = String(hit.label || label).trim()
+      return { label: hitLabel, packageName: String(hit.packageName || hitLabel), ...(hit.icon ? { icon: String(hit.icon) } : {}) }
+    }
+    return { label: String(label || '').trim(), packageName: String(label || '').trim() }
+  }
   const segments = []
   const matched = new Set()
+  let hasInlinePlugin = false
   for (const segment of base) {
-    if (segment.type !== 'text' || !skills.length) { segments.push(segment); continue }
-    const split = splitSkillTokens(segment.text, skills)
-    for (const piece of split.segments) {
-      if (piece.type === 'skill') matched.add(piece.skill.name.toLowerCase())
-      segments.push(piece)
+    if (segment.type !== 'text') { segments.push(segment); continue }
+    const skillPieces = skills.length ? splitSkillTokens(segment.text, skills).segments : [{ type: 'text', text: segment.text }]
+    for (const piece of skillPieces) {
+      if (piece.type !== 'text') {
+        matched.add(piece.skill.name.toLowerCase())
+        segments.push(piece)
+        continue
+      }
+      for (const p of splitPluginMarkers(piece.text, resolveInlinePlugin)) {
+        if (p.type === 'plugin') hasInlinePlugin = true
+        segments.push(p)
+      }
     }
   }
-  if (pluginBadge) segments.unshift({ type: 'plugin', plugin: pluginBadge }, { type: 'text', text: ' ' })
+  if (!hasInlinePlugin && pluginBadge) segments.unshift({ type: 'plugin', plugin: pluginBadge }, { type: 'text', text: ' ' })
   const parts = { segments, trailingSkills: skills.filter(skill => !matched.has(skill.name.toLowerCase()) && !(pluginBadge && (skill.name === pluginBadge.packageName || skill.name === pluginBadge.label))) }
   if (userSegmentCache.size > 400) userSegmentCache.clear()
   userSegmentCache.set(key, parts)
@@ -1297,7 +1320,8 @@ function isLongUser(message) {
       return segments.reduce((sum, segment) => sum + (segment.type === 'comment' ? segment.comment.length + 40 : segment.text?.length || 0), 0) > 360
     }
   }
-  return content.length > 360 || content.split('\n').length > 7
+  const plain = stripPluginMarkers(content)
+  return plain.length > 360 || plain.split('\n').length > 7
 }
 function imageKey(message, index) {
   return `${message.seq}:${index}`
@@ -3254,12 +3278,24 @@ async function undoTurn() {
       const kept = messages.filter(message => !removed.has(String(message.metadata?.turnId || '')))
       if (kept.length !== messages.length) selected.value = { ...selected.value, messages: kept }
     }
-    const restoredText = result?.restoredText || String(lastUser?.message?.content || '')
-    if (restoredText) {
-      await nextTick()
-      composerRef.value?.restoreText?.(restoredText)
+    const msgMeta = lastUser?.message?.metadata || {}
+    const fallbackDraft = {
+      text: String(lastUser?.message?.content || ''),
+      attachments: (Array.isArray(msgMeta.attachments) ? msgMeta.attachments : []).map(a => ({
+        ...a,
+        fileId: a.fileId || a.file_id || '',
+        previewUrl: a.previewUrl || a.src || ''
+      })).filter(a => a.fileId),
+      plugin: msgMeta.plugin || null,
+      plugins: Array.isArray(msgMeta.plugins) ? msgMeta.plugins : []
     }
-    showToast('已撤回上一轮，消息已放回输入框')
+    const rDraft = result?.restoredDraft
+    const draft = rDraft && (rDraft.text || rDraft.attachments?.length || rDraft.plugin) ? rDraft : fallbackDraft
+    if (draft.text || draft.attachments.length || draft.plugin) {
+      await nextTick()
+      composerRef.value?.restoreDraft?.(draft)
+    }
+    showToast('已撤回上一轮，文字、附件与插件已放回输入框')
     // 索引同步（要重新拉整条 OpenCode 会话）和取新历史都放到后台，不阻塞撤回反馈
     const projectId = props.projectId
     refreshIndex().then(async () => {

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, render, watch } from 'vue'
 import { useKimiLiveStore } from '../../stores/kimi-live-store'
 import { errorMessage } from '../../stores/project-store'
 import { useVoiceInput, VOICE_WAVE_BARS } from '../../utils/voice-input'
@@ -15,6 +15,7 @@ import { pluginGlyphKind } from '../../utils/plugin-glyph.mjs'
 import { formatCommentMessage } from '../../utils/chat-comment.mjs'
 import { blockStats, formatCharCount, makePasteBlock, makeQuoteBlock, normalizeBlockText, shouldCollapsePaste } from '../../utils/paste-block.mjs'
 import { extractSkillInvocation, replaceSlashToken, slashTokenAt } from '../../utils/slash-skill.mjs'
+import { expandEditorTokens, formatPluginMarker, isPluginTokenChar, markersToEditorText, stripExternalPluginChars, stripPluginMarkers } from '../../utils/plugin-inline.mjs'
 
 const props = defineProps({
   projectId: { type: Number, required: true },
@@ -31,6 +32,16 @@ const emit = defineEmits(['sent', 'error', 'fork', 'login', 'expand', 'preview-i
 const store = useKimiLiveStore()
 const draftKernel = computed(() => store.kernelSource)
 const text = ref('')
+const tokenPlugins = ref(new Map())
+const inlinePlugins = computed(() => {
+  const list = []
+  const map = tokenPlugins.value
+  for (const ch of text.value) {
+    if (map.has(ch)) list.push(map.get(ch))
+  }
+  return list
+})
+const inlinePluginCount = computed(() => inlinePlugins.value.length)
 const commentQuote = ref('')
 const commentBody = ref('')
 const textBlocks = ref([])
@@ -273,7 +284,7 @@ function focus() {
 function syncCaret() {
   const element = textarea.value
   if (!element) return
-  if (element.value === text.value) caretPos = element.selectionStart ?? caretPos
+  caretPos = readEditorSelection(element).start
 }
 
 function setCaret(position) {
@@ -281,8 +292,9 @@ function setCaret(position) {
   nextTick(() => {
     const element = textarea.value
     if (!element) return
+    syncEditorDomNow()
     element.focus()
-    element.setSelectionRange(caretPos, caretPos)
+    setEditorSelection(element, caretPos, caretPos)
     updateSlash()
     updateMention()
   })
@@ -294,7 +306,7 @@ function updateSlash() {
     return
   }
   const element = textarea.value
-  const position = element && element.value === text.value ? (element.selectionStart ?? caretPos) : caretPos
+  const position = element ? readEditorSelection(element).start : caretPos
   caretPos = position
   const token = slashTokenAt(text.value, position)
   if (token) {
@@ -319,7 +331,7 @@ function updateMention() {
   if (menu.value === 'slash') return
   const element = textarea.value
   if (!element) return
-  const position = element.value === text.value ? (element.selectionStart ?? caretPos) : caretPos
+  const position = element ? readEditorSelection(element).start : caretPos
   const before = text.value.slice(0, position)
   const match = /(?:^|\s)@([^\s@]*)$/.exec(before)
   if (!match) {
@@ -358,7 +370,7 @@ async function searchMentions() {
 function pickMention(item) {
   if (!item?.path) return
   const element = textarea.value
-  const caret = element?.selectionStart ?? text.value.length
+  const caret = element ? readEditorSelection(element).start : text.value.length
   const start = mentionStart.value >= 0 ? mentionStart.value : caret
   const inserted = `@${item.path}${item.kind === 'dir' ? '/' : ''}`
   text.value = `${text.value.slice(0, start)}${inserted} ${text.value.slice(caret)}`
@@ -369,7 +381,7 @@ function pickMention(item) {
 
 function activeSlashToken() {
   const element = textarea.value
-  const position = element && element.value === text.value ? (element.selectionStart ?? caretPos) : caretPos
+  const position = element ? readEditorSelection(element).start : caretPos
   return slashTokenAt(text.value, position)
 }
 
@@ -410,8 +422,9 @@ function insertDictation(value) {
   const piece = String(value || '').trim()
   if (!piece) return
   const element = textarea.value
-  const start = element?.selectionStart ?? text.value.length
-  const end = element?.selectionEnd ?? start
+  const selRange = readEditorSelection(element)
+  const start = selRange.start
+  const end = selRange.end
   const before = text.value.slice(0, start)
   const after = text.value.slice(end)
   const lead = before && !/\s$/.test(before) ? ' ' : ''
@@ -472,7 +485,7 @@ const {
   onCancel: clearDictation
 })
 const voiceClock = computed(() => `${Math.floor(voiceElapsed.value / 60)}:${String(voiceElapsed.value % 60).padStart(2, '0')}`)
-const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (Boolean(text.value.trim()) || Boolean(commentQuote.value) || textBlocks.value.length > 0 || attachments.value.length > 0 || Boolean(selectedPlugin.value)) && !sending.value && uploading.value === 0)
+const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (Boolean(text.value.trim()) || Boolean(commentQuote.value) || textBlocks.value.length > 0 || attachments.value.length > 0 || inlinePluginCount.value > 0) && !sending.value && uploading.value === 0)
 const voicePercent = computed(() => voiceProgress.value.total
   ? Math.max(1, Math.round((voiceProgress.value.received / voiceProgress.value.total) * 100))
   : 0)
@@ -481,7 +494,7 @@ watch(voicePhase, (next, previous) => {
   if (next === 'recording') {
     suppressDictation = false
     const element = textarea.value
-    const caret = element?.selectionStart ?? text.value.length
+    const caret = element ? readEditorSelection(element).start : text.value.length
     voiceAnchor.value = { start: caret, end: caret }
     liveSeen.value = 0
     return
@@ -645,21 +658,406 @@ async function copyActiveBlock() {
 
 // Undo in Kimi Code puts the withdrawn message back into the composer so it can
 // be edited and sent again.
-function restoreText(value) {
-  const piece = String(value || '')
-  if (!piece.trim()) return
-  const current = text.value.trim()
-  if (!current) text.value = piece
-  else if (!current.includes(piece)) text.value = `${piece}\n\n${current}`
+// ---- 行内插件 token 与 contenteditable 编辑器的纯 DOM 读写辅助（模型层 text 用单个 PUA 字符代表一个胶囊） ----
+let composingText = false
+
+function nodeModelLength(node) {
+  if (!node) return 0
+  if (node.nodeType === 3) return (node.nodeValue || '').length
+  if (node.nodeType !== 1) return 0
+  if (node.dataset?.tchar) return 1
+  if (node.tagName === 'BR') return 1
+  let sum = (node.tagName === 'DIV' || node.tagName === 'P') && node.previousSibling ? 1 : 0
+  for (const child of node.childNodes) sum += nodeModelLength(child)
+  return sum
+}
+
+function readNodeModelText(node) {
+  if (!node) return ''
+  if (node.nodeType === 3) return node.nodeValue || ''
+  if (node.nodeType !== 1) return ''
+  if (node.dataset?.tchar) return node.dataset.tchar
+  if (node.tagName === 'BR') return '\n'
+  let out = (node.tagName === 'DIV' || node.tagName === 'P') && node.previousSibling ? '\n' : ''
+  for (const child of node.childNodes) out += readNodeModelText(child)
+  return out
+}
+
+function readEditorText(element) {
+  if (!element) return ''
+  let out = ''
+  for (const child of element.childNodes) out += readNodeModelText(child)
+  return out
+}
+
+function readPointOffset(element, targetNode, targetOffset) {
+  if (!element || !targetNode || !element.contains(targetNode)) return null
+  const locate = current => {
+    if (targetNode === current) {
+      let s = 0
+      const count = Math.min(targetOffset, current.childNodes.length)
+      for (let i = 0; i < count; i += 1) s += nodeModelLength(current.childNodes[i])
+      return s
+    }
+    let s = 0
+    for (const child of current.childNodes) {
+      if (child === targetNode || child.contains?.(targetNode)) {
+        if (child.nodeType === 1 && child.dataset?.tchar) {
+          if (targetNode === child && targetOffset === 0) return s
+          return targetNode === child ? s + 1 : s
+        }
+        if (child.nodeType === 3) return s + Math.min(targetOffset, (child.nodeValue || '').length)
+        const inner = locate(child)
+        return inner == null ? null : s + inner
+      }
+      s += nodeModelLength(child)
+    }
+    return null
+  }
+  return locate(element)
+}
+
+function readEditorSelection(element) {
+  const fallback = Math.max(0, Math.min(text.value.length, Number(caretPos) || 0))
+  if (!element) return { start: fallback, end: fallback }
+  const sel = window.getSelection()
+  if (!sel || sel.rangeCount === 0 || !sel.anchorNode || !sel.focusNode || !element.contains(sel.anchorNode) || !element.contains(sel.focusNode)) {
+    return { start: fallback, end: fallback }
+  }
+  const a = readPointOffset(element, sel.anchorNode, sel.anchorOffset)
+  const b = readPointOffset(element, sel.focusNode, sel.focusOffset)
+  if (a == null || b == null) return { start: fallback, end: fallback }
+  return { start: Math.min(a, b), end: Math.max(a, b) }
+}
+
+function pointAtEditorOffset(element, targetOffset) {
+  const total = readEditorText(element).length
+  let remaining = Math.max(0, Math.min(Number(targetOffset) || 0, total))
+  let prevBoundary = { node: element, offset: 0 }
+  const children = [...element.childNodes]
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i]
+    const len = nodeModelLength(child)
+    prevBoundary = { node: element, offset: i }
+    if (child.nodeType === 3) {
+      if (remaining <= (child.nodeValue || '').length) return { node: child, offset: remaining }
+      remaining -= (child.nodeValue || '').length
+    } else {
+      if (remaining === 0) return { node: element, offset: i }
+      if (remaining < len) {
+        const inner = pointAtEditorOffset(child, remaining)
+        if (inner) return inner
+      }
+      remaining -= len
+    }
+  }
+  return { node: element, offset: element.childNodes.length }
+}
+
+function setEditorSelection(element, start, end = start) {
+  if (!element) return
+  const max = readEditorText(element).length
+  const a = Math.max(0, Math.min(max, Number(start) || 0))
+  const b = Math.max(0, Math.min(max, Number(end) || 0))
+  const p1 = pointAtEditorOffset(element, a)
+  const p2 = pointAtEditorOffset(element, b)
+  const sel = window.getSelection()
+  if (!sel || !p1 || !p2) return
+  try {
+    const range = document.createRange()
+    range.setStart(p1.node, p1.offset)
+    range.setEnd(p2.node, p2.offset)
+    sel.removeAllRanges()
+    sel.addRange(range)
+  } catch { /* ignore detached nodes */ }
+}
+
+function buildInlinePluginChip(ch) {
+  const info = tokenPlugins.value.get(ch) || { label: '插件' }
+  const label = String(info.label || info.packageName || '插件')
+  const span = document.createElement('span')
+  span.className = 'bp-kimi-inline-plugin'
+  span.setAttribute('contenteditable', 'false')
+  span.dataset.tchar = ch
+  span.title = info.shortDescription ? `${label} · ${info.shortDescription}` : `已插入插件：${label}`
+
+  const iconWrap = document.createElement('span')
+  iconWrap.className = 'bp-kimi-inline-plugin-icon'
+  render(h(PluginGlyph, { icon: info.icon || '', kind: pluginGlyphKind(info.packageName || label), size: 16 }), iconWrap)
+  span.appendChild(iconWrap)
+
+  const name = document.createElement('span')
+  name.className = 'bp-kimi-inline-plugin-name'
+  name.textContent = label
+  span.appendChild(name)
+
+  const remove = document.createElement('span')
+  remove.className = 'bp-kimi-inline-plugin-x'
+  remove.setAttribute('data-remove-token', '1')
+  remove.setAttribute('role', 'button')
+  remove.setAttribute('aria-label', `移除插件 ${label}`)
+  remove.textContent = '×'
+  span.appendChild(remove)
+  return span
+}
+
+function syncEditorDomNow() {
+  const element = textarea.value
+  if (!element || composingText) return
+  for (const slot of element.querySelectorAll('.bp-kimi-inline-plugin-icon')) {
+    try { render(null, slot) } catch { /* ignore unmount */ }
+  }
+  element.replaceChildren()
+  const map = tokenPlugins.value
+  const value = String(text.value || '')
+  let buffer = ''
+  const flushText = () => {
+    if (buffer) { element.appendChild(document.createTextNode(buffer)); buffer = '' }
+  }
+  for (const ch of value) {
+    if (isPluginTokenChar(ch) && map.has(ch)) {
+      flushText()
+      element.appendChild(buildInlinePluginChip(ch))
+    } else {
+      buffer += ch
+    }
+  }
+  flushText()
+}
+
+function pruneTokenMap(value) {
+  if (!tokenPlugins.value.size) return
+  const next = new Map()
+  let changed = false
+  for (const [ch, info] of tokenPlugins.value) {
+    if (value.includes(ch)) next.set(ch, info)
+    else changed = true
+  }
+  if (changed) tokenPlugins.value = next
+}
+
+function allocTokenChar() {
+  for (let code = 0xe000; code <= 0xe1ff; code += 1) {
+    const ch = String.fromCharCode(code)
+    if (!text.value.includes(ch) && !tokenPlugins.value.has(ch)) return ch
+  }
+  return ''
+}
+
+function resolvePluginInfo(label, hint = null) {
+  const clean = String(label || '').trim()
+  const catalogHit = (plusPlugins.value || []).find(p => p.label === clean || p.packageName === clean)
+  const source = hint && (hint.label === clean || hint.packageName === clean) ? hint : (catalogHit || hint || {})
+  const resolvedLabel = String(source.label || clean || '插件')
+  return {
+    packageName: String(source.packageName || clean || resolvedLabel),
+    label: resolvedLabel,
+    shortDescription: String(source.shortDescription || ''),
+    icon: String(source.icon || '')
+  }
+}
+
+// 把含 {{plugin:名称}} 的外部字符串转成编辑器 PUA 表示并登记插件信息（用于恢复草稿/撤回/历史/重试）。
+function ingestMarkersIntoEditor(rawText, hintPlugins = []) {
+  const hints = Array.isArray(hintPlugins) ? hintPlugins : []
+  const nextMap = new Map(tokenPlugins.value)
+  const used = new Set([...String(rawText || '')])
+  const alloc = () => {
+    for (let code = 0xe000; code <= 0xe1ff; code += 1) {
+      const c = String.fromCharCode(code)
+      if (!used.has(c) && !nextMap.has(c)) { used.add(c); return c }
+    }
+    return ''
+  }
+  const converted = markersToEditorText(String(rawText || ''), label => {
+    const ch = alloc()
+    if (ch) {
+      const hint = hints.find(h => String(h?.label || '') === label || String(h?.packageName || '') === label)
+      nextMap.set(ch, resolvePluginInfo(label, hint))
+    }
+    return ch
+  })
+  tokenPlugins.value = nextMap
+  return converted.value
+}
+
+function removeInlineToken(ch) {
+  const index = text.value.indexOf(ch)
+  if (index < 0) return
+  text.value = `${text.value.slice(0, index)}${text.value.slice(index + 1)}`
+  const nextMap = new Map(tokenPlugins.value)
+  nextMap.delete(ch)
+  tokenPlugins.value = nextMap
+  syncEditorDomNow()
   menu.value = ''
   nextTick(() => {
     resize()
-    setCaret(text.value.length)
+    setCaret(index)
     focus()
   })
 }
 
-defineExpose({ appendMention, appendText, appendQuote, appendComment, restoreText, focus, flushDraft: () => saveDraftSnapshot(true) })
+function onEditorMouseDown(event) {
+  const removeBtn = event.target?.closest?.('[data-remove-token]')
+  if (!removeBtn) return
+  event.preventDefault()
+  event.stopPropagation()
+  const ch = removeBtn.closest('[data-tchar]')?.dataset?.tchar || ''
+  if (ch) removeInlineToken(ch)
+}
+
+function onEditorInput() {
+  const element = textarea.value
+  if (!element || composingText) return
+  const value = readEditorText(element)
+  pruneTokenMap(value)
+  text.value = value
+  syncCaret()
+  if (element.querySelector('div, p, br')) {
+    nextTick(() => {
+      if (textarea.value && !composingText && readEditorText(textarea.value) === value) syncEditorDomNow()
+    })
+  }
+  if (!value && element.childNodes.length) {
+    nextTick(() => {
+      if (textarea.value && readEditorText(textarea.value) === '' && textarea.value.childNodes.length && !text.value) textarea.value.replaceChildren()
+    })
+  }
+}
+
+function onCompositionStart() {
+  composingText = true
+}
+
+function onCompositionEnd() {
+  composingText = false
+  onEditorInput()
+}
+
+function insertPlainAtCaret(value) {
+  const element = textarea.value
+  if (!element) return
+  const textToInsert = String(value || '')
+  if (!textToInsert) return
+  element.focus()
+  if (textToInsert.includes('\n')) {
+    // Chromium 的 insertText 遇 \n 会生成 <div> 块导致模型丢换行；直接插入带 pre-wrap 的纯文本节点保持单一 \n 字符。
+    const { start, end } = readEditorSelection(element)
+    const sel = window.getSelection()
+    if (sel && sel.rangeCount) {
+      try {
+        sel.deleteFromDocument()
+        const range = document.createRange()
+        const point = pointAtEditorOffset(element, start)
+        if (point) {
+          range.setStart(point.node, point.offset)
+          range.collapse(true)
+          const node = document.createTextNode(textToInsert)
+          range.insertNode(node)
+          range.setStartAfter(node)
+          range.collapse(true)
+          sel.removeAllRanges()
+          sel.addRange(range)
+          onEditorInput()
+          return
+        }
+      } catch { /* fall through */ }
+    }
+    text.value = `${text.value.slice(0, start)}${textToInsert}${text.value.slice(end)}`
+    setCaret(start + textToInsert.length)
+    return
+  }
+  const ok = document.execCommand('insertText', false, textToInsert)
+  if (!ok) {
+    const { start, end } = readEditorSelection(element)
+    text.value = `${text.value.slice(0, start)}${textToInsert}${text.value.slice(end)}`
+    setCaret(start + textToInsert.length)
+  }
+}
+
+async function insertInlinePluginAtCaret(p) {
+  if (!p) return
+  let target = p
+  if (!target.ready) {
+    pluginBusyId.value = target.packageName
+    plusPluginError.value = ''
+    try {
+      const res = await hubToolsApi.repairPlugin({ packageName: target.packageName })
+      await loadPlusPlugins({ silent: true })
+      if (res?.plugin?.ready || res?.ok) {
+        target = { ...target, ...(res.plugin || {}), ready: true }
+      } else {
+        plusPluginError.value = res?.postinstall?.error || res?.plugin?.statusError || '插件未就绪，无法调用'
+        return
+      }
+    } catch (failure) {
+      plusPluginError.value = errorMessage(failure)
+      return
+    } finally {
+      pluginBusyId.value = ''
+    }
+  }
+  let ch = allocTokenChar()
+  if (!ch) return
+  const info = { packageName: target.packageName, label: target.label || target.packageName, shortDescription: target.shortDescription || '', icon: target.icon || '' }
+  const nextMap = new Map(tokenPlugins.value)
+  nextMap.set(ch, info)
+  tokenPlugins.value = nextMap
+  const element = textarea.value
+  const { start, end } = element ? readEditorSelection(element) : { start: text.value.length, end: text.value.length }
+  text.value = `${text.value.slice(0, start)}${ch}${text.value.slice(end)}`
+  plusMenuOpen.value = false
+  landingPluginMenuOpen.value = false
+  plusPluginError.value = ''
+  syncEditorDomNow()
+  nextTick(() => {
+    resize()
+    setCaret(start + 1)
+    focus()
+    scheduleSave()
+  })
+}
+
+function restoreDraft(draft = {}) {
+  const incomingText = String(draft.text || '')
+  const incomingAttachments = Array.isArray(draft.attachments) ? draft.attachments : []
+  let baseText = incomingText
+  if (!baseText.includes('{{plugin:') && draft.plugin && (draft.plugin.label || draft.plugin.packageName)) {
+    baseText = `${formatPluginMarker(draft.plugin.label || draft.plugin.packageName)} ${baseText}`.trim()
+  }
+  const cleanedBase = stripExternalPluginChars(baseText)
+  tokenPlugins.value = new Map()
+  text.value = ingestMarkersIntoEditor(cleanedBase, [...(draft.plugins || []), ...(draft.plugin ? [draft.plugin] : [])])
+
+  const merged = [...attachments.value]
+  for (const item of incomingAttachments) {
+    const fileId = String(item?.fileId || item?.file_id || '')
+    if (!fileId || merged.some(existing => existing.fileId === fileId)) continue
+    merged.push({
+      fileId,
+      name: String(item.name || '附件'),
+      mediaType: String(item.mediaType || item.media_type || ''),
+      size: Number(item.size) || 0,
+      kind: String(item.kind || 'file'),
+      previewUrl: String(item.previewUrl || item.src || '')
+    })
+  }
+  store.attachments = merged
+  menu.value = ''
+  syncEditorDomNow()
+  nextTick(() => {
+    resize()
+    setCaret(text.value.length)
+    focus()
+    scheduleSave()
+  })
+}
+
+function restoreText(value) {
+  restoreDraft({ text: String(value || '') })
+}
+
+defineExpose({ appendMention, appendText, appendQuote, appendComment, restoreText, restoreDraft, focus, flushDraft: () => saveDraftSnapshot(true) })
 function toggleContext() {
   menu.value = ''
   contextOpen.value = !contextOpen.value
@@ -714,7 +1112,7 @@ async function runCommand(id, options = {}) {
     if (store.busy) { notify('正在运行中，无法撤回'); return }
     try {
       const result = await store.undo()
-      restoreText(result?.restoredText)
+      restoreDraft(result?.restoredDraft || { text: result?.restoredText })
       emit('sent', { undo: true })
     } catch (failure) { localError.value = errorMessage(failure) }
     return
@@ -764,11 +1162,21 @@ async function submit(options = {}) {
   if (!canSend.value) return
   sending.value = true
   try {
-    const original = text.value.trim()
+    const original = expandEditorTokens(text.value, ch => tokenPlugins.value.get(ch)?.label || '').trim()
     const comment = commentQuote.value
     const commentText = commentBody.value.trim()
     const sentBlocks = [...textBlocks.value]
-    const activePlugin = selectedPlugin.value ? { ...selectedPlugin.value } : null
+    const pluginItems = []
+    const seenPluginKeys = new Set()
+    for (const ch of text.value) {
+      const info = tokenPlugins.value.get(ch)
+      if (!info) continue
+      const key = String(info.packageName || info.label)
+      if (seenPluginKeys.has(key)) continue
+      seenPluginKeys.add(key)
+      pluginItems.push({ packageName: info.packageName || info.label, label: info.label, ...(info.icon ? { icon: info.icon } : {}) })
+    }
+    const activePlugin = pluginItems[0] || null
     if (!original && !comment && !sentBlocks.length && !attachments.value.length && !activePlugin) return
     localError.value = ''
     const command = !comment && !sentBlocks.length && /^\/(plan|model|permission|compact|fork|undo)\s*$/.exec(original)
@@ -780,27 +1188,27 @@ async function submit(options = {}) {
           args: `${original.slice(0, invocation.start)}${original.slice(invocation.end)}`.trim() ? original : ''
         }
       : null
-    // 折叠的长文本/PDF 引用在发送时按完整内容拼回 prompt（引用块自带 > 与出处），输入框里始终只显示缩略胶囊。
     const blocksPrompt = sentBlocks.map(block => block.promptText || block.content).filter(Boolean).join('\n\n')
     const composed = [blocksPrompt, original].filter(Boolean).join('\n\n')
-    const effectiveText = original || (activePlugin ? `请使用「${activePlugin.label}」插件协助我。` : '')
+    const plainOnly = stripPluginMarkers(original).trim()
+    const effectiveText = plainOnly ? original : (activePlugin ? `${original ? `${original}\n` : ''}请使用选中的插件「${activePlugin.label}」协助我。` : original)
     const submission = comment
       ? formatCommentMessage(comment, [commentText, composed].filter(Boolean).join('\n\n'))
       : (invocation ? invocation.text : composed) || effectiveText
     const steer = isBusy.value && canSteer.value && !options.queue
     clearTimeout(saveTimer)
     text.value = ''
+    tokenPlugins.value = new Map()
     textBlocks.value = []
     openBlockId.value = ''
     historyIndex.value = -1
-    if (activePlugin) selectedPlugin.value = null
     store.dropDraft(draftStorageKey.value)
-    nextTick(resize)
+    nextTick(() => { syncEditorDomNow(); resize() })
     try {
       const pluginPayload = activePlugin
         ? { packageName: activePlugin.packageName, label: activePlugin.label, ...(activePlugin.icon ? { icon: activePlugin.icon } : {}) }
         : undefined
-      const result = await store.send({ text: submission, steer, skill, sessionId: props.draftMode ? '' : String(props.session?.source_session_id || ''), ...(pluginPayload ? { plugin: pluginPayload } : {}) })
+      const result = await store.send({ text: submission, steer, skill, sessionId: props.draftMode ? '' : String(props.session?.source_session_id || ''), ...(pluginPayload ? { plugin: pluginPayload } : {}), ...(pluginItems.length ? { plugins: pluginItems } : {}) })
       if (comment) {
         commentQuote.value = ''
         commentBody.value = ''
@@ -809,8 +1217,11 @@ async function submit(options = {}) {
       emit('sent', result)
       focus()
     } catch (failure) {
-      if (!text.value.trim()) text.value = original
-      if (activePlugin && !selectedPlugin.value) selectedPlugin.value = activePlugin
+      if (!text.value.trim()) {
+        tokenPlugins.value = new Map()
+        text.value = ingestMarkersIntoEditor(original, pluginItems)
+        syncEditorDomNow()
+      }
       if (!textBlocks.value.length) textBlocks.value = sentBlocks
       localError.value = errorMessage(failure)
       emit('error', localError.value, failure)
@@ -826,7 +1237,6 @@ const plusPlugins = ref([])
 const plusPluginsLoading = ref(false)
 const plusPluginError = ref('')
 const pluginBusyId = ref('')
-const selectedPlugin = ref(null)
 const hubToolsApi = window.electronAPI?.hubTools || null
 
 let plusLoadSeq = 0
@@ -847,10 +1257,14 @@ async function loadPlusPlugins({ silent = false } = {}) {
     const list = all.filter(p => !p.disabled)
     list.sort((a, b) => Number(b.ready) - Number(a.ready) || String(a.label || a.packageName).localeCompare(String(b.label || b.packageName)))
     plusPlugins.value = list
-    if (selectedPlugin.value) {
-      const cur = all.find(p => p.packageName === selectedPlugin.value.packageName)
-      if (!cur || cur.disabled) selectedPlugin.value = null
-      else selectedPlugin.value = { ...selectedPlugin.value, label: cur.label || cur.packageName, shortDescription: cur.shortDescription || '', icon: cur.icon || '' }
+    if (tokenPlugins.value.size) {
+      const nextMap = new Map()
+      for (const [ch, info] of tokenPlugins.value) {
+        const cur = all.find(p => p.packageName === info.packageName)
+        if (cur && !cur.disabled) nextMap.set(ch, { ...info, label: cur.label || info.label, shortDescription: cur.shortDescription || '', icon: cur.icon || '' })
+        else nextMap.set(ch, info)
+      }
+      tokenPlugins.value = nextMap
     }
     plusPluginError.value = ''
   } catch (failure) {
@@ -885,42 +1299,51 @@ function togglePlusMenu() {
 }
 
 async function choosePlusPlugin(p) {
-  if (!p || pluginBusyId.value || selectedPlugin.value?.packageName === p.packageName) {
-    if (selectedPlugin.value?.packageName === p.packageName) { selectedPlugin.value = null; plusMenuOpen.value = false }
-    return
-  }
-  if (p.ready) {
-    selectedPlugin.value = { packageName: p.packageName, label: p.label || p.packageName, shortDescription: p.shortDescription || '', icon: p.icon || '' }
-    plusMenuOpen.value = false
-    plusPluginError.value = ''
-    return
-  }
-  // 未就绪的插件先尝试补跑 postinstall 并重连，成功才挂上胶囊，绝不假装可调用。
-  pluginBusyId.value = p.packageName
-  plusPluginError.value = ''
-  try {
-    const res = await hubToolsApi.repairPlugin({ packageName: p.packageName })
-    await loadPlusPlugins({ silent: true })
-    if (res?.plugin?.ready || res?.ok) {
-      selectedPlugin.value = { packageName: p.packageName, label: res.plugin?.label || p.label || p.packageName, shortDescription: p.shortDescription || '', icon: res.plugin?.icon || p.icon || '' }
-      plusMenuOpen.value = false
-    } else {
-      plusPluginError.value = res?.postinstall?.error || res?.plugin?.statusError || '插件未就绪，无法调用'
-    }
-  } catch (failure) {
-    plusPluginError.value = errorMessage(failure)
-  } finally {
-    pluginBusyId.value = ''
-  }
+  if (!p || pluginBusyId.value) return
+  await insertInlinePluginAtCaret(p)
 }
 
 function browsePlugins(scope) {
   plusMenuOpen.value = false
+  landingPluginMenuOpen.value = false
   emit('browse-plugins', scope || 'installed')
 }
 
-function removeSelectedPlugin() {
-  selectedPlugin.value = null
+const landingPluginMenuOpen = ref(false)
+const landingPluginMenuPos = ref({ left: 0, top: 0 })
+const landingPluginBtnRef = ref(null)
+
+const landingPluginTiles = computed(() => {
+  return ['pdf', 'excel', 'word'].map(kind => {
+    const hit = plusPlugins.value.find(p => pluginGlyphKind(p.packageName || p.label) === kind)
+    return { kind, icon: hit?.icon || '', packageName: hit?.packageName || '' }
+  })
+})
+
+function onLandingPluginWindowResize() {
+  landingPluginMenuOpen.value = false
+  resize()
+}
+
+function toggleLandingPluginMenu() {
+  if (!props.hubMode || !props.draftMode) return
+  if (landingPluginMenuOpen.value) { landingPluginMenuOpen.value = false; return }
+  const btn = landingPluginBtnRef.value
+  if (btn) {
+    const rect = btn.getBoundingClientRect()
+    const width = 250
+    landingPluginMenuPos.value = {
+      left: Math.max(8, Math.min(window.innerWidth - width - 8, rect.left - 14)),
+      top: Math.min(window.innerHeight - 120, (btn.closest('.bp-kimi-hub-landing-bar')?.getBoundingClientRect().bottom || rect.bottom) + 6)
+    }
+  }
+  landingPluginMenuOpen.value = true
+  plusMenuOpen.value = false
+  folderMenuOpen.value = false
+  menu.value = ''
+  showTodo.value = false
+  showTasks.value = false
+  loadPlusPlugins({ silent: plusPlugins.value.length > 0 }).catch(() => {})
 }
 
 const folderMenuOpen = ref(false)
@@ -969,6 +1392,7 @@ function toggleFolderMenu() {
   if (folderMenuOpen.value) {
     menu.value = ''
     plusMenuOpen.value = false
+    landingPluginMenuOpen.value = false
     showTodo.value = false
     showTasks.value = false
     if (!hubDefaultCwd.value) loadHubDefaultCwd()
@@ -998,15 +1422,27 @@ async function pickBoundFolder() {
     localError.value = errorMessage(failure)
   }
 }
+async function createNewBoundFolder() {
+  folderMenuOpen.value = false
+  try {
+    const base = boundFolder.value || store.draft.cwd || hubDefaultCwd.value || ''
+    const res = await window.electronAPI?.createLocalFolder?.(base)
+    if (res && !res.canceled && res.path) await applyBoundFolder(res.path)
+  } catch (failure) {
+    localError.value = errorMessage(failure)
+  }
+}
+
 function unbindFolder() {
   applyBoundFolder('').catch(() => {})
 }
 
 function onPlusGlobalKeydown(event) {
-  if (event.key === 'Escape' && (plusMenuOpen.value || folderMenuOpen.value)) {
+  if (event.key === 'Escape' && (plusMenuOpen.value || folderMenuOpen.value || landingPluginMenuOpen.value)) {
     event.preventDefault()
     plusMenuOpen.value = false
     folderMenuOpen.value = false
+    landingPluginMenuOpen.value = false
   }
 }
 
@@ -1171,8 +1607,9 @@ function previewAttachment(item) {
 function mentionAttachment(item) {
   if (!item) return
   const element = textarea.value
-  const start = element?.selectionStart ?? text.value.length
-  const end = element?.selectionEnd ?? start
+  const selRange = readEditorSelection(element)
+  const start = selRange.start
+  const end = selRange.end
   const token = `@${String(item.name || '图片').trim()} `
   const before = text.value.slice(0, start)
   const after = text.value.slice(end)
@@ -1197,7 +1634,10 @@ function onPaste(event) {
   if (plain && shouldCollapsePaste(plain)) {
     event.preventDefault()
     addPasteBlock(plain)
+    return
   }
+  event.preventDefault()
+  if (plain) insertPlainAtCaret(stripExternalPluginChars(plain))
 }
 
 async function onDrop(event) {
@@ -1260,15 +1700,18 @@ function onKeydown(event) {
     return
   }
   if (event.key === 'Enter' && expanded.value) {
+    event.preventDefault()
     if (event.metaKey || event.ctrlKey) {
-      event.preventDefault()
       submit({ queue: false })
+    } else {
+      insertPlainAtCaret('\n')
     }
     return
   }
-  if (event.key === 'Enter' && !event.shiftKey) {
+  if (event.key === 'Enter') {
     event.preventDefault()
-    submit({ queue: event.metaKey || event.ctrlKey })
+    if (!event.shiftKey) submit({ queue: event.metaKey || event.ctrlKey })
+    else insertPlainAtCaret('\n')
     return
   }
   if (event.key === 'ArrowUp' && !text.value && !menu.value) {
@@ -1360,14 +1803,13 @@ async function runComposerAction(action) {
   closeComposerMenu()
   if (!element) return
   element.focus()
-  if (action === 'selectAll') { element.select(); return }
+  if (action === 'selectAll') { document.execCommand('selectAll'); return }
   if (action === 'paste') {
     let value = ''
     try { value = await (window.electronAPI?.readClipboardText?.() || Promise.resolve('')) } catch { value = '' }
     if (value) {
       if (shouldCollapsePaste(value)) { addPasteBlock(value); return }
-      element.focus()
-      document.execCommand('insertText', false, value)
+      insertPlainAtCaret(stripExternalPluginChars(value))
     }
     return
   }
@@ -1385,9 +1827,10 @@ function closeMenus(event) {
   const target = event?.target
   if (plusMenuOpen.value && !target?.closest?.('.bp-kimi-plus-menu') && !target?.closest?.('[data-menu="plus"]')) plusMenuOpen.value = false
   if (folderMenuOpen.value && !target?.closest?.('.bp-kimi-folder-menu') && !target?.closest?.('[data-menu="folder"]')) folderMenuOpen.value = false
+  if (landingPluginMenuOpen.value && !target?.closest?.('.bp-hub-bar-plugin-menu') && !target?.closest?.('[data-menu="landing-plugins"]')) landingPluginMenuOpen.value = false
   if (target?.closest?.('.bp-kimi-context-menu')) return
   if (contextMenu.value) contextMenu.value = null
-  if (target?.closest?.('.bp-kimi-composer, .bp-kimi-menu, .bp-kimi-todo-pop, .bp-kimi-task-pop')) return
+  if (target?.closest?.('.bp-kimi-composer, .bp-kimi-menu, .bp-hub-bar-plugin-menu, .bp-kimi-todo-pop, .bp-kimi-task-pop')) return
   if (menu.value) menu.value = ''
   if (showTodo.value) showTodo.value = false
   if (showTasks.value) { showTasks.value = false; stopTaskClock(); collapseTask() }
@@ -1410,7 +1853,8 @@ function saveDraftSnapshot(force = false, owner = activeDraft || draftOwnerNow()
     scope: ownerScope,
     kernel: ownerKernel,
     attachments: attachments.value.map(item => ({ fileId: item.fileId, name: item.name, mediaType: item.mediaType, size: item.size, kind: item.kind })),
-    plugin: selectedPlugin.value ? { ...selectedPlugin.value } : null,
+    plugin: inlinePlugins.value[0] ? { packageName: inlinePlugins.value[0].packageName, label: inlinePlugins.value[0].label, icon: inlinePlugins.value[0].icon || '' } : null,
+    pluginTokens: [...tokenPlugins.value.entries()].map(([ch, p]) => ({ ch, packageName: p.packageName || '', label: p.label || '', shortDescription: p.shortDescription || '', icon: p.icon || '' })),
     model: ownerDraft ? store.draft.model : '',
     thinking: ownerDraft ? store.draft.thinking : '',
     permissionMode: ownerDraft ? store.draft.permissionMode : '',
@@ -1428,14 +1872,27 @@ function scheduleSave() {
 function loadDraftSnapshot() {
   let saved = store.loadDraft(draftStorageKey.value)
   if (saved?.kernel && saved.kernel !== draftKernel.value) saved = null
-  text.value = saved?.scope === scope.value ? String(saved.text || '') : ''
+  const rawSavedText = saved?.scope === scope.value ? String(saved.text || '') : ''
+  const restoredMap = new Map()
+  if (Array.isArray(saved?.pluginTokens)) {
+    for (const item of saved.pluginTokens) {
+      if (item?.ch && isPluginTokenChar(item.ch) && rawSavedText.includes(item.ch)) {
+        restoredMap.set(item.ch, { packageName: String(item.packageName || ''), label: String(item.label || ''), shortDescription: String(item.shortDescription || ''), icon: String(item.icon || '') })
+      }
+    }
+  }
+  tokenPlugins.value = restoredMap
+  const legacyPrefix = !restoredMap.size && !rawSavedText.includes('{{plugin:') && saved?.scope === scope.value && saved?.plugin
+    ? `${formatPluginMarker(saved.plugin.label || saved.plugin.packageName)} `
+    : ''
+  text.value = ingestMarkersIntoEditor(legacyPrefix + rawSavedText, saved?.plugin ? [saved.plugin] : [])
   commentQuote.value = saved?.scope === scope.value ? String(saved.comment || '') : ''
   commentBody.value = saved?.scope === scope.value ? String(saved.commentBody || '') : ''
   textBlocks.value = saved?.scope === scope.value && Array.isArray(saved.textBlocks) ? saved.textBlocks.map(item => ({ ...item })) : []
   openBlockId.value = ''
   plusMenuOpen.value = false
   plusPluginError.value = ''
-  selectedPlugin.value = (saved?.scope === scope.value && saved.plugin) ? { ...saved.plugin } : null
+  landingPluginMenuOpen.value = false
   if (saved?.scope === scope.value) {
     store.attachments = Array.isArray(saved.attachments) ? saved.attachments.map(item => ({ ...item })) : []
     if (props.draftMode) {
@@ -1452,10 +1909,15 @@ function loadDraftSnapshot() {
   } else {
     store.clearAttachments()
   }
-  nextTick(() => { resize(); focus() })
+  nextTick(() => { syncEditorDomNow(); resize(); focus() })
 }
 
-watch(text, () => { resize(); updateSlash(); updateMention(); scheduleSave() })
+watch(text, value => {
+  nextTick(() => {
+    if (textarea.value && !composingText && readEditorText(textarea.value) !== value) syncEditorDomNow()
+  })
+  resize(); updateSlash(); updateMention(); scheduleSave()
+})
 watch(commentQuote, () => { updateSlash(); scheduleSave() })
 watch(commentBody, () => { scheduleSave() })
 watch(textBlocks, () => { resize(); scheduleSave() }, { deep: true })
@@ -1481,8 +1943,8 @@ watch(draftStorageKey, (nextKey, previousKey) => {
   activeDraft = draftOwnerNow()
 })
 watch(() => store.attachments.length, scheduleSave)
-watch(selectedPlugin, () => { scheduleSave() }, { deep: true })
-watch(menu, value => { if (value) { plusMenuOpen.value = false; folderMenuOpen.value = false } })
+watch(tokenPlugins, () => { scheduleSave() }, { deep: true })
+watch(menu, value => { if (value) { plusMenuOpen.value = false; folderMenuOpen.value = false; landingPluginMenuOpen.value = false } })
 
 onMounted(() => {
   if (props.hubMode) loadHubDefaultCwd()
@@ -1491,8 +1953,8 @@ onMounted(() => {
   document.addEventListener('pointerdown', closeMenus)
   document.addEventListener('click', onDocumentClick)
   window.addEventListener('keydown', onPlusGlobalKeydown)
-  window.addEventListener('resize', resize)
-  nextTick(resize)
+  window.addEventListener('resize', onLandingPluginWindowResize)
+  nextTick(() => { syncEditorDomNow(); resize() })
   unsubscribePlusHubChange = window.electronAPI?.hub?.onChanged?.(payload => {
     if (payload?.scope !== 'hub-tools') return
     if (payload.domain && payload.domain !== 'plugins') return
@@ -1520,14 +1982,14 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', closeMenus)
   document.removeEventListener('click', onDocumentClick)
   window.removeEventListener('keydown', onPlusGlobalKeydown)
-  window.removeEventListener('resize', resize)
+  window.removeEventListener('resize', onLandingPluginWindowResize)
   saveDraftSnapshot(true)
   for (const item of attachments.value) if (item.previewUrl?.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl)
 })
 </script>
 
 <template>
-  <div class="bp-kimi-composer" :class="{ 'is-disabled': !writable, 'is-dragging': dragging, 'is-expanded': expanded }" @paste="onPaste" @dragenter.prevent="dragging = true" @dragover.prevent="dragging = true" @dragleave.prevent="dragging = false" @drop="onDrop">
+  <div class="bp-kimi-composer" :class="{ 'is-disabled': !writable, 'is-dragging': dragging, 'is-expanded': expanded, 'is-hub-landing-bar': hubMode && draftMode }" @paste="onPaste" @dragenter.prevent="dragging = true" @dragover.prevent="dragging = true" @dragleave.prevent="dragging = false" @drop="onDrop">
     <div v-if="notice" class="bp-kimi-compose-notice">{{ notice }}</div>
     <div v-if="localError" class="bp-kimi-compose-error" role="alert">{{ localError }}</div>
     <div v-if="!writable" class="bp-kimi-compose-blocked">
@@ -1598,15 +2060,6 @@ onBeforeUnmount(() => {
     <div v-if="textBlocks.length" class="bp-kimi-text-blocks">
       <KimiTextBlockChip v-for="block in textBlocks" :key="block.id" :block="block" @open="openTextBlock(block.id)" @remove="removeTextBlock(block.id)" />
     </div>
-    <div v-if="selectedPlugin" class="bp-kimi-plugin-chip-row">
-      <div class="bp-kimi-plugin-chip" :title="selectedPlugin.shortDescription || selectedPlugin.label">
-        <PluginGlyph class="bp-kimi-plugin-chip-glyph" :icon="selectedPlugin.icon || ''" :kind="pluginGlyphKind(selectedPlugin.packageName || selectedPlugin.label)" :size="22" />
-        <span class="bp-kimi-plugin-chip-name">{{ selectedPlugin.label }}</span>
-        <button type="button" class="bp-kimi-plugin-chip-x" title="移除插件" :aria-label="`移除插件 ${selectedPlugin.label}`" @click="removeSelectedPlugin">
-          <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
-        </button>
-      </div>
-    </div>
     <div v-if="attachments.length" class="bp-kimi-attachments">
       <template v-for="(item, index) in attachments" :key="`${item.fileId}-${index}`">
         <div v-if="isImageAttachment(item)" class="bp-kimi-attachment is-image" :title="item.name">
@@ -1633,22 +2086,28 @@ onBeforeUnmount(() => {
     <div class="bp-kimi-input-row">
       <div class="bp-kimi-dictation">
         <div v-if="voicePhase === 'recording'" ref="ghost" class="bp-kimi-ghost" aria-hidden="true"><span>{{ dictationGhost.prefix }}</span><span v-for="(char, index) in dictationGhost.chars" :key="index" class="bp-kimi-ghost-char" :style="dictationGhost.styles[index]">{{ char }}</span><span>{{ dictationGhost.suffix }}</span></div>
-        <textarea
+        <div
           ref="textarea"
-          v-model="text"
-          class="bp-kimi-textarea"
-          :class="{ 'is-dictating': voicePhase === 'recording' }"
-          :placeholder="writable ? (sending ? '正在发送…' : (commentQuote ? '' : (props.draftMode ? `向 ${kernelLabel} 提问…` : `继续这段 ${kernelLabel} 对话…`))) : reason"
-          :disabled="!writable"
-          rows="1"
+          class="bp-kimi-textarea bp-kimi-editable"
+          :class="{ 'is-dictating': voicePhase === 'recording', 'is-empty': !text }"
+          :contenteditable="writable ? 'true' : 'false'"
+          :data-placeholder="writable ? (sending ? '正在发送…' : (commentQuote ? '' : (props.draftMode ? `向 ${kernelLabel} 提问…` : `继续这段 ${kernelLabel} 对话…`))) : reason"
+          :aria-disabled="!writable"
+          role="textbox"
+          aria-multiline="true"
+          aria-label="消息输入"
+          spellcheck="true"
           @keydown="onKeydown"
-          @input="resize"
+          @input="onEditorInput"
           @keyup="onCaretChange"
+          @mouseup="onCaretChange"
           @click="onCaretChange"
-          @select="onCaretChange"
           @scroll="syncGhost"
+          @mousedown="onEditorMouseDown"
+          @compositionstart="onCompositionStart"
+          @compositionend="onCompositionEnd"
           @contextmenu.prevent="openComposerMenu"
-        ></textarea>
+        ></div>
       </div>
     </div>
     <div v-if="voicePhase === 'recording'" class="bp-kimi-voice-bar">
@@ -1677,10 +2136,6 @@ onBeforeUnmount(() => {
         <span class="bp-kimi-tool-text">{{ modeLabel }}</span>
       </button>
 
-      <button v-if="hubMode && draftMode" type="button" data-menu="folder" class="bp-kimi-tool bp-kimi-folder-btn" :class="{ 'is-bound': Boolean(boundFolder) }" :disabled="!writable" :title="boundFolder ? `工作目录：${boundFolder}` : '绑定文件夹（默认不绑定）'" :aria-label="boundFolder ? `已绑定文件夹 ${boundFolderName}` : '绑定文件夹'" aria-haspopup="menu" :aria-expanded="folderMenuOpen" @click.stop="toggleFolderMenu">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10z"/></svg>
-        <span v-if="boundFolder" class="bp-kimi-tool-text bp-folder-btn-label">{{ boundFolderName }}</span>
-      </button>
       <span v-if="queueCount && isBusy" class="bp-kimi-queue-count">队列 {{ queueCount }}</span>
       <span class="bp-kimi-toolbar-spacer"></span>
       <button type="button" class="bp-kimi-context-btn" :class="{ 'is-busy': isBusy }" :style="contextRingStyle" :data-tip="contextTip" :aria-label="`${contextTip}，点击查看上下文详情`" @click="toggleContext">
@@ -1711,6 +2166,44 @@ onBeforeUnmount(() => {
     </div>
     <KimiSlashMenu :open="menu === 'slash'" :items="slashItems" :active-index="slashActive" :query="slashQuery" @pick="pickSlash" @hover="slashActive = $event" @close="menu = ''" />
     </div>
+
+    <div v-if="hubMode && draftMode" class="bp-kimi-hub-landing-bar" role="toolbar" aria-label="新建项目与插件">
+      <button type="button" data-menu="folder" class="bp-hub-bar-btn bp-hub-bar-project-btn" :class="{ 'is-open': folderMenuOpen, 'is-bound': Boolean(boundFolder) }" :title="boundFolder ? `工作目录：${boundFolder}` : '新建项目（选择或新建工作目录）'" :aria-expanded="folderMenuOpen" @mousedown.prevent @click.stop="toggleFolderMenu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 7.4a1.8 1.8 0 0 1 1.8-1.8h4.2l1.8 1.8h8.6a1.8 1.8 0 0 1 1.8 1.8v7.2a1.8 1.8 0 0 1-1.8 1.8H5.2a1.8 1.8 0 0 1-1.8-1.8Z"/></svg>
+        <span class="bp-hub-bar-label">{{ boundFolder ? boundFolderName : '新建项目' }}</span>
+      </button>
+      <button ref="landingPluginBtnRef" type="button" data-menu="landing-plugins" class="bp-hub-bar-btn bp-hub-bar-plugins-btn" :class="{ 'is-open': landingPluginMenuOpen, 'has-plugin': inlinePluginCount > 0 }" title="选择插件插入到光标处" :aria-expanded="landingPluginMenuOpen" @mousedown.prevent @click.stop="toggleLandingPluginMenu">
+        <span class="bp-hub-bar-tile-stack" aria-hidden="true">
+          <span v-for="(tile, idx) in landingPluginTiles" :key="tile.kind" class="bp-hub-bar-mini-tile" :style="{ zIndex: 3 - idx }">
+            <PluginGlyph :icon="tile.icon" :kind="tile.kind" :size="16" />
+          </span>
+        </span>
+        <span class="bp-hub-bar-label">插件</span>
+      </button>
+    </div>
+
+    <Teleport to="body">
+      <div v-if="landingPluginMenuOpen" class="bp-hub-bar-plugin-menu" role="menu" aria-label="已安装插件" :style="{ left: `${landingPluginMenuPos.left}px`, top: `${landingPluginMenuPos.top}px` }" @mousedown.prevent @pointerdown.stop @click.stop>
+        <div class="bp-hub-bar-plugin-head">已安装</div>
+        <div class="bp-hub-bar-plugin-list">
+          <div v-if="plusPluginsLoading && !plusPlugins.length" class="bp-hub-bar-plugin-empty">正在读取…</div>
+          <template v-else>
+            <button v-for="p in plusPlugins" :key="p.packageName" type="button" class="bp-hub-bar-plugin-row" :class="{ 'is-selected': inlinePlugins.some(ip => ip.packageName === p.packageName), 'is-disabled-look': !p.ready && !pluginBusyId }" :disabled="Boolean(pluginBusyId)" role="menuitem" @click="insertInlinePluginAtCaret(p)">
+              <span class="bp-hub-bar-row-icon" aria-hidden="true"><PluginGlyph :icon="p.icon || ''" :kind="pluginGlyphKind(p.packageName || p.label)" :size="20" /></span>
+              <span class="bp-hub-bar-row-name">{{ p.label || p.packageName }}</span>
+              <span v-if="pluginBusyId === p.packageName" class="bp-hub-bar-row-busy">…</span>
+            </button>
+            <div v-if="!plusPlugins.length" class="bp-hub-bar-plugin-empty">暂无已安装插件</div>
+          </template>
+        </div>
+        <div class="bp-hub-bar-plugin-sep" role="separator"></div>
+        <button type="button" class="bp-hub-bar-plugin-row is-manage" role="menuitem" @click="browsePlugins('installed')">
+          <span class="bp-hub-bar-row-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h8M16 7h4M4 17h3M11 17h9"/><circle cx="14" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></span>
+          <span class="bp-hub-bar-row-name">管理插件</span>
+        </button>
+        <p v-if="plusPluginError" class="bp-plus-error" role="alert">{{ plusPluginError }}</p>
+      </div>
+    </Teleport>
 
     <Teleport to="body">
       <div v-if="contextMenu" class="bp-kimi-menu bp-kimi-context-menu bp-cmenu" role="menu" aria-label="输入框操作" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }">
@@ -1758,7 +2251,7 @@ onBeforeUnmount(() => {
       <div class="bp-plus-plugin-list">
         <div v-if="plusPluginsLoading && !plusPlugins.length" class="bp-plus-empty">正在读取插件…</div>
         <template v-else>
-          <button v-for="p in plusPlugins" :key="p.packageName" type="button" class="bp-plus-plugin-row" :class="{ 'is-selected': selectedPlugin?.packageName === p.packageName, 'is-disabled-look': !p.ready && !pluginBusyId }" :disabled="Boolean(pluginBusyId)" :title="p.statusError || p.description || p.packageName" @click="choosePlusPlugin(p)">
+          <button v-for="p in plusPlugins" :key="p.packageName" type="button" class="bp-plus-plugin-row" :class="{ 'is-selected': inlinePlugins.some(ip => ip.packageName === p.packageName), 'is-disabled-look': !p.ready && !pluginBusyId }" :disabled="Boolean(pluginBusyId)" :title="p.statusError || p.description || p.packageName" @click="choosePlusPlugin(p)">
             <span class="bp-plus-plugin-avatar" aria-hidden="true"><PluginGlyph :icon="p.icon || ''" :kind="pluginGlyphKind(p.packageName || p.label)" :size="26" /></span>
             <span class="bp-plus-plugin-name">{{ p.label || p.packageName }}</span>
             <span v-if="pluginBusyId === p.packageName" class="bp-plus-plugin-desc">正在修复…</span>
@@ -1788,6 +2281,10 @@ onBeforeUnmount(() => {
       <button type="button" class="bp-folder-menu-row" role="menuitem" @click="pickBoundFolder">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10z"/><path d="M12 11v6M9 14h6"/></svg>
         <span>选择文件夹…</span>
+      </button>
+      <button type="button" class="bp-folder-menu-row" role="menuitem" @click="createNewBoundFolder">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5v7M8.5 7h7"/><path d="M3.5 12.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-5z"/></svg>
+        <span>新建文件夹…</span>
       </button>
       <button v-if="boundFolder" type="button" class="bp-folder-menu-row" role="menuitem" @click="unbindFolder">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
@@ -2115,4 +2612,43 @@ onBeforeUnmount(() => {
 .bp-paste-modal-close { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 18px; border: 0; border-radius: 9px; background: #1f1e1c; color: #fff; font: 500 13.5px/1 var(--bm-font-ui); cursor: pointer; }
 .bp-paste-modal-close:hover { background: #353330; }
 .bp-paste-modal-close-x { font-size: 16px; line-height: 1; }
+</style>
+
+<style>
+.bp-kimi-composer.is-hub-landing-bar .bp-kimi-card { position: relative; z-index: 2; background: #ffffff; }
+.bp-kimi-editable { box-sizing: border-box; overflow-y: auto; white-space: pre-wrap; overflow-wrap: break-word; word-break: break-word; cursor: text; }
+.bp-kimi-editable.is-empty::before { content: attr(data-placeholder); color: var(--bm-text-muted); pointer-events: none; }
+.bp-kimi-editable.is-dictating { color: transparent; }
+.bp-kimi-editable.is-dictating .bp-kimi-inline-plugin { opacity: 0; }
+.bp-kimi-inline-plugin { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 1px 6px 1px 3px; margin: 0 2px; border-radius: 6px; background: color-mix(in srgb, var(--bm-primary) 9%, transparent); color: var(--bm-primary); font-size: 13px; font-weight: 500; line-height: 20px; vertical-align: -4px; white-space: nowrap; user-select: none; -webkit-user-select: none; }
+.bp-kimi-inline-plugin-icon { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; }
+.bp-kimi-inline-plugin-name { line-height: 20px; }
+.bp-kimi-inline-plugin-x { display: inline-grid; place-items: center; width: 14px; height: 14px; margin-left: 1px; border-radius: 50%; color: var(--bm-text-muted); font-size: 13px; line-height: 1; cursor: pointer; }
+.bp-kimi-inline-plugin-x:hover { background: color-mix(in srgb, var(--bm-primary) 16%, transparent); color: var(--bm-primary); }
+
+.bp-kimi-hub-landing-bar { position: relative; z-index: 1; display: flex; align-items: center; gap: 24px; margin: -10px 18px 0; padding: 17px 18px 11px; border-radius: 18px; background: #f6f6f7; }
+.bp-hub-bar-btn { display: inline-flex; align-items: center; gap: 8px; padding: 3px 6px; border: 0; border-radius: 8px; background: transparent; color: #333333; font-size: 14px; font-weight: 400; line-height: 20px; cursor: pointer; white-space: nowrap; transition: background 160ms ease; }
+.bp-hub-bar-btn:hover, .bp-hub-bar-btn.is-open { background: rgba(0, 0, 0, .045); }
+.bp-hub-bar-btn > svg { width: 18px; height: 18px; flex: none; color: #5a5a5a; }
+.bp-hub-bar-btn.is-bound { color: var(--bm-primary); }
+.bp-hub-bar-btn.is-bound > svg { color: var(--bm-primary); }
+.bp-hub-bar-label { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-hub-bar-plugins-btn { gap: 0; }
+.bp-hub-bar-tile-stack { display: inline-flex; align-items: center; margin-right: 10px; margin-left: 1px; }
+.bp-hub-bar-mini-tile { position: relative; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 6px; background: #ffffff; box-shadow: 0 0 0 1px rgba(0, 0, 0, .07), 0 1px 2px rgba(0, 0, 0, .04); flex: none; }
+.bp-hub-bar-mini-tile + .bp-hub-bar-mini-tile { margin-left: -4px; }
+
+.bp-hub-bar-plugin-menu { position: fixed; z-index: 2400; width: 250px; padding: 8px; border-radius: 14px; border: 1px solid rgba(0, 0, 0, .06); background: #ffffff; box-shadow: 0 12px 36px rgba(0, 0, 0, .14), 0 2px 8px rgba(0, 0, 0, .05); color: #222222; }
+.bp-hub-bar-plugin-head { padding: 4px 10px 8px; font-size: 12px; color: #8a8a8e; line-height: 16px; }
+.bp-hub-bar-plugin-list { max-height: 224px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; scrollbar-width: thin; }
+.bp-hub-bar-plugin-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 36px; padding: 4px 10px; border: 0; border-radius: 8px; background: transparent; color: #222222; font-size: 14px; text-align: left; cursor: pointer; }
+.bp-hub-bar-plugin-row:hover { background: #f5f5f6; }
+.bp-hub-bar-plugin-row.is-selected { background: rgba(0, 0, 0, .035); }
+.bp-hub-bar-plugin-row.is-disabled-look { color: #999999; }
+.bp-hub-bar-row-icon { display: inline-grid; place-items: center; width: 24px; height: 24px; flex: none; }
+.bp-hub-bar-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-hub-bar-row-busy { color: #999999; font-size: 12px; }
+.bp-hub-bar-plugin-empty { padding: 12px 10px; color: #999999; font-size: 12px; }
+.bp-hub-bar-plugin-sep { height: 1px; margin: 6px 4px; background: rgba(0, 0, 0, .08); }
+.bp-hub-bar-plugin-row.is-manage .bp-hub-bar-row-icon { color: #4a4a4c; }
 </style>

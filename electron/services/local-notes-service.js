@@ -21,17 +21,31 @@ class LocalNotesService {
       created_at: row.created_at,
       updated_at: row.updated_at,
       uuid: row.uuid || '',
-      content_hash: hashNoteContent(row.content)
+      content_hash: hashNoteContent(row.content),
+      ...(this.hub ? {
+        apple_note_id: row.apple_note_id || '',
+        apple_note_title: row.apple_note_title || '',
+        apple_note_last_synced_at: row.apple_note_last_synced_at || null
+      } : {})
     }
   }
 
   listNotes(projectId) {
-    const where = this.hub ? 'deleted_at IS NULL' : 'project_id = ? AND deleted_at IS NULL'
+    if (this.hub) {
+      const rows = this.db.prepare(`
+        SELECT n.*, l.apple_note_id, l.apple_note_title, l.last_synced_at AS apple_note_last_synced_at
+        FROM hub_notes n
+        LEFT JOIN hub_apple_note_links l ON l.note_id = n.id
+        WHERE n.deleted_at IS NULL
+        ORDER BY n.is_pinned DESC, n.updated_at DESC, n.id DESC
+      `).all()
+      return rows.map(row => this.notePayload(row))
+    }
     const rows = this.db.prepare(`
-      SELECT * FROM ${this.notesTable}
-      WHERE ${where}
+      SELECT * FROM local_notes
+      WHERE project_id = ? AND deleted_at IS NULL
       ORDER BY is_pinned DESC, updated_at DESC, id DESC
-    `).all(...(this.hub ? [] : [Number(projectId)]))
+    `).all(Number(projectId))
     return rows.map(row => this.notePayload(row))
   }
 
@@ -88,10 +102,39 @@ class LocalNotesService {
   }
 
   getNote(projectId, noteId) {
-    const row = this.db.prepare(this.hub
-      ? `SELECT * FROM ${this.notesTable} WHERE id = ? AND deleted_at IS NULL`
-      : `SELECT * FROM ${this.notesTable} WHERE id = ? AND project_id = ? AND deleted_at IS NULL`).get(...(this.hub ? [Number(noteId)] : [Number(noteId), Number(projectId)]))
+    const row = this.hub
+      ? this.db.prepare(`
+        SELECT n.*, l.apple_note_id, l.apple_note_title, l.last_synced_at AS apple_note_last_synced_at
+        FROM hub_notes n
+        LEFT JOIN hub_apple_note_links l ON l.note_id = n.id
+        WHERE n.id = ? AND n.deleted_at IS NULL
+      `).get(Number(noteId))
+      : this.db.prepare(`SELECT * FROM ${this.notesTable} WHERE id = ? AND project_id = ? AND deleted_at IS NULL`).get(Number(noteId), Number(projectId))
     return row ? this.notePayload(row) : null
+  }
+
+  getAppleNoteLink(noteId) {
+    if (!this.hub) return null
+    const row = this.db.prepare('SELECT * FROM hub_apple_note_links WHERE note_id = ?').get(Number(noteId))
+    return row ? { ...row } : null
+  }
+
+  upsertAppleNoteLink(noteId, data = {}) {
+    if (!this.hub) throw new Error('仅主页便签支持 Apple Notes 关联')
+    this.db.prepare(`
+      INSERT INTO hub_apple_note_links (
+        note_id, apple_note_id, apple_note_title, last_synced_at, last_synced_hash, last_synced_apple_hash, updated_at
+      )
+      VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(note_id) DO UPDATE SET
+        apple_note_id = excluded.apple_note_id,
+        apple_note_title = excluded.apple_note_title,
+        last_synced_at = CURRENT_TIMESTAMP,
+        last_synced_hash = excluded.last_synced_hash,
+        last_synced_apple_hash = excluded.last_synced_apple_hash,
+        updated_at = CURRENT_TIMESTAMP
+    `).run(Number(noteId), String(data.apple_note_id || ''), String(data.apple_note_title || ''), String(data.last_synced_hash || ''), String(data.last_synced_apple_hash || ''))
+    return this.getAppleNoteLink(noteId)
   }
 
   createNote(projectId, input = {}) {

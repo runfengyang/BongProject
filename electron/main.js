@@ -12,6 +12,7 @@ const { LiteratureService } = require('./services/literature-service')
 const { PdfMarkService } = require('./services/pdf-mark-service')
 const { BongMasterService } = require('./services/bongmaster-service')
 const { LocalNotesService } = require('./services/local-notes-service')
+const { AppleNotesService, syncNoteToAppleNotes } = require('./services/apple-notes-service')
 const { NoteImageService } = require('./services/note-image-service')
 const { buildNotePrintHtml, sanitizePdfFilename } = require('./services/note-pdf-service')
 const { ChatService } = require('./services/chat-service')
@@ -162,6 +163,7 @@ let pdfEngine
 let bongmaster
 let localNotes
 let hubNotes
+let appleNotes
 let noteImages
 let chatService
 let kimiLive
@@ -980,6 +982,18 @@ function setupHandlers() {
     if (canceled || !filePaths.length) return { canceled: true, path: '' }
     return { canceled: false, path: filePaths[0] }
   })
+  receive('local:createFolder', async defaultPath => {
+    const start = String(defaultPath || '').trim()
+    const base = start && fs.existsSync(start) ? start : app.getPath('documents')
+    const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+      title: '新建项目文件夹',
+      buttonLabel: '创建并绑定',
+      defaultPath: path.join(base, '新建项目')
+    })
+    if (canceled || !filePath) return { canceled: true, path: '' }
+    fs.mkdirSync(filePath, { recursive: true })
+    return { canceled: false, path: filePath }
+  })
   receive('local:openPath', async target => {
     const [info] = await assetService.localInspect([target])
     if (!info) throw new Error('找不到这个文件或文件夹')
@@ -1765,6 +1779,26 @@ function setupHandlers() {
     const isHub = Number(projectId) === 0
     if (!isHub) database.getProject(projectId)
     return noteImages.saveImage(false, isHub ? `hub-${noteId}` : noteId, imageData, ext)
+  })
+  // 主页便签推送到 macOS「备忘录」（Apple Notes）：流程对齐 BongMaster（冲突哈希 / 外部删除重建确认）。
+  receive('hubNotes:syncToAppleNotes', async (noteId, options = {}) => {
+    const id = Number(noteId)
+    if (!Number.isInteger(id) || id <= 0) return { success: false, status: 'error', error: '无效的便签 id' }
+    const note = hubNotes.getNote(0, id)
+    if (!note) return { success: false, status: 'error', error: '主页便签不存在或已删除' }
+    const opts = options && typeof options === 'object' ? options : {}
+    const { result, linkData } = await syncNoteToAppleNotes({
+      service: appleNotes,
+      note,
+      link: hubNotes.getAppleNoteLink(id),
+      options: opts
+    })
+    if (linkData) hubNotes.upsertAppleNoteLink(id, linkData)
+    if (result.success) {
+      result.note = hubNotes.getNote(0, id)
+      emitHubNotesChanged(0)
+    }
+    return result
   })
   receive('notes:exportPdf', async (projectId, input) => {
     if (Number(projectId) !== 0) database.getProject(projectId)
@@ -2940,6 +2974,7 @@ if (!app.requestSingleInstanceLock()) {
       localBaseDir: path.join(app.getPath('userData'), 'note-images'),
       linkedBaseDir: path.join(path.dirname(process.env.BONGMASTER_DB_PATH || path.join(app.getPath('appData'), 'bongmaster-vue', 'database.db')), 'images')
     })
+    appleNotes = new AppleNotesService({ imageBaseDir: noteImages.baseDirFor(false) })
     chatService = new ChatService(database, { dataDir: app.getPath('userData'), excludeKimiUsage: chatOpenCodeOnly() })
     browserSettings = new BrowserSettingsService(app.getPath('userData'), { downloadDir: app.getPath('downloads') })
     const importOptions = {

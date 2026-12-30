@@ -321,6 +321,16 @@ class DatabaseService {
         name TEXT PRIMARY KEY,
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
+      CREATE TABLE IF NOT EXISTS hub_apple_note_links (
+        note_id INTEGER PRIMARY KEY REFERENCES hub_notes(id) ON DELETE CASCADE,
+        apple_note_id TEXT NOT NULL,
+        apple_note_title TEXT,
+        last_synced_at DATETIME,
+        last_synced_hash TEXT,
+        last_synced_apple_hash TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
       CREATE TABLE IF NOT EXISTS chat_sessions (
         id TEXT PRIMARY KEY,
         source TEXT NOT NULL,

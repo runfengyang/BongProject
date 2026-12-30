@@ -94,11 +94,34 @@ export function findDeliveredPrompt(turns = [], beforeKeys = new Set(), options 
 
 // Text to put back into the composer after undoing a turn (Kimi Code's undo
 // behaviour): the last user message of that turn, as shown in the transcript.
-export function withdrawnUserText(turn) {
-  if (!turn || typeof turn !== 'object') return ''
+export function withdrawnUserDraft(turn) {
+  if (!turn || typeof turn !== 'object') return { text: '', attachments: [], plugin: null, plugins: [] }
   const rows = turnsToMessages([turn])
-  const user = rows.find(message => message.role === 'user' && String(message.content || '').trim())
-  return user ? String(user.content || '') : ''
+  const user = rows.find(message => message.role === 'user' && (
+    String(message.content || '').trim()
+    || (message.metadata?.attachments || []).length
+    || message.metadata?.plugin
+  ))
+  if (!user) return { text: '', attachments: [], plugin: null, plugins: [] }
+  const attachments = (Array.isArray(user.metadata?.attachments) ? user.metadata.attachments : [])
+    .map(item => ({
+      fileId: String(item?.fileId || item?.file_id || ''),
+      name: String(item?.name || '附件'),
+      mediaType: String(item?.mediaType || item?.media_type || ''),
+      size: Number(item?.size) || 0,
+      kind: String(item?.kind || 'file'),
+      previewUrl: String(item?.previewUrl || item?.preview_url || '')
+    }))
+    .filter(item => item.fileId)
+  const plugin = user.metadata?.plugin && typeof user.metadata.plugin === 'object' ? user.metadata.plugin : null
+  const plugins = Array.isArray(user.metadata?.plugins) && user.metadata.plugins.length
+    ? user.metadata.plugins
+    : (plugin ? [plugin] : [])
+  return { text: String(user.content || ''), attachments, plugin, plugins }
+}
+
+export function withdrawnUserText(turn) {
+  return withdrawnUserDraft(turn).text
 }
 
 export function lastAssistantContent(items = []) {
@@ -173,6 +196,7 @@ function convertTurnMessages(turn, turnId, ordinal, isLastTurn, seqBase) {
           attachments,
           promptIds,
           ...(item.plugin && (item.plugin.label || item.plugin.packageName) ? { plugin: item.plugin } : {}),
+          ...(Array.isArray(item.plugins) && item.plugins.length ? { plugins: item.plugins } : {}),
           steered: steered || undefined,
           steerPhase: steered ? (promptIds.length > 0 ? 'injected' : 'sending') : undefined,
           skills

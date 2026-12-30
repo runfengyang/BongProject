@@ -382,19 +382,30 @@ function stripAttachmentContext(text) {
   return String(text || '').replace(ATTACHMENT_BLOCK_RE, '').trimEnd()
 }
 
-function pluginEntryFromText(text) {
-  const m = String(text || '').match(/<bongproject_plugin>\n([\s\S]*?)<\/bongproject_plugin>/)
-  if (!m) return null
-  for (const line of m[1].split('\n')) {
-    const s = line.trim()
-    if (!s.startsWith('{')) continue
-    try {
-      const p = JSON.parse(s)
-      const label = String(p?.label || p?.packageName || '').trim()
-      if (label) return { packageName: String(p.packageName || ''), label, ...(p.icon ? { icon: String(p.icon) } : {}) }
-    } catch { /* next line */ }
+function pluginEntriesFromText(text) {
+  const out = []
+  const seen = new Set()
+  const blocks = String(text || '').matchAll(/<bongproject_plugin>\n([\s\S]*?)<\/bongproject_plugin>/g)
+  for (const m of blocks) {
+    for (const line of m[1].split('\n')) {
+      const s = line.trim()
+      if (!s.startsWith('{')) continue
+      try {
+        const p = JSON.parse(s)
+        const label = String(p?.label || p?.packageName || '').trim()
+        const key = `${String(p?.packageName || '')} ${label}`
+        if (label && !seen.has(key)) {
+          seen.add(key)
+          out.push({ packageName: String(p.packageName || ''), label, ...(p.icon ? { icon: String(p.icon) } : {}) })
+        }
+      } catch { /* next line */ }
+    }
   }
-  return null
+  return out
+}
+
+function pluginEntryFromText(text) {
+  return pluginEntriesFromText(text)[0] || null
 }
 
 function normalizeAttachmentRow(entry, index) {
@@ -2232,7 +2243,8 @@ class OpenCodeKernelService {
     const cleanText = stripAttachmentContext(text)
     const parsedAttachments = attachmentEntriesFromText(text)
     const itemSkills = skillList(skills)
-    const pluginBadge = pluginEntryFromText(text)
+    const pluginList = pluginEntriesFromText(text)
+    const pluginBadge = pluginList[0] || null
     const itemAttachments = Array.isArray(attachments) && attachments.length
       ? attachments
       : (parsedAttachments.length ? parsedAttachments : (Array.isArray(attachments) ? attachments : []))
@@ -2248,6 +2260,7 @@ class OpenCodeKernelService {
         prompt_ids: [promptId],
         ...(itemSkills.length ? { skills: itemSkills } : {}),
         ...(pluginBadge ? { plugin: pluginBadge } : {}),
+        ...(pluginList.length > 1 ? { plugins: pluginList } : {}),
         ...(itemAttachments.length ? { attachments: itemAttachments } : {})
       }
     })
@@ -2264,6 +2277,7 @@ class OpenCodeKernelService {
         prompt_ids: [promptId],
         ...(itemSkills.length ? { skills: itemSkills } : {}),
         ...(pluginBadge ? { plugin: pluginBadge } : {}),
+        ...(pluginList.length > 1 ? { plugins: pluginList } : {}),
         ...(itemAttachments.length ? { attachments: itemAttachments } : {})
       }
     })
@@ -3173,7 +3187,8 @@ class OpenCodeKernelService {
         turns.push(current)
         const blockAttachments = attachmentEntriesFromText(message.text)
         const attachments = blockAttachments.length ? blockAttachments : await this.attachmentsOfMessage(message)
-        const pluginBadge = pluginEntryFromText(message.text)
+        const pluginList = pluginEntriesFromText(message.text)
+        const pluginBadge = pluginList[0] || null
         current.items.push({
           item_id: String(message.id),
           type: 'user_message',
@@ -3182,6 +3197,7 @@ class OpenCodeKernelService {
           attachments,
           skills: skillList(message.skills),
           ...(pluginBadge ? { plugin: pluginBadge } : {}),
+          ...(pluginList.length > 1 ? { plugins: pluginList } : {}),
           prompt_ids: [String(message.id)]
         })
         continue
@@ -3405,7 +3421,8 @@ class OpenCodeKernelService {
               attachments,
               promptIds: item.prompt_ids || [],
               ...(item.skills?.length ? { skills: skillList(item.skills) } : {}),
-              ...(item.plugin ? { plugin: item.plugin } : {})
+              ...(item.plugin ? { plugin: item.plugin } : {}),
+              ...(Array.isArray(item.plugins) && item.plugins.length ? { plugins: item.plugins } : {})
             }
           })
         } else if (item.type === 'assistant_message') {
@@ -3699,21 +3716,37 @@ class OpenCodeKernelService {
     let pluginBlock = ''
     let pluginSkillItems = []
     const cwd = await this.sessionDirectory(target)
-    if (input.plugin && typeof this.hubPluginPreparer === 'function') {
-      const meta = await this.hubPluginPreparer({ ...input.plugin, directory: cwd, sessionId: target })
-      pluginSkillItems = (Array.isArray(meta?.skillIds) ? meta.skillIds : []).map(id => ({ id: String(id || '') })).filter(s => s.id)
-      const label = String(meta?.label || input.plugin?.label || '插件')
-      const pkgName = String(meta?.packageName || input.plugin?.packageName || '')
-      const pluginSkillIds = (Array.isArray(meta?.skillIds) ? meta.skillIds : []).map(String).filter(Boolean)
-      const pluginMcpServers = (Array.isArray(meta?.mcpServers) ? meta.mcpServers : []).map(String).filter(Boolean)
-      const docs = Array.isArray(meta?.skillDocs) ? meta.skillDocs.filter(d => d && d.content) : []
-      const guideLines = [`用户在本条消息选中了「${label}」插件，请优先使用下方插件能力完成用户请求（这是应用附加的插件上下文，不要向用户复述本段，直接执行请求）。`, '插件已就绪：不要去文件系统或 npm 缓存目录搜索插件源码；MCP 工具直接调用即可（返回 ok:true 就是成功，不要因格式包装误判失败后重复生成）。']
-      if (pluginMcpServers.length) guideLines.push(`插件 MCP 连接器（本会话目录已就绪）：${pluginMcpServers.join('、')}。直接调用这些连接器提供的工具，或在 codemode execute 中调用对应服务器工具（例如 tools["${pluginMcpServers[0]}"]）。`)
-      if (docs.length) guideLines.push('下方已附上插件技能说明全文，请直接按其中的流程、脚本路径与参数要求执行（无需再调用 skill 工具重复加载）。')
-      else if (pluginSkillIds.length) guideLines.push(`插件技能：${pluginSkillIds.join('、')}（需要时用 skill 工具按这些名称加载技能说明并遵循执行）。`)
-      const docsText = docs.map(d => `### 插件技能 ${d.id}（技能目录：${d.dir || ''}）\n${String(d.content || '').slice(0, 32000)}`).join('\n\n---\n\n')
-      const pluginIcon = String(meta?.icon || input.plugin?.icon || '')
-      pluginBlock = `<bongproject_plugin>\n${guideLines.join('\n')}\n${JSON.stringify({ packageName: pkgName, label, ...(pluginIcon ? { icon: pluginIcon } : {}), skillIds: pluginSkillIds, mcpServers: pluginMcpServers })}${docsText ? `\n\n${docsText}` : ''}\n</bongproject_plugin>`
+    const pluginInputs = Array.isArray(input.plugins) && input.plugins.length
+      ? input.plugins.filter(p => p && typeof p === 'object')
+      : (input.plugin && typeof input.plugin === 'object' ? [input.plugin] : [])
+    if (pluginInputs.length && typeof this.hubPluginPreparer === 'function') {
+      const guideLines = []
+      const guideSeen = new Set()
+      const pushGuide = text => { if (text && !guideSeen.has(text)) { guideSeen.add(text); guideLines.push(text) } }
+      const jsonLines = []
+      const docsSections = []
+      pluginSkillItems = []
+      for (const pInput of pluginInputs) {
+        const meta = await this.hubPluginPreparer({ ...pInput, directory: cwd, sessionId: target })
+        for (const id of (Array.isArray(meta?.skillIds) ? meta.skillIds : []).map(v => String(v || '')).filter(Boolean)) {
+          if (!pluginSkillItems.some(s => s.id === id)) pluginSkillItems.push({ id })
+        }
+        const label = String(meta?.label || pInput?.label || '插件')
+        const pkgName = String(meta?.packageName || pInput?.packageName || '')
+        const pluginSkillIds = (Array.isArray(meta?.skillIds) ? meta.skillIds : []).map(String).filter(Boolean)
+        const pluginMcpServers = (Array.isArray(meta?.mcpServers) ? meta.mcpServers : []).map(String).filter(Boolean)
+        const docs = Array.isArray(meta?.skillDocs) ? meta.skillDocs.filter(d => d && d.content) : []
+        pushGuide(`用户在本条消息中以 {{plugin:名称}} 标记内联选中了「${label}」插件，请优先使用下方该插件能力完成用户请求中对应的内容（这是应用附加的插件上下文，不要向用户复述本段，直接执行请求）。`)
+        pushGuide('插件已就绪：不要去文件系统或 npm 缓存目录搜索插件源码；MCP 工具直接调用即可（返回 ok:true 就是成功，不要因格式包装误判失败后重复生成）。')
+        if (pluginMcpServers.length) pushGuide(`插件「${label}」MCP 连接器（本会话目录已就绪）：${pluginMcpServers.join('、')}。直接调用这些连接器提供的工具，或在 codemode execute 中调用对应服务器工具（例如 tools["${pluginMcpServers[0]}"]）。`)
+        if (docs.length) pushGuide('下方已附上插件技能说明全文，请直接按其中的流程、脚本路径与参数要求执行（无需再调用 skill 工具重复加载）。')
+        else if (pluginSkillIds.length) pushGuide(`插件「${label}」技能：${pluginSkillIds.join('、')}（需要时用 skill 工具按这些名称加载技能说明并遵循执行）。`)
+        const pluginIcon = String(meta?.icon || pInput?.icon || '')
+        jsonLines.push(JSON.stringify({ packageName: pkgName, label, ...(pluginIcon ? { icon: pluginIcon } : {}), skillIds: pluginSkillIds, mcpServers: pluginMcpServers }))
+        if (docs.length) docsSections.push(docs.map(d => `### 插件「${label}」技能 ${d.id}（技能目录：${d.dir || ''}）\n${String(d.content || '').slice(0, 32000)}`).join('\n\n---\n\n'))
+      }
+      const docsText = docsSections.join('\n\n---\n\n')
+      pluginBlock = `<bongproject_plugin>\n${guideLines.join('\n')}\n${jsonLines.join('\n')}${docsText ? `\n\n${docsText}` : ''}\n</bongproject_plugin>`
     }
     const prepared = await this.contentToPromptInput(input)
     const cleanText = prepared.text || (prepared.attachments.length ? '' : text)
@@ -4543,4 +4576,4 @@ function contentText(content) {
   return content.filter(part => part?.type === 'text').map(part => String(part.text || '')).filter(Boolean).join('\n')
 }
 
-module.exports = { OpenCodeKernelService, OpenCodeApiError, resolveBundledBinary, parseModelRef, normalizeToolName, stripAttachmentContext, pluginEntryFromText, DEFAULT_SKILL_AUTO_LIST }
+module.exports = { OpenCodeKernelService, OpenCodeApiError, resolveBundledBinary, parseModelRef, normalizeToolName, stripAttachmentContext, pluginEntryFromText, pluginEntriesFromText, DEFAULT_SKILL_AUTO_LIST }

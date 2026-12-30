@@ -180,7 +180,92 @@ assert.ok(printHtml.includes('.katex-display'))
 assert.ok(!/url\(["']?fonts\//.test(printHtml), 'KaTeX 字体应重写为 file:// 绝对路径')
 assert.equal(sanitizePdfFilename('报告/2026:总结*?'), '报告-2026-总结--')
 
-bongmaster.db.close()
-database.db.close()
-fs.rmSync(tmp, { recursive: true, force: true })
-console.log('notes check passed')
+// 主页便签推送到 Apple Notes（备忘录）：payload 构建 + 冲突/重建状态机 + 关联表持久化（mock bridge，绝不触碰真实备忘录）
+async function runAppleNotesChecks() {
+  const { AppleNotesService, syncNoteToAppleNotes } = require('../electron/services/apple-notes-service')
+  const svc = new AppleNotesService({ imageBaseDir: path.join(tmp, 'note-images') })
+  const targetNote = hubNotes.createNote(0, {
+    title: '差旅记录',
+    content: '# 差旅记录\n\n报销金额 $x^2$ 元\n\n$$\\sum_{i=1}^n x_i$$\n\n![票据](/notepad/hub-1/receipt 1.png)',
+    category: '财务'
+  })
+  const payload = svc.buildPayload(targetNote, { mathMode: 'latex' })
+  assert.equal(payload.title, '差旅记录')
+  assert.ok(payload.body.includes('language-latex') && payload.body.includes('\\sum_{i=1}^n x_i'), '块级公式转 LaTeX 代码块')
+  assert.ok(payload.body.includes('<code>x^2</code>'), '行内公式转 LaTeX 行内代码')
+  assert.ok(payload.body.includes('file://') && payload.body.includes('/note-images/notepad/hub-1/receipt%201.png'), '图片转 note-images 下的 file:// 绝对路径')
+  assert.ok(payload.body.includes('<strong>BongProject</strong>') && payload.body.includes('分类: 财务') && !payload.body.includes('BongMaster'))
+  const scriptPayload = svc.buildPayload({ id: 999, title: 'x', content: '<script>alert(1)</script><p>hi</p>' }, { mathMode: 'latex' })
+  assert.ok(!scriptPayload.body.includes('<script'), 'HTML 脚本被清理')
+  assert.ok(svc.formatAutomationError('Not authorized to send Apple events (-1743)').includes('BongProject'))
+  assert.ok(svc.formatAutomationError('Not authorized (-1743)').includes('自动化'))
+
+  const assertLinksBefore = hubNotes.getNote(0, targetNote.id)
+  assert.equal(assertLinksBefore.apple_note_id, '', '未推送时 apple_note_id 为空')
+  assert.equal(hubNotes.getAppleNoteLink(targetNote.id), null)
+
+  const appleSide = new Map()
+  let seq = 0
+  let updates = 0
+  svc.createNote = async p => {
+    const appleNoteId = `ic-note-${++seq}`
+    appleSide.set(appleNoteId, { title: p.title, body: p.body })
+    return { success: true, appleNoteId, title: p.title, body: p.body, appleHash: svc.hashSnapshot(p.title, p.body) }
+  }
+  svc.getNote = async id => {
+    const row = appleSide.get(id)
+    if (!row) return { success: false, status: 'not_found' }
+    return { success: true, appleNoteId: id, title: row.title, body: row.body, appleHash: svc.hashSnapshot(row.title, row.body) }
+  }
+  svc.updateNote = async (id, p) => {
+    if (!appleSide.has(id)) return { success: false, status: 'not_found' }
+    updates += 1
+    appleSide.set(id, { title: p.title, body: p.body })
+    return { success: true, appleNoteId: id, title: p.title, body: p.body, appleHash: svc.hashSnapshot(p.title, p.body) }
+  }
+
+  const r1 = await syncNoteToAppleNotes({ service: svc, note: targetNote, link: null })
+    assert.equal(r1.result.status, 'created')
+    hubNotes.upsertAppleNoteLink(targetNote.id, r1.linkData)
+    const linked1 = hubNotes.getNote(0, targetNote.id)
+    assert.equal(linked1.apple_note_id, r1.result.appleNoteId)
+    assert.ok(linked1.apple_note_last_synced_at)
+
+    let link = hubNotes.getAppleNoteLink(targetNote.id)
+    const r2 = await syncNoteToAppleNotes({ service: svc, note: targetNote, link })
+    assert.equal(r2.result.status, 'updated')
+    assert.equal(updates, 1)
+
+    // Apple 端被外部改动 -> conflict，不覆盖；force=true 才覆盖
+    appleSide.get(link.apple_note_id).body = '<p>Apple 外部修改</p>'
+    const conflictRes = await syncNoteToAppleNotes({ service: svc, note: targetNote, link })
+    assert.equal(conflictRes.result.status, 'conflict')
+    assert.equal(conflictRes.linkData, null)
+    assert.equal(updates, 1, '冲突未确认前绝不写入 Apple 端')
+    assert.equal(appleSide.get(link.apple_note_id).body, '<p>Apple 外部修改</p>')
+    const forceRes = await syncNoteToAppleNotes({ service: svc, note: targetNote, link, options: { force: true } })
+    assert.equal(forceRes.result.status, 'updated')
+    assert.equal(updates, 2)
+
+    // Apple 端被删 -> not_found；recreate=true 新建并更新原关联
+    const oldAppleId = link.apple_note_id
+    appleSide.delete(oldAppleId)
+    const goneRes = await syncNoteToAppleNotes({ service: svc, note: targetNote, link })
+    assert.equal(goneRes.result.status, 'not_found')
+    const recreateRes = await syncNoteToAppleNotes({ service: svc, note: targetNote, link, options: { recreate: true } })
+    assert.equal(recreateRes.result.status, 'recreated')
+    hubNotes.upsertAppleNoteLink(targetNote.id, recreateRes.linkData)
+    const linkedAfter = hubNotes.getNote(0, targetNote.id)
+    assert.ok(linkedAfter.apple_note_id && linkedAfter.apple_note_id !== oldAppleId, '重建后关联指向新的 Apple Note id')
+  assert.equal(hubNotes.listNotes(0).find(n => n.id === targetNote.id).apple_note_id, linkedAfter.apple_note_id, '列表 LEFT JOIN 带出关联信息')
+}
+
+runAppleNotesChecks().then(() => {
+  bongmaster.db.close()
+  database.db.close()
+  fs.rmSync(tmp, { recursive: true, force: true })
+  console.log('notes check passed')
+}).catch(error => {
+  console.error(error)
+  process.exit(1)
+})

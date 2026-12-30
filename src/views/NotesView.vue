@@ -295,6 +295,19 @@
               <div class="toolbar-spacer"></div>
 
               <button
+                v-if="projectId === 0 && isMacPlatform"
+                type="button"
+                class="toolbar-btn apple-notes-btn"
+                :class="{ active: Boolean(selectedNote?.apple_note_id) }"
+                :disabled="syncingAppleNotes || !selectedNote"
+                @click="syncCurrentNoteToAppleNotes"
+                :title="appleNotesButtonTitle"
+                :aria-label="appleNotesButtonTitle"
+              >
+                <i class="np-ic"><svg v-if="!syncingAppleNotes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V4"/><path d="m8 7 4-4 4 4"/><path d="M5 12v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg><svg v-else class="np-spin-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9"/></svg></i>
+              </button>
+
+              <button
                 class="toolbar-btn pdf-export-btn"
                 :disabled="exportingPdf"
                 @click="exportCurrentNoteToPdf"
@@ -606,6 +619,47 @@ async function shareNoteToNative() {
   }
 }
 const exportingPdf = ref(false)
+const isMacPlatform = window.electronAPI?.hub?.platform === 'darwin' || navigator.platform.includes('Mac')
+const syncingAppleNotes = ref(false)
+const appleNotesButtonTitle = computed(() => {
+  if (syncingAppleNotes.value) return '正在同步 Apple Notes…'
+  return selectedNote.value?.apple_note_id ? '更新 Apple Notes' : '迁移到 Apple Notes'
+})
+
+async function runAppleNotesSync(noteId, options = {}) {
+  return api.syncHubNoteToAppleNotes(noteId, options)
+}
+
+async function syncCurrentNoteToAppleNotes() {
+  if (!selectedNote.value || syncingAppleNotes.value || props.projectId !== 0) return
+  syncingAppleNotes.value = true
+  notice.value = ''
+  try {
+    await flushPendingSave()
+    const noteId = selectedNote.value.id
+    let result = await runAppleNotesSync(noteId, {})
+    if (result?.status === 'conflict') {
+      if (confirm('Apple Notes（备忘录）中的对应便签自上次同步后被修改过。是否用当前便签内容覆盖 Apple Notes？')) {
+        result = await runAppleNotesSync(noteId, { force: true })
+      }
+    } else if (result?.status === 'not_found') {
+      if (confirm('Apple Notes（备忘录）中的对应便签已被删除或找不到。是否重新创建一条 Apple Notes 便签？')) {
+        result = await runAppleNotesSync(noteId, { recreate: true })
+      }
+    }
+    if (result?.success && result.note) {
+      replaceNote(result.note)
+      selectedNote.value = { ...selectedNote.value, ...result.note }
+      showToast(result.status === 'created' || result.status === 'recreated' ? '已推送到 Apple 备忘录' : '已更新 Apple 备忘录')
+    } else if (result && !result.success && result.status !== 'conflict' && result.status !== 'not_found') {
+      notice.value = `推送 Apple 备忘录失败：${result.error || '未知错误'}`
+    }
+  } catch (failure) {
+    notice.value = `推送 Apple 备忘录失败：${errorMessage(failure)}`
+  } finally {
+    syncingAppleNotes.value = false
+  }
+}
 const toastMessage = ref('')
 let toastTimer = null
 function showToast(message) {
@@ -1126,8 +1180,10 @@ function beginArchiveSwitch() {
 
 async function load({ silent = false } = {}) {
   const current = ++loadToken
-  if (!silent) loading.value = true
-  notice.value = ''
+  if (!silent) {
+    loading.value = true
+    notice.value = ''
+  }
   try {
     const result = await api.listBongmasterNotes(props.projectId)
     if (current !== loadToken) return
@@ -4950,5 +5006,17 @@ textarea {
     animation: none !important;
     transition: none !important;
   }
+}
+</style>
+
+<style scoped>
+@keyframes npAppleSpin {
+  to { transform: rotate(360deg); }
+}
+.apple-notes-btn .np-spin-icon {
+  animation: npAppleSpin .85s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .apple-notes-btn .np-spin-icon { animation: none; }
 }
 </style>

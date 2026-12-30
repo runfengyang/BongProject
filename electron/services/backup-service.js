@@ -15,7 +15,7 @@ const ARCHIVE_VERSION = 2
 const EXPORT_TABLES = [
   'projects', 'sources',
   'literature_collections', 'literature_items', 'literature_item_collections', 'literature_attachments', 'pdf_marks',
-  'local_notes', 'local_note_categories', 'hub_notes', 'hub_note_categories',
+  'local_notes', 'local_note_categories', 'hub_notes', 'hub_note_categories', 'hub_apple_note_links',
   'project_tasks', 'project_task_subtasks', 'project_task_attachments', 'project_events',
   'submissions', 'submission_accounts',
   'project_workspaces',
@@ -851,6 +851,7 @@ class BackupService {
             if (projectId) insertCategory.run(projectId, row.name, String(row.created_at || new Date().toISOString()))
           }
         }
+        const hubNoteIdMap = new Map()
         if (tableExists(db, 'hub_notes', 'src')) {
           const columns = new Set(columnsOf(db, 'src', 'hub_notes'))
           const findUuid = columns.has('uuid') ? db.prepare('SELECT id FROM hub_notes WHERE uuid = ?') : null
@@ -859,9 +860,11 @@ class BackupService {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           const nowText = new Date().toISOString()
           for (const row of db.prepare('SELECT * FROM src.hub_notes ORDER BY id').all()) {
-            if (row.uuid && findUuid?.get(row.uuid)) continue
-            if (!row.uuid && findSame.get(String(row.title || ''), String(row.created_at || ''))) continue
-            insertNote.run(
+            const byUuid = row.uuid ? findUuid?.get(row.uuid) : null
+            const bySame = !row.uuid ? findSame.get(String(row.title || ''), String(row.created_at || '')) : null
+            const matched = byUuid || bySame
+            if (matched) { hubNoteIdMap.set(row.id, matched.id); continue }
+            const inserted = insertNote.run(
               String(row.title || ''),
               String(row.content || ''),
               String(row.category || ''),
@@ -872,6 +875,7 @@ class BackupService {
               row.deleted_at ?? null,
               String(row.uuid || randomUUID())
             )
+            hubNoteIdMap.set(row.id, Number(inserted.lastInsertRowid))
             stats.notesAdded += 1
           }
         }
@@ -879,6 +883,26 @@ class BackupService {
           const insertCategory = db.prepare('INSERT OR IGNORE INTO hub_note_categories (name, created_at) VALUES (?, ?)')
           for (const row of db.prepare('SELECT * FROM src.hub_note_categories').all()) {
             insertCategory.run(row.name, String(row.created_at || new Date().toISOString()))
+          }
+        }
+        if (tableExists(db, 'hub_apple_note_links', 'src')) {
+          const insertLink = db.prepare(`INSERT OR IGNORE INTO hub_apple_note_links
+            (note_id, apple_note_id, apple_note_title, last_synced_at, last_synced_hash, last_synced_apple_hash, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+          const nowText = new Date().toISOString()
+          for (const row of db.prepare('SELECT * FROM src.hub_apple_note_links').all()) {
+            const mappedNoteId = hubNoteIdMap.get(row.note_id) || row.note_id
+            if (!mappedNoteId || !db.prepare('SELECT 1 FROM hub_notes WHERE id = ?').get(mappedNoteId)) continue
+            insertLink.run(
+              mappedNoteId,
+              String(row.apple_note_id || ''),
+              row.apple_note_title ?? null,
+              row.last_synced_at ?? nowText,
+              row.last_synced_hash ?? null,
+              row.last_synced_apple_hash ?? null,
+              String(row.created_at || nowText),
+              String(row.updated_at || nowText)
+            )
           }
         }
 

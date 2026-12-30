@@ -1,7 +1,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { errorMessage } from './project-store'
-import { applyKimiFrame, collectUserMessageKeys, findDeliveredPrompt, turnsToMessages, mergeLiveTurns, withdrawnUserText } from '../utils/kimi-live-transcript.mjs'
+import { applyKimiFrame, collectUserMessageKeys, findDeliveredPrompt, turnsToMessages, mergeLiveTurns, withdrawnUserDraft } from '../utils/kimi-live-transcript.mjs'
 import { createCollapsedDeltaBuffer } from '../utils/kimi-delta-buffer.mjs'
 
 const STATUS_INTERVAL = 5000
@@ -1574,6 +1574,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       attachments: attachments.value.map(item => ({ name: item.name, kind: item.kind, fileId: item.fileId, mediaType: item.mediaType })),
       skills: pendingSkills,
       plugin: input.plugin && typeof input.plugin === 'object' ? { packageName: String(input.plugin.packageName || ''), label: String(input.plugin.label || input.plugin.packageName || '插件'), ...(input.plugin.icon ? { icon: String(input.plugin.icon) } : {}) } : null,
+      plugins: Array.isArray(input.plugins) && input.plugins.length ? input.plugins.map(p => ({ packageName: String(p?.packageName || ''), label: String(p?.label || p?.packageName || '插件'), ...(p?.icon ? { icon: String(p.icon) } : {}) })) : undefined,
       steer: Boolean(input.steer),
       steerPhase: input.steer ? 'sending' : '',
       status: 'submitting'
@@ -1594,6 +1595,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       beforeKeys = collectUserMessageKeys(state.turns)
       const profileOverride = promptProfileOverride(target)
       const pluginPayload = input.plugin && typeof input.plugin === 'object' ? { plugin: input.plugin } : {}
+      if (Array.isArray(input.plugins) && input.plugins.length) pluginPayload.plugins = input.plugins
       const result = skillName
         ? await api.activateSkill(target, { name: skillName, args: input.skill?.args || '', attachments: content.filter(part => part.type !== 'text') })
         : input.steer && !created
@@ -1742,13 +1744,14 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       candidate = (state.turns || []).find(turn => String(turn?.turn_id || '') === targetTurn) || null
     }
     if (!targetTurn) throw new Error('没有可撤回的回合')
-    // Like Kimi Code's undo: the withdrawn user text goes back to the composer.
-    const restoredText = withdrawnUserText(candidate)
+    // Like Kimi Code's undo: 撤回的那一轮文字、附件与插件调用一并放回输入框恢复。
+    const restoredDraft = withdrawnUserDraft(candidate)
+    const restoredText = restoredDraft.text
     const result = await api.undo(target, { turnId: targetTurn, agentId: 'main' })
     const removed = new Set(((result && result.removed_turn_ids) || [targetTurn]).map(String))
     state.turns = state.turns.filter(turn => !removed.has(String(turn.turn_id)))
     refreshPrompts().catch(() => {})
-    return { ...(result && typeof result === 'object' ? result : {}), restoredText }
+    return { ...(result && typeof result === 'object' ? result : {}), restoredText, restoredDraft }
   }
 
   async function generateTitle() {

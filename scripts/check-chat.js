@@ -161,6 +161,61 @@ const database = new DatabaseService(dbPath)
   assert.equal(withdrawnUserText({ turn_id: 't9', items: [{ type: 'user_message', item_id: 'u9', text: '撤回前发出的信息', origin: { kind: 'user' } }, { type: 'assistant_message', item_id: 'a9', text: '回答' }] }), '撤回前发出的信息', '撤回后应把该轮用户消息放回输入框')
   assert.equal(withdrawnUserText({ turn_id: 't10', items: [] }), '')
   assert.equal(withdrawnUserText(null), '')
+
+  const { withdrawnUserDraft } = await import('../src/utils/kimi-live-transcript.mjs')
+  const { markersToEditorText, expandEditorTokens, splitPluginMarkers, stripExternalPluginChars } = await import('../src/utils/plugin-inline.mjs')
+  const inlineMap = new Map()
+  const allocChar = label => {
+    const ch = String.fromCharCode(0xe000 + inlineMap.size)
+    inlineMap.set(ch, { label })
+    return ch
+  }
+  const wireSample = '这样调用插件 {{plugin:PDF}} ，你看看\n第二行 {{plugin:Excel}} 继续'
+  const converted = markersToEditorText(wireSample, allocChar)
+  assert.equal(converted.entries.length, 2)
+  assert.equal(converted.value.length, wireSample.length - '{{plugin:PDF}}'.length - '{{plugin:Excel}}'.length + 2, '每个插件在编辑器模型里只占一个字符')
+  assert.equal(expandEditorTokens(converted.value, ch => inlineMap.get(ch)?.label), wireSample, '行内 token 展开后保持句子中的原位置与换行')
+  assert.equal(expandEditorTokens(`a${String.fromCharCode(0xe0ff)}b`, () => ''), 'ab', '孤立 PUA 字符展开时清掉')
+  assert.equal(stripExternalPluginChars(converted.value), '这样调用插件  ，你看看\n第二行  继续')
+  assert.ok(!/[\uE000-\uE1FF]/.test(stripExternalPluginChars(converted.value)))
+  const inlineSegs = splitPluginMarkers('这样调用插件 {{plugin:PDF}} ，你看看')
+  assert.deepEqual(inlineSegs.map(s => s.type), ['text', 'plugin', 'text'])
+  assert.equal(inlineSegs[0].text, '这样调用插件 ')
+  assert.equal(inlineSegs[1].plugin.label, 'PDF')
+  assert.equal(inlineSegs[2].text, ' ，你看看')
+
+  const withdrawnRich = withdrawnUserDraft({
+    turn_id: 't-undo-rich',
+    items: [
+      {
+        type: 'user_message',
+        item_id: 'u-rich',
+        text: '这样调用插件 {{plugin:PDF}} ，你看看',
+        plugin: { packageName: 'pdf', label: 'PDF', icon: '' },
+        attachments: [
+          { name: '截图.png', file_id: 'f_img9', kind: 'image', media_type: 'image/png' },
+          { name: '合同.pdf', file_id: 'f_doc8', kind: 'file', media_type: 'application/pdf' }
+        ],
+        origin: { kind: 'user' }
+      }
+    ]
+  })
+  assert.equal(withdrawnRich.text, '这样调用插件 {{plugin:PDF}} ，你看看')
+  assert.equal(withdrawnRich.attachments.length, 2)
+  assert.deepEqual(withdrawnRich.attachments.map(a => a.fileId), ['f_img9', 'f_doc8'], '撤回草稿恢复附件 fileId 供再次直接发送')
+  assert.equal(withdrawnRich.plugin.label, 'PDF')
+  const withdrawnOnlyFile = withdrawnUserDraft({
+    turn_id: 't-only-file',
+    items: [{ type: 'user_message', item_id: 'u-file', text: '合同.pdf', attachments: [{ name: '合同.pdf', file_id: 'f_only1', kind: 'file' }], plugin: { packageName: 'pdf', label: 'PDF' }, origin: { kind: 'user' } }]
+  })
+  assert.equal(withdrawnOnlyFile.attachments.length, 1, '纯附件无文字的消息撤回后附件也必须恢复')
+  assert.equal(withdrawnOnlyFile.attachments[0].fileId, 'f_only1')
+
+  const { pluginEntriesFromText: parsePlugins, pluginEntryFromText: parseOnePlugin, stripAttachmentContext: stripBlocks } = require('../electron/services/opencode-kernel-service.js')
+  const multiBlock = '<bongproject_plugin>\n引导语\n{"packageName":"pdf","label":"PDF"}\n{"packageName":"excel","label":"Excel","icon":"x"}\n</bongproject_plugin>'
+  assert.deepEqual(parsePlugins(`${multiBlock}\n\n正文`).map(p => p.label), ['PDF', 'Excel'])
+  assert.equal(parseOnePlugin(multiBlock).label, 'PDF')
+  assert.equal(stripBlocks(`这样调用插件 {{plugin:PDF}} ，你看看\n\n${multiBlock}`), '这样调用插件 {{plugin:PDF}} ，你看看', '剥离插件上下文块时保留正文里的行内标记')
   assert.equal(lastAssistantContent([
     { type: 'user', message: { content: '第一问' } },
     { type: 'assistant', message: { content: '第一条回答' } },
