@@ -1,4 +1,5 @@
 export const GLYPHS: Record<string, string> = {
+  'lit-star': '<path class="pw-ico-ribbon" d="M6.5 4.5A1.5 1.5 0 0 1 8 3h8a1.5 1.5 0 0 1 1.5 1.5v16.3l-5.5-3.4-5.5 3.4Z"/><path class="pw-ico-star" d="M12.0 6.3 L12.87 8.5 L15.23 8.65 L13.41 10.16 L14.0 12.45 L12.0 11.18 L10.0 12.45 L10.59 10.16 L8.77 8.65 L11.13 8.5 Z" fill="var(--bm-accent-yellow, #d9a400)" stroke="var(--bm-accent-yellow, #d9a400)" stroke-width="1.1"/>',
   search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.2 4.2"/>',
   repeat: '<path d="m17 2 3 3-3 3"/><path d="M4 11V9a4 4 0 0 1 4-4h12"/><path d="m7 22-3-3 3-3"/><path d="M20 13v2a4 4 0 0 1-4 4H4"/>',
   sliders: '<path d="M4 7h9M18 7h2M4 17h3M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="9.5" cy="17" r="2"/>',

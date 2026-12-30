@@ -946,6 +946,15 @@ class ChatService {
       ORDER BY updated_at DESC, s.id DESC LIMIT @count`).all({ parserVersion: CHAT_PARSER_VERSION, count })
   }
 
+  isHubSession(sourceSessionId) {
+    const value = String(sourceSessionId || '')
+    if (!value) return false
+    const escaped = value.replace(/[\\%_]/g, '\\$&')
+    const row = this.db.prepare("SELECT COALESCE(is_hub, 0) AS is_hub FROM chat_sessions WHERE source IN ('kimi', 'opencode') AND (source_session_id = ? OR source_session_id LIKE ? ESCAPE '\\') ORDER BY is_hub DESC LIMIT 1")
+      .get(value, `${escaped}:%`)
+    return Boolean(row?.is_hub)
+  }
+
   projectForSource(sourceSessionId) {
     const value = String(sourceSessionId || '')
     const escaped = value.replace(/[\\%_]/g, '\\$&')

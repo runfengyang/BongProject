@@ -140,6 +140,73 @@ const db = database.db
   const legacyRenamed = service.renameAttachment(project.id, legacy.id, 0, 'legacy renamed')
   assert.equal(legacyRenamed.attachments[0].name, 'legacy renamed.pdf')
   assert.equal(legacyRenamed.attachment_name, 'legacy renamed.pdf')
+  // ---------- hub 关注文献库（projectId = 0）隔离与完整 CRUD ----------
+  assert.deepEqual(service.listItems(0), [])
+  assert.deepEqual(service.listCollections(0), [])
+  const projectBeforeCount = service.listItems(project.id).length
+  const hubCol = service.createCollection(0, '跨项目关注')
+  assert.equal(hubCol.project_id, 0)
+  assert.throws(() => service.createCollection(0, '跨项目关注'), /已存在同名分类/)
+  const hubBib = path.join(tmp, 'hub.bib')
+  fs.writeFileSync(hubBib, `@article{hub1, title = {Hub Paper One}, author = {Li and Wang}, year = {2025}, doi = {10.1234/hub1}, journal = {JFQA}}
+@article{hub2, title = {Hub Paper One}, doi = {10.1234/hub1}}`)
+  const hubBibRes = await service.importBib(0, hubBib, hubCol.id)
+  assert.equal(hubBibRes.imported, 1)
+  assert.equal(hubBibRes.skipped, 1)
+  const hubPdfPath = path.join(tmp, 'hub-paper.pdf')
+  fs.writeFileSync(hubPdfPath, samplePdf('Hub Pdf Paper', 'Chen'))
+  const hubPdfRes = await service.importPdf(0, hubPdfPath, hubCol.id)
+  assert.equal(hubPdfRes.created, true)
+  assert.equal(hubPdfRes.item.project_id, 0)
+  assert.ok(hubPdfRes.item.attachments.length === 1 && hubPdfRes.item.attachments[0].id > 0, 'hub importPdf 生成真实附件行 id')
+  assert.equal(service.listItems(0).length, 2)
+  assert.equal(service.listItems(project.id).length, projectBeforeCount, 'hub 文献不混入项目文献')
+  assert.equal(service.listCollections(project.id).some(c => c.name === '跨项目关注'), false, 'hub 分类不混入项目分类')
+
+  const hubItemId = hubPdfRes.item.id
+  const resolvedHub = await service.resolveAttachment(0, hubItemId)
+  assert.equal(path.dirname(fs.realpathSync(resolvedHub.path)), fs.realpathSync(libraryDir), 'hub 附件存入内容寻址库目录')
+  const attRowId = hubPdfRes.item.attachments[0].id
+  service.renameAttachment(0, hubItemId, attRowId, 'Renamed Hub')
+  assert.equal(service.getItem(0, hubItemId).attachment_name, 'Renamed Hub.pdf')
+  service.detach(0, hubItemId, attRowId)
+  assert.equal(service.getItem(0, hubItemId).attachment_path, '', 'hub detach 清理主附件')
+  await service.attachPath(0, hubItemId, hubPdfPath, 'Reattached.pdf')
+  assert.equal(service.getItem(0, hubItemId).attachment_name, 'Reattached.pdf')
+
+  assert.equal(service.listCollections(0).find(c => c.id === hubCol.id).item_count, 2)
+  service.setCollections(0, [hubPdfRes.item.id], [hubCol.id], 'remove')
+  assert.equal(service.listCollections(0).find(c => c.id === hubCol.id).item_count, 1)
+  service.setCollections(0, service.listItems(0).map(i => i.id), [], 'clear')
+  assert.equal(service.listCollections(0).find(c => c.id === hubCol.id).item_count, 0)
+  service.setCollections(0, [hubPdfRes.item.id], [hubCol.id], 'add')
+  assert.equal(service.listCollections(0).find(c => c.id === hubCol.id).item_count, 1)
+
+  // 同数字 id 跨表也不串：project.id 维度查不到 hub 数据、0 维度拿不到项目数据
+  const hubBibItem = service.listItems(0).find(i => i.doi === '10.1234/hub1')
+  const hubIds = new Set(service.listItems(0).map(i => i.id))
+  for (const item of service.listItems(project.id)) {
+    if (hubIds.has(item.id)) assert.notEqual(service.getItem(0, item.id).title, item.title, '同 id 时 projectId=0 只返回 hub 文献')
+    else assert.throws(() => service.getItem(0, item.id), /未找到该文献/, 'hub 表无此 id 时不回退到项目文献')
+  }
+  const projIds = new Set(service.listItems(project.id).map(i => i.id))
+  if (projIds.has(hubBibItem.id)) assert.notEqual(service.getItem(project.id, hubBibItem.id).title, hubBibItem.title)
+  else assert.throws(() => service.getItem(project.id, hubBibItem.id), /未找到该文献/)
+  assert.throws(() => service.getItem(999999, hubBibItem.id), /不存在|未找到/)
+  const dupHub = service.saveFromBrowser(0, { title: 'Hub Paper One', doi: 'https://doi.org/10.1234/hub1' })
+  assert.equal(dupHub.duplicate, true, 'hub saveFromBrowser 按 DOI 去重')
+
+  service.deleteItem(0, hubItemId)
+  assert.equal(service.getItem ? service.listItems(0).length : 2, 1)
+  service.restoreItem(0, hubItemId)
+  assert.equal(service.listItems(0).length, 2)
+
+  // 直接删除项目（外键 ON DELETE CASCADE 开启）：hub 文献完全不受影响
+  db.pragma('foreign_keys = ON')
+  db.prepare('DELETE FROM projects WHERE id = ?').run(project.id)
+  assert.equal(service.listItems(0).length, 2, '删除项目不级联删除关注文献')
+  assert.equal(service.listCollections(0).length, 1, '删除项目不级联删除关注文献分类')
+  assert.throws(() => service.listItems(project.id))
   console.log('literature library check passed')
 })().catch(error => {
   console.error(error)

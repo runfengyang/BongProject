@@ -26,8 +26,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
     <div v-if="open" class="pw-app pw-modal-host">
       <div class="pw-drawer-layer" @click.self="emit('close')">
         <aside class="pw-drawer-panel" role="dialog" aria-modal="true">
-          <div class="pw-drawer-head">
-            <span class="pw-eyebrow">{{ eyebrow || 'PAPER DETAIL' }}</span>
+          <div class="pw-drawer-head" :class="{ 'is-plain': !eyebrow }">
+            <span v-if="eyebrow" class="pw-eyebrow">{{ eyebrow }}</span>
             <button type="button" class="pw-modal-x" aria-label="关闭" @click="emit('close')">
               <Icon name="x" />
             </button>

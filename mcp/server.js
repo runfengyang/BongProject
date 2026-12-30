@@ -273,6 +273,7 @@ function createMcpServer(context, options = {}) {
     instructions: 'BongProject 本地项目工作台。先调用 project_overview 获取项目上下文；文件统一用 {type:"asset",assetId} 或 {type:"literature",itemId} 引用通过 file_* 工具读写。删除类资产操作返回 undo.token，可用 asset_undo 回退。'
   })
   const projectId = id('项目 ID')
+  const literatureProjectId = z.number().int().min(0).describe('项目 ID；传 0 表示 Paper Watch「文献管理 / 关注文献」库（与项目文献隔离）')
   const read = { readOnlyHint: true, openWorldHint: false }
   const write = { readOnlyHint: false, destructiveHint: false, openWorldHint: false }
   const destructive = { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
@@ -628,7 +629,7 @@ function createMcpServer(context, options = {}) {
 
   registerTool(server, 'literature_collections', {
     title: '管理文献分类', description: '列出、新建、删除或恢复文献分类（软删除）。', inputSchema: {
-      projectId,
+      projectId: literatureProjectId,
       action: z.enum(['list', 'create', 'delete', 'restore']),
       name: z.string().min(1).max(80).optional(),
       collectionId: id('分类 ID').optional()
@@ -641,8 +642,8 @@ function createMcpServer(context, options = {}) {
     return { restored: true }
   })
   registerTool(server, 'literature_list', {
-    title: '搜索文献库', description: '列出文献，可按关键词、分类、标签、附件过滤。', inputSchema: {
-      projectId,
+    title: '搜索文献库', description: '列出文献，可按关键词、分类、标签、附件过滤；projectId=0 查询 Paper Watch「关注文献」库。', inputSchema: {
+      projectId: literatureProjectId,
       query: z.string().max(300).optional(),
       collectionId: id('分类 ID').optional(),
       tag: z.string().optional(),
@@ -661,11 +662,11 @@ function createMcpServer(context, options = {}) {
     return { total: rows.length, items: rows.slice(0, limit) }
   })
   registerTool(server, 'literature_get', {
-    title: '读取文献', description: '读取一条文献的完整元数据、笔记和分类。', inputSchema: { projectId, itemId: id('文献 ID') }, annotations: read
+    title: '读取文献', description: '读取一条文献的完整元数据、笔记和分类。', inputSchema: { projectId: literatureProjectId, itemId: id('文献 ID') }, annotations: read
   }, ({ projectId, itemId }) => context.literature.getItem(projectId, itemId))
   registerTool(server, 'literature_save', {
     title: '新建或更新文献', description: '保存文献元数据；传 id 表示更新。', inputSchema: {
-      projectId,
+      projectId: literatureProjectId,
       id: id('文献 ID').optional(),
       title: z.string().min(1).max(300),
       authors: z.string().max(500).optional(),
@@ -680,27 +681,27 @@ function createMcpServer(context, options = {}) {
     }, annotations: write
   }, ({ projectId, ...input }) => context.literature.saveItem(projectId, input))
   registerTool(server, 'literature_delete', {
-    title: '删除文献', description: '软删除一条文献，可用 literature_restore 恢复。', inputSchema: { projectId, itemId: id('文献 ID') }, annotations: destructive
+    title: '删除文献', description: '软删除一条文献，可用 literature_restore 恢复。', inputSchema: { projectId: literatureProjectId, itemId: id('文献 ID') }, annotations: destructive
   }, ({ projectId, itemId }) => { context.literature.deleteItem(projectId, itemId); return { deleted: true } })
   registerTool(server, 'literature_restore', {
-    title: '恢复文献', description: '恢复软删除的文献。', inputSchema: { projectId, itemId: id('文献 ID') }, annotations: write
+    title: '恢复文献', description: '恢复软删除的文献。', inputSchema: { projectId: literatureProjectId, itemId: id('文献 ID') }, annotations: write
   }, ({ projectId, itemId }) => context.literature.restoreItem(projectId, itemId))
   registerTool(server, 'literature_import_bib', {
-    title: '导入 BibTeX', description: '从本机 .bib 文件导入文献，可指定分类。', inputSchema: { projectId, filePath: z.string(), collectionId: id('分类 ID').optional() }, annotations: write
+    title: '导入 BibTeX', description: '从本机 .bib 文件导入文献，可指定分类。', inputSchema: { projectId: literatureProjectId, filePath: z.string(), collectionId: id('分类 ID').optional() }, annotations: write
   }, ({ projectId, filePath, collectionId }) => context.literature.importBibPath(projectId, filePath, collectionId ?? null))
   registerTool(server, 'literature_import_pdf', {
-    title: '导入 PDF 文献', description: '把本机 PDF 导入文献库，可指定分类。', inputSchema: { projectId, filePath: z.string(), collectionId: id('分类 ID').optional() }, annotations: write
+    title: '导入 PDF 文献', description: '把本机 PDF 导入文献库，可指定分类。', inputSchema: { projectId: literatureProjectId, filePath: z.string(), collectionId: id('分类 ID').optional() }, annotations: write
   }, ({ projectId, filePath, collectionId }) => context.literature.importPdf(projectId, filePath, collectionId ?? null))
   registerTool(server, 'literature_attach', {
-    title: '挂接文献附件', description: '把本机文件挂到一条文献上。', inputSchema: { projectId, itemId: id('文献 ID'), filePath: z.string() }, annotations: write
+    title: '挂接文献附件', description: '把本机文件挂到一条文献上。', inputSchema: { projectId: literatureProjectId, itemId: id('文献 ID'), filePath: z.string() }, annotations: write
   }, ({ projectId, itemId, filePath }) => context.literature.attachPath(projectId, itemId, filePath))
   registerTool(server, 'literature_rename_attachment', {
     title: '重命名文献附件', description: '修改文献附件的显示文件名，可指定附件 ID；省略时重命名第一篇附件。', inputSchema: {
-      projectId, itemId: id('文献 ID'), attachmentId: id('附件 ID').optional(), name: z.string().min(1).max(300)
+      projectId: literatureProjectId, itemId: id('文献 ID'), attachmentId: id('附件 ID').optional(), name: z.string().min(1).max(300)
     }, annotations: write
   }, ({ projectId, itemId, attachmentId, name }) => context.literature.renameAttachment(projectId, itemId, attachmentId ?? 0, name))
   registerTool(server, 'literature_resolve_attachment', {
-    title: '解析文献附件', description: '返回文献附件的绝对路径和文件名。', inputSchema: { projectId, itemId: id('文献 ID') }, annotations: read
+    title: '解析文献附件', description: '返回文献附件的绝对路径和文件名。', inputSchema: { projectId: literatureProjectId, itemId: id('文献 ID') }, annotations: read
   }, async ({ projectId, itemId }) => context.literature.resolveAttachment(projectId, itemId))
 
   registerTool(server, 'paper_search', {
@@ -729,12 +730,12 @@ function createMcpServer(context, options = {}) {
     title: '顶刊文献库统计', description: '读取 PaperWatch 顶刊文献库统计：论文/作者/期刊数量、年份范围、OA 数、关联 R&R 数、按期刊与年份分布及最近同步时间。', annotations: read
   }, () => context.paperWatch.invoke('library_stats'))
   registerTool(server, 'paper_save_to_project', {
-    title: '存入项目文献库', description: '把 paper_search 检索到的论文存入指定项目的文献库。R&R 记录（rr: 开头）按 Working Paper、标签 Paper Watch 存入；按 DOI 或标题去重。', inputSchema: {
-      projectId,
+    title: '存入项目或关注文献库', description: '把 paper_search 检索到的论文存入指定项目的文献库；projectId=0 时存入 Paper Watch「关注文献」库（与项目无关的感兴趣文献）。R&R 记录（rr: 开头）按 Working Paper、标签 Paper Watch 存入；按 DOI 或标题去重。', inputSchema: {
+      projectId: literatureProjectId,
       paperId: z.string().min(1).describe('paper_search 返回的论文 id')
     }, annotations: write
   }, async ({ projectId, paperId }) => {
-    const project = context.database.getProject(projectId)
+    const project = Number(projectId) === 0 ? { id: 0, name: '关注文献' } : context.database.getProject(projectId)
     const paper = await fetchPaper(context, paperId)
     const isWorkingPaper = paper.id.startsWith('rr:')
     const doi = String(paper.doi || '').trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').replace(/^doi:\s*/i, '')

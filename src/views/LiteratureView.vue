@@ -8,6 +8,7 @@ import { useWorkbenchStore } from '../stores/workbench-store'
 import { useUndoStore } from '../stores/undo-store'
 import { onLiveChange } from '../utils/live-sync.mjs'
 import PdfToolsDialog from '../components/pdf/PdfToolsDialog.vue'
+import PdfViewer from '../components/workbench/PdfViewer.vue'
 
 const props = defineProps({ projectId: { type: Number, required: true } })
 const api = window.electronAPI
@@ -131,6 +132,14 @@ const collectionError = ref('')
 const detailError = ref('')
 const pdfTools = ref(null)
 const pdfTarget = ref(null)
+const readerState = ref(null)
+const readerData = ref('')
+const readerPath = ref('')
+const readerError = ref('')
+const readerLoading = ref(false)
+const hubProjectPicker = ref({ visible: false, ids: [], query: '', projects: [], loading: false, busyId: null, error: '' })
+let readerSeq = 0
+let unsubscribeHubLive = null
 const renamingAttachment = ref('')
 const renameAttachmentDraft = ref('')
 const renameAttachmentBusy = ref(false)
@@ -340,6 +349,8 @@ function onDocumentClick(event) {
 }
 function onDocumentKeydown(event) {
   if (event.key === 'Escape') {
+    if (readerState.value) { event.preventDefault(); closePdfReader(); return }
+    if (hubProjectPicker.value.visible && !hubProjectPicker.value.busyId) { event.preventDefault(); hubProjectPicker.value.visible = false; return }
     closeMenu()
     closeQuickClassify()
     detailMoreOpen.value = false
@@ -360,7 +371,7 @@ function copySelection(event) {
   if (!viewActive) return false
   const selection = window.getSelection?.()
   if (!selection || selection.isCollapsed || !selection.rangeCount) return false
-  const scope = node => (node?.nodeType === 1 ? node : node?.parentElement)?.closest?.('.bp-lit-shell, .bp-lit-editor, .pdf-tools')
+  const scope = node => (node?.nodeType === 1 ? node : node?.parentElement)?.closest?.('.bp-lit-shell, .bp-lit-editor, .pdf-tools, .bp-lit-reader-modal')
   if (!scope(selection.anchorNode) || !scope(selection.focusNode)) return false
   const text = selection.toString().trim()
   if (!text) return false
@@ -658,7 +669,7 @@ const emptyTitle = computed(() => {
   return '没有可显示的文献'
 })
 const emptyHint = computed(() => {
-  if (!items.value.length) return '导入 BibTeX，或手动添加第一条文献。'
+  if (!items.value.length) return props.projectId === 0 ? '在检索或 R&R 页点「关注」，或导入 BibTeX / PDF。' : '导入 BibTeX，或手动添加第一条文献。'
   if (hasFilters.value) return '试试清除搜索、标签或附件筛选。'
   if (activeCollection.value === 'unfiled') return '所有文献都已经归类。'
   if (activeCollection.value !== 'all') return '把文献添加到这个分类，或在编辑时勾选它。'
@@ -1218,6 +1229,17 @@ async function clearQuickCollections() {
 
 async function openInCloneWorkbench(item = selected.value, attachment = null) {
   if (!item) return
+  if (props.projectId === 0) {
+    const previewTarget = attachment || pdfAttachmentsOf(item)[0] || attachmentsOf(item)[0]
+    if (!previewTarget) return
+    detailError.value = ''
+    try {
+      await api.openLiteratureAttachment(props.projectId, item.id, 'preview', previewTarget.id || 0)
+    } catch (failure) {
+      detailError.value = errorMessage(failure)
+    }
+    return
+  }
   const target = attachment || pdfAttachmentsOf(item)[0]
   if (!target) return
   detailError.value = ''
@@ -1245,6 +1267,16 @@ async function openInWorkbench(item = selected.value, attachment = null) {
   const target = attachment || item.attachments?.[0] || (item.attachment_name ? { id: 0, path: item.attachment_path, name: item.attachment_name } : null)
   if (!target) return
   detailError.value = ''
+  if (props.projectId === 0) {
+    const ext = attachmentExtension(target.name || target.path || '').toLowerCase()
+    if (ext === 'pdf') { await openPdfReader(item, target); return }
+    try {
+      await api.openLiteratureAttachment(props.projectId, item.id, 'open', target.id || 0)
+    } catch (failure) {
+      detailError.value = errorMessage(failure)
+    }
+    return
+  }
   if (await openInLatex(router, props.projectId, { type: 'literature', itemId: item.id, attachmentId: target.id || 0, name: target.name })) return
   try {
     const result = await workbench.open(props.projectId, { type: 'literature', itemId: item.id, attachmentId: target.id || 0, name: target.name, kind: attachmentKind({ attachment_name: target.name }) })
@@ -1301,6 +1333,10 @@ async function openExternal(value) {
   detailError.value = ''
   const target = /^[a-z][\w+.-]*:/i.test(text) ? text : `https://${text}`
   try {
+    if (props.projectId === 0) {
+      await api.openExternalUrl(target)
+      return
+    }
     const result = await workbench.openWeb(props.projectId, target)
     if (result === 'limit') { detailError.value = '工作台最多同时打开 24 个标签，请先关闭一个。'; return }
     if (result === 'invalid') { detailError.value = '这个网址不能在工作台打开。'; return }
@@ -1312,6 +1348,112 @@ async function openExternal(value) {
 function openDoi() {
   const doi = String(selected.value?.doi || '').replace(/^https?:\/\/(dx\.)?doi\.org\//i, '').replace(/^doi:\s*/i, '').trim()
   if (doi) openExternal(`https://doi.org/${encodeURI(doi)}`)
+}
+
+async function openPdfReader(item, attachment = null) {
+  const target = attachment || pdfAttachmentsOf(item)[0] || attachmentsOf(item)[0]
+  if (!item || !target) return
+  const seq = ++readerSeq
+  readerState.value = { itemId: item.id, attachmentId: target.id || 0, name: target.name || item.title, item, attachment: target }
+  readerData.value = ''
+  readerPath.value = ''
+  readerError.value = ''
+  readerLoading.value = true
+  try {
+    const payload = await api.readWorkbenchFile(props.projectId, { type: 'literature', itemId: item.id, attachmentId: target.id || 0 })
+    if (seq !== readerSeq) return
+    if (payload?.type !== 'pdf' || !payload?.data) { readerError.value = '此附件暂不支持内置阅读'; return }
+    readerData.value = payload.data
+    readerPath.value = payload.path || target.path || ''
+  } catch (failure) {
+    if (seq === readerSeq) readerError.value = errorMessage(failure)
+  } finally {
+    if (seq === readerSeq) readerLoading.value = false
+  }
+}
+function closePdfReader() {
+  readerSeq += 1
+  readerState.value = null
+  readerData.value = ''
+  readerError.value = ''
+  readerLoading.value = false
+}
+function openReaderPdfTools() {
+  const state = readerState.value
+  closePdfReader()
+  if (state?.item) openPdfAttachmentFor(state.item, state.attachment)
+}
+async function onReaderQuote(payload) {
+  if (!payload?.text) return
+  try {
+    await api.writeClipboardText(payload.text)
+    flash('引用文本已复制')
+  } catch { /* 剪贴板不可用时忽略 */ }
+}
+function normDoiValue(value) {
+  return String(value || '').trim().toLowerCase().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, '').replace(/^doi:\s*/i, '')
+}
+function normTitleValue(value) {
+  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ')
+}
+const copyPickerFiltered = computed(() => {
+  const needle = hubProjectPicker.value.query.trim().toLowerCase()
+  const list = hubProjectPicker.value.projects || []
+  if (!needle) return list
+  return list.filter(p => `${p.name || ''} ${p.status || ''}`.toLowerCase().includes(needle))
+})
+async function openCopyToProjects(ids) {
+  const clean = [...new Set((Array.isArray(ids) ? ids : [ids]).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))]
+  if (!clean.length) return
+  closeMenu()
+  hubProjectPicker.value = { visible: true, ids: clean, query: '', projects: hubProjectPicker.value.projects, loading: !hubProjectPicker.value.projects.length, busyId: null, error: '' }
+  if (!hubProjectPicker.value.projects.length) {
+    try { hubProjectPicker.value.projects = await api.getProjects() } catch (failure) { hubProjectPicker.value.error = errorMessage(failure) } finally { hubProjectPicker.value.loading = false }
+  }
+}
+async function copyItemsToProject(project) {
+  const projectId = Number(project?.id)
+  if (!projectId || hubProjectPicker.value.busyId) return
+  hubProjectPicker.value.busyId = projectId
+  hubProjectPicker.value.error = ''
+  let copied = 0
+  try {
+    const existing = await api.listLiterature(projectId).catch(() => [])
+    const known = Array.isArray(existing) ? [...existing] : []
+    const sourceIds = [...hubProjectPicker.value.ids]
+    for (const id of sourceIds) {
+      const source = items.value.find(row => row.id === id)
+      if (!source) continue
+      const doi = normDoiValue(source.doi)
+      const titleKey = normTitleValue(source.title)
+      let target = known.find(item => (doi && normDoiValue(item.doi) === doi) || normTitleValue(item.title) === titleKey)
+      if (!target) {
+        target = await api.saveLiteratureItem(projectId, {
+          title: source.title,
+          authors: source.authors || '',
+          year: source.year ?? null,
+          journal: source.journal || '',
+          doi: source.doi || '',
+          url: source.url || '',
+          abstract: source.abstract || '',
+          tags: source.tags || '',
+          notes: source.notes || '',
+          collection_ids: []
+        })
+        known.push(target)
+        copied += 1
+      }
+      for (const att of attachmentsOf(source)) {
+        if (att.path) await api.attachLiteraturePath(projectId, target.id, att.path, att.name)
+      }
+    }
+    hubProjectPicker.value.visible = false
+    flash(copied ? `已存入「${project.name}」${copied} 篇` : `「${project.name}」已收录这些文献`)
+  } catch (failure) {
+    hubProjectPicker.value.error = errorMessage(failure)
+  } finally {
+    hubProjectPicker.value.busyId = null
+  }
 }
 
 watch(filtered, list => {
@@ -1339,6 +1481,10 @@ onMounted(() => {
   load()
   unsubscribeLive = api.onProjectDbChange?.(scheduleLiveReload) || null
   unsubscribeLiveChange = onLiveChange(props.projectId, 'literature', scheduleLiveReload)
+  if (props.projectId === 0) unsubscribeHubLive = api.hub?.onChanged?.(payload => {
+    if (!payload || payload.scope !== 'hub-tools') return
+    if (!payload.domain || payload.domain === 'literature') scheduleLiveReload()
+  }) || null
   document.addEventListener('click', onDocumentClick)
   document.addEventListener('keydown', onDocumentKeydown)
   document.addEventListener('scroll', onDocumentScroll, true)
@@ -1351,6 +1497,8 @@ onActivated(() => {
 onDeactivated(() => {
   viewActive = false
   closeMenu()
+  closePdfReader()
+  if (hubProjectPicker.value.visible) hubProjectPicker.value.visible = false
   if (editor.value?.open) editor.value.close()
 })
 onBeforeUnmount(() => {
@@ -1361,6 +1509,9 @@ onBeforeUnmount(() => {
   unsubscribeLive?.()
   unsubscribeLiveChange?.()
   unsubscribeLiveChange = null
+  unsubscribeHubLive?.()
+  unsubscribeHubLive = null
+  readerSeq += 1
   clearTimeout(liveTimer)
   clearTimeout(noticeTimer)
   document.removeEventListener('click', onDocumentClick)
@@ -1535,6 +1686,9 @@ onBeforeUnmount(() => {
                 <span class="bp-lit-meta-value bp-mono">{{ dateTime(selected.updated_at) }}</span>
               </div>
             </div>
+            <div v-if="projectId === 0" class="bp-lit-hub-cta">
+              <button type="button" class="bp-lit-btn is-primary" :disabled="!!busy" @click="openCopyToProjects([selected.id])">存入到项目…</button>
+            </div>
             <section class="bp-lit-sec">
               <h3>摘要</h3>
               <div class="bp-lit-text" :class="{ 'is-empty': !selected.abstract }">{{ selected.abstract || '暂无摘要' }}</div>
@@ -1551,8 +1705,8 @@ onBeforeUnmount(() => {
                   <span v-else class="bp-lit-file-name" :title="attachment.name">{{ attachment.name }}</span>
                 </div>
                 <div class="bp-lit-attach-actions">
-                  <button type="button" class="bp-lit-btn is-primary" :disabled="!!busy" @click="openInWorkbench()">工作台</button>
-                  <button v-if="itemHasPdf(selected)" type="button" class="bp-lit-btn" :disabled="!!busy" @click="openInCloneWorkbench(selected)">分身</button>
+                  <button type="button" class="bp-lit-btn is-primary" :disabled="!!busy" @click="openInWorkbench()">{{ projectId === 0 ? (itemHasPdf(selected) ? '阅读' : '打开') : '工作台' }}</button>
+                  <button v-if="projectId === 0 ? attachmentsOf(selected).length : itemHasPdf(selected)" type="button" class="bp-lit-btn" :disabled="!!busy" @click="openInCloneWorkbench(selected)">{{ projectId === 0 ? '预览' : '分身' }}</button>
                   <button v-if="itemHasPdf(selected)" type="button" class="bp-lit-btn bp-pdf-tool" aria-label="编辑 PDF" title="编辑 PDF：标注、页面整理、导出、OCR" :disabled="!!busy" @click="openPdfTools">编辑 PDF</button>
                   <div class="bp-lit-more-wrap">
                     <button type="button" class="bp-lit-btn" aria-haspopup="menu" :aria-expanded="detailMoreOpen" @click.stop="detailMoreOpen = !detailMoreOpen">更多</button>
@@ -1580,6 +1734,42 @@ onBeforeUnmount(() => {
         <h3>选择一条文献</h3>
       </div>
     </aside>
+  </div>
+
+  <div v-if="readerState" class="bp-lit-reader-mask" @mousedown.self="closePdfReader">
+    <div class="bp-lit-reader-modal" role="dialog" aria-modal="true" :aria-label="readerState.name">
+      <header class="bp-lit-reader-head">
+        <span class="bp-lit-reader-title" :title="readerState.name">{{ readerState.name }}</span>
+        <div class="bp-lit-reader-actions">
+          <button v-if="itemHasPdf(readerState.item)" type="button" class="bp-lit-btn sm" :disabled="!!busy" @click="openReaderPdfTools">编辑 PDF</button>
+          <button type="button" class="bp-lit-btn sm" @click="closePdfReader">关闭</button>
+        </div>
+      </header>
+      <div class="bp-lit-reader-body">
+        <PdfViewer v-if="readerData" :data="readerData" :project-id="0" :file-path="readerPath" @quote="onReaderQuote" />
+        <p v-else class="bp-lit-reader-status" :class="{ 'is-error': readerError }">{{ readerError || '正在载入…' }}</p>
+      </div>
+    </div>
+  </div>
+
+  <div v-if="hubProjectPicker.visible" class="bp-lit-reader-mask" @mousedown.self="!hubProjectPicker.busyId && (hubProjectPicker.visible = false)">
+    <div class="bp-lit-hub-modal" role="dialog" aria-modal="true" aria-label="存入到项目">
+      <header class="bp-lit-hub-modal-head">
+        <h3>存入到项目</h3>
+        <button type="button" class="bm-modal-close" aria-label="关闭" :disabled="Boolean(hubProjectPicker.busyId)" @click="hubProjectPicker.visible = false">×</button>
+      </header>
+      <div class="bp-lit-hub-modal-search">
+        <input v-model="hubProjectPicker.query" class="bm-form-control" type="search" placeholder="搜索项目" :disabled="hubProjectPicker.loading" />
+      </div>
+      <p v-if="hubProjectPicker.error" class="bp-error bp-lit-hub-modal-error" role="alert">{{ hubProjectPicker.error }}</p>
+      <div class="bp-lit-hub-modal-list">
+        <button v-for="p in copyPickerFiltered" :key="p.id" type="button" class="bp-lit-hub-proj-row" :disabled="Boolean(hubProjectPicker.busyId)" @click="copyItemsToProject(p)">
+          <span class="bp-lit-hub-proj-name">{{ p.name }}</span>
+          <small>{{ hubProjectPicker.busyId === Number(p.id) ? '保存中…' : (p.status || '') }}</small>
+        </button>
+        <p v-if="!hubProjectPicker.loading && !copyPickerFiltered.length" class="bp-lit-hub-modal-empty">{{ hubProjectPicker.projects.length ? '没有匹配的项目' : '暂无项目' }}</p>
+      </div>
+    </div>
   </div>
 
   <PdfToolsDialog v-if="pdfTarget" ref="pdfTools" :project-id="projectId" :file-ref="{ type: 'literature', itemId: pdfTarget.itemId, attachmentId: pdfTarget.attachmentId }" :name="pdfTarget.name" @saved="onPdfSaved" />
@@ -1621,6 +1811,7 @@ onBeforeUnmount(() => {
       <template v-if="selectedIds.size > 1">
         <div class="bp-lit-menu-caption">已选 {{ selectedIds.size }} 篇</div>
         <button type="button" class="bp-overview-menu-item" @click="menuOpenQuickClassify">添加分类…</button>
+        <button v-if="projectId === 0" type="button" class="bp-overview-menu-item" @click="openCopyToProjects([...selectedIds])">存入到项目…</button>
         <button type="button" class="bp-overview-menu-item" @click="exportSelectedBib">导出所选 BibTeX</button>
         <button type="button" class="bp-overview-menu-item bp-danger-text" @click="removeSelected">删除所选文献</button>
       </template>
@@ -1629,19 +1820,20 @@ onBeforeUnmount(() => {
         <button type="button" class="bp-overview-menu-item" @click="menuEditItem">编辑文献</button>
         <div class="bp-overview-menu-divider"></div>
         <button v-if="itemAttachments(menu.item).length" type="button" class="bp-overview-menu-item" @click="menuOpenAttachment('open')">打开附件</button>
-        <button v-if="itemAttachments(menu.item).length" type="button" class="bp-overview-menu-item" @click="menuOpenWorkbench">在工作台打开</button>
-        <button v-if="itemHasPdf(menu.item)" type="button" class="bp-overview-menu-item" @click="menuOpenCloneWorkbench">在分身中打开</button>
+        <button v-if="itemAttachments(menu.item).length" type="button" class="bp-overview-menu-item" @click="menuOpenWorkbench">{{ projectId === 0 ? '阅读' : '在工作台打开' }}</button>
+        <button v-if="projectId > 0 && itemHasPdf(menu.item)" type="button" class="bp-overview-menu-item" @click="menuOpenCloneWorkbench">在分身中打开</button>
         <button v-if="itemAttachments(menu.item).length" type="button" class="bp-overview-menu-item" @click="menuOpenAttachment('reveal')">在 Finder 显示</button>
         <button v-if="menu.item.doi || menu.item.url" type="button" class="bp-overview-menu-item" @click="menuCopyLink">复制链接</button>
         <button type="button" class="bp-overview-menu-item" @click="exportItemBib">导出 BibTeX</button>
+        <button v-if="projectId === 0" type="button" class="bp-overview-menu-item" @click="openCopyToProjects([menu.item.id])">存入到项目…</button>
         <div class="bp-overview-menu-divider"></div>
         <button type="button" class="bp-overview-menu-item bp-danger-text" @click="removeMenuItem">删除文献</button>
       </template>
     </template>
     <template v-else-if="menu.attachment">
       <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('open')">打开</button>
-      <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('workbench')">在工作台打开</button>
-      <button v-if="attachmentExtension(menu.attachment.name).toLowerCase() === 'pdf'" type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('clone')">在分身中打开</button>
+      <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('workbench')">{{ projectId === 0 ? '阅读' : '在工作台打开' }}</button>
+      <button v-if="projectId > 0 && attachmentExtension(menu.attachment.name).toLowerCase() === 'pdf'" type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('clone')">在分身中打开</button>
       <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('preview')">快速预览</button>
       <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('rename')">重命名…</button>
       <button type="button" class="bp-overview-menu-item" @click="menuAttachmentAction('reveal')">在 Finder 显示</button>

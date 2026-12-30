@@ -124,6 +124,12 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
   const failureProjects = reactive({})
   const runningProjects = reactive({})
   const sessionProjectCache = reactive(new Map())
+  // 会话作用域 id：正整数为项目 id，0 为主页 AI（hub）会话；null 表示尚未归属
+  const toScopeProjectId = value => {
+    if (value === null || value === undefined || value === '') return null
+    const n = Number(value)
+    return Number.isSafeInteger(n) && n >= 0 ? n : null
+  }
   const taskOutput = reactive({})
   const draft = reactive({ active: false, hub: false, cwd: '', roots: [], boundFolder: '', projectId: null, title: '', model: '', thinking: '', permissionMode: '', planMode: false, swarmMode: false, owner: '' })
   const listeners = new Set()
@@ -743,8 +749,8 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       for (const [entry, at] of seenCompletions) if (at < cutoff) seenCompletions.delete(entry)
     }
     try {
-      const projectId = await api.projectForSource(sourceSessionId)
-      if (!projectId) {
+      const projectId = toScopeProjectId(await api.projectForSource(sourceSessionId))
+      if (projectId === null) {
         if (!completionRetries.has(key)) {
           const attempts = completionAttempts.get(key) || 0
           if (attempts >= 2) {
@@ -782,8 +788,8 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       for (const [entry, at] of seenFailures) if (at < cutoff) seenFailures.delete(entry)
     }
     try {
-      const projectId = await api.projectForSource(sourceSessionId)
-      if (!projectId) {
+      const projectId = toScopeProjectId(await api.projectForSource(sourceSessionId))
+      if (projectId === null) {
         if (!failureRetries.has(key)) {
           const attempts = failureAttempts.get(key) || 0
           if (attempts >= 2) {
@@ -824,9 +830,12 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
       let projectId = sessionProjectCache.get(id)
       if (projectId === undefined) {
         try { projectId = await api.projectForSource(id) } catch { projectId = null }
-        if (projectId) sessionProjectCache.set(id, Number(projectId))
       }
-      if (projectId) projectIds.add(Number(projectId))
+      const scoped = toScopeProjectId(projectId)
+      if (scoped !== null) {
+        sessionProjectCache.set(id, scoped)
+        projectIds.add(scoped)
+      }
     }
     if (serial !== runningSerial) return
     for (const key of Object.keys(runningProjects)) {
@@ -843,8 +852,8 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
 
   function rememberSessionProject(apiId, projectId) {
     const id = String(apiId || '')
-    const project = Number(projectId)
-    if (!id || !project) return
+    const project = toScopeProjectId(projectId)
+    if (!id || project === null) return
     sessionProjectCache.set(id, project)
     if (sessionStatus[id]?.activity === 'turn') runningProjects[project] = true
   }
@@ -1491,6 +1500,7 @@ export const useKimiLiveStore = defineStore('kimi-live', () => {
     const config = draftAgentConfig()
     const session = await api.createSession({
       cwd: draft.cwd,
+      boundFolder: draft.boundFolder || '',
       workspaceId: workspaceId.value || undefined,
       projectId: draft.projectId || undefined,
       hub: Boolean(draft.hub),

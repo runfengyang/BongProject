@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, 
 import { useRoute, useRouter } from 'vue-router'
 import ProjectTabs from './components/ProjectTabs.vue'
 import GlobalHubRail from './components/GlobalHubRail.vue'
+import { hubTabForRoute, loadLastHubTab, saveLastHubTab } from './utils/last-hub-tab.mjs'
 import UndoToast from './components/UndoToast.vue'
 import UpdateButton from './components/UpdateButton.vue'
 import PdfToolsDialog from './components/pdf/PdfToolsDialog.vue'
@@ -22,6 +23,20 @@ const router = useRouter()
 const isOverview = computed(() => route.name === 'Projects')
 const isPaperWatch = computed(() => route.path.startsWith('/paper-watch'))
 const isHubRoute = computed(() => Boolean(route.meta.hub))
+
+const lastHubTab = ref(loadLastHubTab(window.localStorage))
+watch(() => route.fullPath, () => {
+  const hit = hubTabForRoute(route)
+  if (!hit) return
+  lastHubTab.value = hit
+  saveLastHubTab(window.localStorage, hit)
+}, { immediate: true })
+const lastHubBtnTitle = computed(() => `返回上次主页：${lastHubTab.value.label}`)
+const lastHubBtnActive = computed(() => route.fullPath === lastHubTab.value.fullPath)
+function goLastHubTab() {
+  const target = lastHubTab.value.fullPath || '/'
+  if (route.fullPath !== target) router.push(target).catch(() => {})
+}
 const showGlobalHubRail = computed(() => isOverview.value || isPaperWatch.value || isHubRoute.value)
 const HubUndoToast = defineAsyncComponent(() => import('./hub/components/UndoToast.vue'))
 const projectStore = useProjectStore()
@@ -116,6 +131,7 @@ const navFloatErrors = computed(() => Object.entries(kimi.failureProjects || {})
     color: projectColor(id),
     at: Number(info?.at) || 0
   }))
+  .filter(item => item.projectId > 0)
   .sort((a, b) => b.at - a.at))
 const navFloatDone = computed(() => Object.entries(kimi.projectAlerts || {})
   .map(([id, alert]) => {
@@ -129,6 +145,7 @@ const navFloatDone = computed(() => Object.entries(kimi.projectAlerts || {})
       at: Number(alert?.lastAt) || 0
     }
   })
+  .filter(item => item.projectId > 0)
   .sort((a, b) => b.at - a.at))
 const navFloatHasStatuses = computed(() => Boolean(navFloatRunning.value.length || navFloatErrors.value.length || navFloatDone.value.length))
 const navRunningCount = computed(() => tabsStore.tabs.filter(tab => Boolean(kimi.runningProjects?.[tab.id])).length)
@@ -427,6 +444,7 @@ function trayPayload() {
     .filter(item => item.projectId > 0)
   const done = []
   for (const [projectId, alert] of Object.entries(kimi.projectAlerts || {})) {
+    if (Number(projectId) <= 0) continue
     for (const [sessionId, at] of Object.entries(alert?.sessions || {})) {
       done.push({ projectId: Number(projectId), sessionId, projectName: projectLabel(projectId), title: kimi.statusFor?.(sessionId)?.title || '对话', at: Number(at) || 0 })
     }
@@ -611,6 +629,9 @@ onUnmounted(() => {
           </RouterLink>
         </div>
       </div>
+      <button v-if="desktop && route.name === 'Project'" type="button" class="bp-last-hub-tab-btn" :class="{ active: lastHubBtnActive }" :title="lastHubBtnTitle" :aria-label="lastHubBtnTitle" @click="goLastHubTab">
+        <svg viewBox="0 0 24 24" aria-hidden="true" v-html="lastHubTab.icon"></svg>
+      </button>
       <div v-if="desktop" class="bp-navbar-nav"><ProjectTabs /></div>
     </header>
   </div>

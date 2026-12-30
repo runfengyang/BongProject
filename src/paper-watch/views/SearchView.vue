@@ -19,7 +19,7 @@ import type {
   LibrarySyncSummary,
   RrLink,
 } from '../lib/types'
-import type { SavePaperPayload } from '../lib/project-library'
+import { findMatchingLiteratureItem, removePaperFromHub, savePaperToHub, type SavePaperPayload } from '../lib/project-library'
 import { useAppStore } from '../stores/app'
 import { FIELD_LABELS, fieldTone, formatCount, statusChip } from '../lib/ui'
 
@@ -64,6 +64,8 @@ const detailLoading = ref(false)
 const detail = ref<DrawerDetail | null>(null)
 const saveDialogOpen = ref(false)
 const savePaperData = ref<SavePaperPayload | null>(null)
+const followingId = ref('')
+const hubItems = ref<any[]>([])
 
 const syncing = ref(false)
 const progress = ref<LibraryProgress | null>(null)
@@ -408,10 +410,59 @@ function openSave(row: LibraryRow, detailValue?: DrawerDetail | null) {
 }
 
 function onPaperSaved(payload: { project: any; duplicate: boolean }) {
+  if (Number(payload.project?.id) === 0) {
+    loadHubItems().catch(() => {})
+    store.notify(payload.duplicate ? '「关注文献」里已有这篇文献' : '已加入关注文献', payload.duplicate ? 'info' : 'success')
+    return
+  }
   store.notify(
     payload.duplicate ? `「${payload.project.name}」文献库已有这篇文献` : `已存入「${payload.project.name}」文献库`,
     payload.duplicate ? 'info' : 'success',
   )
+}
+
+async function loadHubItems() {
+  const api = (window as any).electronAPI
+  if (!api?.listLiterature) return
+  try {
+    const list = await api.listLiterature(0)
+    hubItems.value = Array.isArray(list) ? list : []
+  } catch {
+    hubItems.value = []
+  }
+}
+function isFollowed(paper: { title?: string; doi?: string }): boolean {
+  return Boolean(findMatchingLiteratureItem(hubItems.value, paper))
+}
+const detailFollowed = computed(() => Boolean(detail.value && isFollowed(buildSavePayload(detail.value.paper, detail.value))))
+
+async function toggleFollowPayload(payload: SavePaperPayload, key: string) {
+  if (followingId.value) return
+  followingId.value = key
+  try {
+    const existing = findMatchingLiteratureItem(hubItems.value, payload)
+    if (existing) {
+      await removePaperFromHub(payload)
+      store.notify('已取消关注', 'info')
+    } else {
+      await savePaperToHub(payload)
+      store.notify('已加入关注文献', 'success')
+    }
+    await loadHubItems()
+  } catch (caught) {
+    store.notify(String((caught as any)?.message || caught), 'error')
+  } finally {
+    followingId.value = ''
+  }
+}
+
+function toggleFollowRow(row: LibraryRow) {
+  if (!row?.id) return
+  return toggleFollowPayload(buildSavePayload(row), row.id)
+}
+function toggleFollowDetail() {
+  if (!detail.value?.paper) return
+  return toggleFollowPayload(buildSavePayload(detail.value.paper, detail.value), detail.value.paper.id)
 }
 
 function openRrRecord() {
@@ -445,7 +496,14 @@ function onGlobalKeydown(event: KeyboardEvent) {
 
 onMounted(async () => {
   window.addEventListener('keydown', onGlobalKeydown)
-  await Promise.all([loadStats(), load(1), store.loadDashboard().catch(() => {})])
+  await Promise.all([loadStats(), load(1), store.loadDashboard().catch(() => {}), loadHubItems()])
+  const api = (window as any).electronAPI
+  const offHub = api?.hub?.onChanged?.((msg: any) => {
+    if (!msg || msg.scope !== 'hub-tools' || !msg.domain || msg.domain === 'literature') loadHubItems()
+  })
+  if (typeof offHub === 'function') unlisteners.push(offHub)
+  const offDb = api?.onProjectDbChange?.(() => { loadHubItems().catch(() => {}) })
+  if (typeof offDb === 'function') unlisteners.push(offDb)
   unlisteners.push(
     await listen<LibraryProgress>('library-progress', event => {
       syncing.value = true
@@ -665,6 +723,17 @@ onUnmounted(() => {
               <h3 class="pw-res-title"><HighlightText :text="row.title" :terms="searchTerms" /></h3>
               <button
                 type="button"
+                class="pw-btn sm icon pw-res-follow"
+                :class="{ 'is-followed': isFollowed({ title: row.title, doi: row.doi }) }"
+                :title="isFollowed({ title: row.title, doi: row.doi }) ? '已关注，点击取消关注' : '加入关注文献'"
+                :aria-label="isFollowed({ title: row.title, doi: row.doi }) ? '取消关注' : '加入关注文献'"
+                :disabled="followingId === row.id"
+                @click.stop="toggleFollowRow(row)"
+              >
+                <Icon :name="isFollowed({ title: row.title, doi: row.doi }) ? 'check' : 'lit-star'" />
+              </button>
+              <button
+                type="button"
                 class="pw-btn sm pw-res-save"
                 title="存入项目文献库"
                 @click.stop="openSave(row)"
@@ -709,7 +778,7 @@ onUnmounted(() => {
       </section>
     </div>
 
-    <Drawer :open="drawerOpen" eyebrow="PAPER DETAIL" @close="closeDrawer">
+    <Drawer :open="drawerOpen" @close="closeDrawer">
       <div v-if="detailLoading" class="pw-loading-line">正在读取详情…</div>
       <template v-else-if="detail">
         <div class="pw-d-chips">
@@ -726,6 +795,9 @@ onUnmounted(() => {
         <div class="pw-d-actions">
           <button type="button" class="pw-btn primary" @click="openSave(detail.paper, detail)">
             <Icon name="library" />存入项目文献库
+          </button>
+          <button type="button" class="pw-btn pw-follow-btn" :class="{ 'is-followed': detailFollowed }" :title="detailFollowed ? '取消关注' : '加入关注文献'" :disabled="Boolean(followingId)" @click="toggleFollowDetail">
+            <Icon :name="detailFollowed ? 'check' : 'lit-star'" />{{ detailFollowed ? '已关注' : '关注文献' }}
           </button>
           <button
             v-if="detail.paper.doi"

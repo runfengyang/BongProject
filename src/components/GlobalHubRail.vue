@@ -2,9 +2,12 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import ThemeDock from './ThemeDock.vue'
+import { useKimiLiveStore } from '../stores/kimi-live-store'
 import { capability } from '../utils/platform-capabilities'
+import { HUB_TAB_ICONS } from '../utils/last-hub-tab.mjs'
 
 const route = useRoute()
+const kimi = useKimiLiveStore()
 const railRef = ref(null)
 const railLinks = ref({})
 const railGliderStyle = ref({ opacity: 0, width: '40px', height: '40px', transform: 'translate(0px, 0px)' })
@@ -14,43 +17,43 @@ const ITEMS = [
     id: 'overview',
     label: '项目概况',
     to: { name: 'Projects' },
-    icon: '<g class="hub-glyph"><rect x="3.4" y="3.4" width="7.2" height="7.2" rx="2"/><rect x="13.4" y="3.4" width="7.2" height="7.2" rx="2"/><rect x="3.4" y="13.4" width="7.2" height="7.2" rx="2"/><rect class="hub-acc" x="13.4" y="13.4" width="7.2" height="7.2" rx="2"/></g>'
+    icon: HUB_TAB_ICONS.overview
   },
   {
     id: 'ai',
     label: 'AI 对话',
     to: '/hub/ai',
-    icon: '<g class="hub-glyph"><path class="hub-spark" d="M11.4 3.4l2.2 5.8 5.8 2.2-5.8 2.2-2.2 5.8-2.2-5.8-5.8-2.2 5.8-2.2z"/><path class="hub-acc" d="M18.2 15.6l.7 1.9 1.9.7-1.9.7-.7 1.9-.7-1.9-1.9-.7 1.9-.7z"/></g>'
+    icon: HUB_TAB_ICONS.ai
   },
   {
     id: 'calendar',
     label: '日历',
     to: '/hub/calendar',
-    icon: '<g class="hub-glyph"><rect x="3.8" y="5.1" width="16.4" height="15.4" rx="2.2"/><path d="M4.2 9.7h15.6M8.2 3.5v3.6M15.8 3.5v3.6"/><circle class="hub-acc" cx="15.8" cy="15.2" r="1.9"/></g>'
+    icon: HUB_TAB_ICONS.calendar
   },
   {
     id: 'reminders',
     label: '提醒',
     to: '/hub/reminders',
-    icon: '<g class="hub-glyph"><path d="M18 14.9H6c1.5-1.4 1.9-3.2 1.9-5.9a4.1 4.1 0 0 1 8.2 0c0 2.7.4 4.5 1.9 5.9Z"/><circle class="hub-acc" cx="12" cy="18.5" r="1.5"/></g>'
+    icon: HUB_TAB_ICONS.reminders
   },
   {
     id: 'board',
     label: '任务看板',
     to: '/hub/tasks',
-    icon: '<g class="hub-glyph"><rect x="4" y="4.2" width="4" height="15.6" rx="1.1" stroke-width="1.5"/><rect x="10" y="4.2" width="4" height="11.4" rx="1.1" stroke-width="1.5"/><rect x="16" y="4.2" width="4" height="7.2" rx="1.1" stroke-width="1.5"/><circle class="hub-acc" cx="18" cy="18.6" r="1.5"/></g>'
+    icon: HUB_TAB_ICONS.board
   },
   {
     id: 'notes',
     label: '便签',
     to: '/hub/notes',
-    icon: '<g class="hub-glyph"><g class="hub-pen"><path d="M15.6 3.4L18.6 6.4 12.2 12.8 8.2 13.8 9.2 9.8Z"/><path d="M14.2 4.8l3 3"/></g><path class="note-ink" d="M4.4 18.8c1.8-2.6 3.2 1.8 5.2-.6 1.6-1.9 3.2 1.4 5.2-.2 1.8-1.4 3.2.8 4.2-.2"/><circle class="note-dot" cx="20.1" cy="17.5" r="1.6"/></g>'
+    icon: HUB_TAB_ICONS.notes
   },
   {
     id: 'paperwatch',
     label: 'Paper Watch',
     to: '/paper-watch',
-    icon: '<g class="hub-glyph"><path d="M6.8 3.6h7.4l4.6 4.6v10.6a1.6 1.6 0 0 1-1.6 1.6H6.8A1.6 1.6 0 0 1 5.2 19V5.2a1.6 1.6 0 0 1 1.6-1.6Z"/><path d="M14 3.8v4.6h4.6"/><path d="M8.4 13.2h7.2"/><path class="hub-acc-line" d="M8.4 16.6h4.2" stroke-width="1.9"/></g>'
+    icon: HUB_TAB_ICONS.paperwatch
   }
 ]
 
@@ -63,6 +66,16 @@ const activeId = computed(() => {
   if (route.name === 'HubNotes') return 'notes'
   if (route.path.startsWith('/paper-watch')) return 'paperwatch'
   return ''
+})
+
+const aiRunning = computed(() => Boolean(kimi.runningProjects?.[0]))
+const aiDoneCount = computed(() => Number(kimi.projectAlerts?.[0]?.count) || 0)
+const aiTabState = computed(() => (aiRunning.value ? 'running' : kimi.failureProjects?.[0] ? 'error' : aiDoneCount.value ? 'done' : 'idle'))
+const aiLinkTitle = computed(() => {
+  if (aiTabState.value === 'running') return 'AI 对话 · 运行中'
+  if (aiTabState.value === 'error') return 'AI 对话 · 最近一次运行失败'
+  if (aiTabState.value === 'done') return `AI 对话 · ${aiDoneCount.value} 条新完成的对话`
+  return 'AI 对话'
 })
 
 const showScreenshot = capability('screenshot')
@@ -134,6 +147,7 @@ watch(() => route.fullPath, closeShotMenu)
 onMounted(() => {
   scheduleRailGlider()
   window.addEventListener('resize', scheduleRailGlider)
+  kimi.refreshRunningProjects?.().catch?.(() => {})
   window.addEventListener('blur', closeShotMenu)
   document.addEventListener('pointerdown', onShotMenuPointerDown)
   document.addEventListener('keydown', onShotMenuKeydown)
@@ -163,11 +177,27 @@ onBeforeUnmount(() => {
       :class="{ active: activeId === item.id }"
       :data-label="item.label"
       :aria-label="item.label"
+      :title="item.id === 'ai' ? aiLinkTitle : undefined"
       :aria-current="activeId === item.id ? 'page' : undefined"
       draggable="false"
       @dragstart.prevent
     >
-      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" v-html="item.icon"></svg>
+      <span v-if="item.id === 'ai'" class="bp-tab-ico-wrap hub-ai-ico-wrap" :class="{ running: aiRunning }">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" v-html="item.icon"></svg>
+        <span v-if="aiTabState === 'running'" class="bp-tab-signal" aria-hidden="true">
+          <i class="bp-tab-signal-dot d1"></i>
+          <i class="bp-tab-signal-dot d2"></i>
+          <i class="bp-tab-signal-dot d3"></i>
+          <i class="bp-tab-signal-dot d4"></i>
+          <i class="bp-tab-signal-ping p1"></i>
+          <i class="bp-tab-signal-ping p2"></i>
+          <i class="bp-tab-signal-ping p3"></i>
+          <i class="bp-tab-signal-ping p4"></i>
+        </span>
+        <span v-else-if="aiTabState === 'error'" class="bp-tab-error hub-ai-badge" title="最近一次运行失败，打开对话查看" aria-hidden="true">!</span>
+        <span v-else-if="aiTabState === 'done'" class="bp-tab-done hub-ai-badge" :title="`${aiDoneCount} 条新完成的对话，打开对话查看`" aria-hidden="true">{{ aiDoneCount > 99 ? '99+' : aiDoneCount }}</span>
+      </span>
+      <svg v-else viewBox="0 0 24 24" fill="none" aria-hidden="true" v-html="item.icon"></svg>
     </RouterLink>
     <button v-if="showScreenshot" type="button" class="bp-rail-shot" :title="`截图 · 捕获区域（${isMacPlatform ? '⌘⇧X' : 'Ctrl+Shift+X'}，右键更多）`" aria-label="截图 · 捕获区域" @click="startScreenshot()" @contextmenu.prevent.stop="openShotMenu">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -191,6 +221,13 @@ onBeforeUnmount(() => {
 <style scoped>
 .bp-global-hub-rail { height: 100%; min-height: 0; flex: none; }
 .bp-global-hub-rail :deep(.bp-theme-dock) { flex: none; }
+.bp-global-hub-rail .hub-ai-ico-wrap { width: 22px; height: 22px; --tab-color: var(--bm-accent-blue); }
+.bp-global-hub-rail .hub-ai-ico-wrap svg { width: 22px; height: 22px; }
+.bp-global-hub-rail .hub-ai-ico-wrap .bp-tab-signal { left: -2px; top: -2px; color: color-mix(in srgb, var(--bm-accent-blue) 78%, var(--bm-text-secondary)); }
+.bp-global-hub-rail .hub-ai-ico-wrap .hub-ai-badge { z-index: 3; box-shadow: 0 0 0 1.5px var(--bm-bg-card, #fff); }
+@keyframes bpHubAiErrorPulse { 0%, 100% { box-shadow: 0 0 0 1.5px var(--bm-bg-card, #fff), 0 0 0 0 rgba(201, 69, 61, .38); } 55% { box-shadow: 0 0 0 1.5px var(--bm-bg-card, #fff), 0 0 0 6px rgba(201, 69, 61, 0); } }
+.bp-global-hub-rail .hub-ai-ico-wrap .bp-tab-error { animation-name: bpHubAiErrorPulse; }
+@media (prefers-reduced-motion: reduce) { .bp-global-hub-rail .hub-ai-ico-wrap .bp-tab-error { animation: none; } }
 .bp-global-hub-rail :deep(.hub-glyph) { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; transform-origin: 12px 12px; transition: transform .26s cubic-bezier(.34, 1.45, .64, 1); }
 .bp-global-hub-rail :deep(.hub-glyph .hub-acc) { fill: var(--bm-accent-blue); stroke: none; transform-box: fill-box; transform-origin: center; transition: transform .3s cubic-bezier(.34, 1.56, .64, 1); }
 .bp-global-hub-rail :deep(.hub-glyph .hub-acc-line) { stroke: var(--bm-accent-blue); }

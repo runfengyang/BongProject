@@ -9,6 +9,7 @@ const { BackupService } = require('./services/backup-service')
 const { AssetService } = require('./services/asset-service')
 const { listShareServices, shareWithService } = require('./services/share-service')
 const { LiteratureService } = require('./services/literature-service')
+const { defaultProjectParent, makeProjectFolderAt, allocateHubSessionDir } = require('./shared/project-folder.cjs')
 const { PdfMarkService } = require('./services/pdf-mark-service')
 const { BongMasterService } = require('./services/bongmaster-service')
 const { LocalNotesService } = require('./services/local-notes-service')
@@ -802,7 +803,9 @@ function hubContextInstructionText() {
     '你的技能集独立于各个项目内部的 skill，并与「学习」功能打通（长期记忆与已沉淀的学习技能对你生效）。',
     '主页「提醒」页（提醒事项）、「日历」页（日程）和「任务看板」页的数据与增删改，必须使用 hub-tools MCP 的 hub_reminder_*、hub_calendar_*、hub_task_* 工具（工具不直接可见时，在 Code Mode 里 search 命名空间 "hub-tools" 或关键词 reminder / calendar / task，再用 execute 调用）。bongproject MCP 没有提醒、日历或任务工具，不要去 bongproject 里搜这些功能。',
     '主页「便签」页（左侧全局导航「便签」，记录杂项事项，与项目便签完全分开）用 hub-tools MCP 的 hub_note_list / hub_note_get / hub_note_save / hub_note_delete / hub_note_restore / hub_note_categories（Code Mode 里 search 命名空间 "hub-tools" 或关键词 note / 便签）。用户说「写便签 / 记个便签 / 把…记到便签里」且没有明确指定某个项目时，一律写进主页便签（hub_note_save，不需要 projectId），不要写进项目便签，也不要写进提醒或任务看板。',
-    'bongproject MCP 用于项目、文献、资产/文件、项目便签（note_*，仅当用户明确要操作某个项目的便签时使用，需该项目 projectId；其 note_* 传 projectId=0 也会落到主页便签，但优先直接用 hub-tools 的 hub_note_*）、投稿、PDF、LaTeX 和会话检索；涉及具体项目文件时，使用下方对应的项目目录绝对路径。',
+    'bongproject MCP 用于项目、文献、资产/文件、项目便签（note_*，仅当用户明确要操作某个项目的便签时使用，需该项目 projectId；其 note_* 传 projectId=0 也会落到主页便签，但优先直接用 hub-tools 的 hub_note_*）、投稿、PDF、LaTeX 和会话检索；涉及具体项目文件时，使用下方对应的项目目录绝对路径。Paper Watch「文献管理（关注文献）」存放不属于具体项目的感兴趣文献，操作它时用 bongproject 的 literature_* 或 paper_save_to_project 并传 projectId=0（存到具体项目才传该项目正整数 projectId）。',
+    `主页工作目录 ${path.join(app.getPath('userData'), 'hub-ai', 'workspace')} 只放配置与公共子目录；未绑定外部文件夹的新对话各自有独立子目录（chats/<会话目录>/，即你当前的 cwd）。任务产物、脚本、下载文件默认写在你自己当前的 cwd 里，不要写到 workspace 根目录或其他会话目录；跨会话共享的长期参考资料可放 workspace/shared/（按需读取，不会自动注入上下文）。`,
+    '严禁在 workspace 根目录、chats/ 目录或任何上级公共目录创建或修改 AGENTS.md / CLAUDE.md（OpenCode 会自动把这类文件全文注入所有子目录会话的系统提示，污染新对话上下文）；需要长期记住的规则用「学习」沉淀技能/记忆即可。',
     '当前 BongProject 项目一览：',
     ...projectRows
   ].join('\n')
@@ -994,6 +997,11 @@ function setupHandlers() {
     fs.mkdirSync(filePath, { recursive: true })
     return { canceled: false, path: filePath }
   })
+  receive('local:projectDefaultParent', () => defaultProjectParent(app.getPath('documents')))
+  receive('local:makeProjectFolder', (_event, parentPath, rawName) => ({
+    canceled: false,
+    path: makeProjectFolderAt(parentPath, rawName, defaultProjectParent(app.getPath('documents')))
+  }))
   receive('local:openPath', async target => {
     const [info] = await assetService.localInspect([target])
     if (!info) throw new Error('找不到这个文件或文件夹')
@@ -1075,28 +1083,38 @@ function setupHandlers() {
     }
   })
   receive('asset:undoOperation', async (projectId, token) => undoOperation(projectId, token))
+  const emitHubLiteratureChanged = projectId => {
+    if (Number(projectId) !== 0) return
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('hub:changed', { scope: 'hub-tools', domain: 'literature' })
+    }
+  }
   receive('literature:listCollections', projectId => literatureService.listCollections(projectId))
-  receive('literature:createCollection', (projectId, name) => literatureService.createCollection(projectId, name))
-  receive('literature:deleteCollection', (projectId, collectionId) => literatureService.deleteCollection(projectId, collectionId))
+  receive('literature:createCollection', (projectId, name) => { const r = literatureService.createCollection(projectId, name); emitHubLiteratureChanged(projectId); return r })
+  receive('literature:deleteCollection', (projectId, collectionId) => { const r = literatureService.deleteCollection(projectId, collectionId); emitHubLiteratureChanged(projectId); return r })
   receive('literature:list', projectId => literatureService.listItems(projectId))
-  receive('literature:save', (projectId, input) => literatureService.saveItem(projectId, input))
-  receive('literature:setCollections', (projectId, itemIds, collectionIds, mode) => literatureService.setCollections(projectId, itemIds, collectionIds, mode))
-  receive('literature:delete', (projectId, itemId) => literatureService.deleteItem(projectId, itemId))
+  receive('literature:save', (projectId, input) => { const r = literatureService.saveItem(projectId, input); emitHubLiteratureChanged(projectId); return r })
+  receive('literature:setCollections', (projectId, itemIds, collectionIds, mode) => { const r = literatureService.setCollections(projectId, itemIds, collectionIds, mode); emitHubLiteratureChanged(projectId); return r })
+  receive('literature:delete', (projectId, itemId) => { const r = literatureService.deleteItem(projectId, itemId); emitHubLiteratureChanged(projectId); return r })
   receive('literature:attach', async (projectId, itemId) => {
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { title: '选择文献附件', properties: ['openFile'] })
     if (canceled || !filePaths.length) return null
-    return literatureService.attach(projectId, itemId, filePaths[0])
+    const r = await literatureService.attach(projectId, itemId, filePaths[0])
+    emitHubLiteratureChanged(projectId)
+    return r
   })
   receive('literature:importBib', async (projectId, collectionId) => {
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, { title: '导入 BibTeX 文献', properties: ['openFile'], filters: [{ name: 'BibTeX', extensions: ['bib'] }] })
     if (canceled || !filePaths.length) return null
-    return literatureService.importBib(projectId, filePaths[0], collectionId)
+    const r = await literatureService.importBib(projectId, filePaths[0], collectionId)
+    emitHubLiteratureChanged(projectId)
+    return r
   })
-  receive('literature:importBibPath', (projectId, filePath, collectionId) => literatureService.importBibPath(projectId, filePath, collectionId))
-  receive('literature:importPdf', (projectId, filePath, collectionId) => literatureService.importPdf(projectId, filePath, collectionId))
-  receive('literature:attachPath', (projectId, itemId, filePath, name) => literatureService.attachPath(projectId, itemId, filePath, name))
-  receive('literature:detach', (projectId, itemId, attachmentId) => literatureService.detach(projectId, itemId, attachmentId))
-  receive('literature:renameAttachment', (projectId, itemId, attachmentId, name) => literatureService.renameAttachment(projectId, itemId, attachmentId, name))
+  receive('literature:importBibPath', (projectId, filePath, collectionId) => Promise.resolve(literatureService.importBibPath(projectId, filePath, collectionId)).then(r => { emitHubLiteratureChanged(projectId); return r }))
+  receive('literature:importPdf', (projectId, filePath, collectionId) => Promise.resolve(literatureService.importPdf(projectId, filePath, collectionId)).then(r => { emitHubLiteratureChanged(projectId); return r }))
+  receive('literature:attachPath', (projectId, itemId, filePath, name) => Promise.resolve(literatureService.attachPath(projectId, itemId, filePath, name)).then(r => { emitHubLiteratureChanged(projectId); return r }))
+  receive('literature:detach', (projectId, itemId, attachmentId) => { const r = literatureService.detach(projectId, itemId, attachmentId); emitHubLiteratureChanged(projectId); return r })
+  receive('literature:renameAttachment', (projectId, itemId, attachmentId, name) => { const r = literatureService.renameAttachment(projectId, itemId, attachmentId, name); emitHubLiteratureChanged(projectId); return r })
   receive('literature:previewPdfFile', async (projectId, ref) => {
     database.getProject(projectId)
     const file = await resolveLiteraturePdfSource(projectId, ref)
@@ -1105,14 +1123,16 @@ function setupHandlers() {
   })
   receive('literature:savePdfFile', async (projectId, ref, options = {}) => {
     const file = await resolveLiteraturePdfSource(projectId, ref)
-    return literatureService.savePdfFile(projectId, file.path, { ...options, name: file.name })
+    const r = await literatureService.savePdfFile(projectId, file.path, { ...options, name: file.name })
+    emitHubLiteratureChanged(projectId)
+    return r
   })
   receive('pdfMarks:list', (projectId, filePath) => pdfMarkService.list(projectId, filePath))
   receive('pdfMarks:save', (projectId, input) => pdfMarkService.save(projectId, input))
   receive('pdfMarks:update', (projectId, markId, input) => pdfMarkService.update(projectId, markId, input))
   receive('pdfMarks:delete', (projectId, markId) => pdfMarkService.remove(projectId, markId))
-  receive('literature:restore', (projectId, itemId) => literatureService.restoreItem(projectId, itemId))
-  receive('literature:restoreCollection', (projectId, collectionId) => literatureService.restoreCollection(projectId, collectionId))
+  receive('literature:restore', (projectId, itemId) => { const r = literatureService.restoreItem(projectId, itemId); emitHubLiteratureChanged(projectId); return r })
+  receive('literature:restoreCollection', (projectId, collectionId) => { const r = literatureService.restoreCollection(projectId, collectionId); emitHubLiteratureChanged(projectId); return r })
   receive('literature:exportBib', async (projectId, itemIds) => {
     const ids = Array.isArray(itemIds) ? itemIds.map(Number).filter(Number.isSafeInteger) : []
     if (!ids.length) throw new Error('请先选择要导出的文献')
@@ -2174,10 +2194,13 @@ function setupHandlers() {
   receive('kimi:projectForSource', async sourceSessionId => {
     const id = String(sourceSessionId || '')
     if (!id) return null
+    // 0 保留给主页 AI（hub）会话作用域，供左侧 AI 对话 tab 的运行/完成/失败状态使用
+    if (chatService.isHubSession?.(id) || opencodeKernel?.isHubSession?.(id)) return 0
     const indexed = chatService.projectForSource(id)
     if (indexed) return indexed
     if (id.startsWith('ses_')) {
       const session = await opencodeKernel?.getSession(id).catch(() => null)
+      if (opencodeKernel?.isHubSession?.(id, session) || session?.metadata?.bongproject?.hub) return 0
       const cwd = String(session?.cwd || '')
       if (cwd) return chatService.findProjectId(cwd)
       return null
@@ -2284,12 +2307,22 @@ function setupHandlers() {
   receive('kimi:session:get', sessionId => kernelForSession(sessionId).getSession(sessionId))
   receive('kimi:session:create', async input => {
     const kernel = activeKernel()
-    const session = await kernel.createSession(input)
+    let sessionInput = input
+    if (kernel === opencodeKernel && input?.hub) {
+      const hubRoot = hubCapabilities?.workspaceDir || path.join(app.getPath('userData'), 'hub-ai', 'workspace')
+      try {
+        const alloc = allocateHubSessionDir(hubRoot, { boundFolder: input?.boundFolder || '', cwd: input?.cwd || '' })
+        if (alloc.isolated) sessionInput = { ...input, cwd: alloc.dir, roots: [alloc.dir] }
+      } catch (error) {
+        console.error('[hub-workspace] 分配独立会话目录失败，回退默认目录：', error?.message || error)
+      }
+    }
+    const session = await kernel.createSession(sessionInput)
     if (kernel === opencodeKernel && session?.id) {
       if (input?.hub) {
         await opencodeKernel.setInstructionEntry(session.id, 'bongproject-hub-context', hubContextInstructionText()).catch(() => {})
       } else {
-        const context = projectSessionContext(input?.projectId, session.cwd || input?.cwd)
+        const context = projectSessionContext(sessionInput?.projectId, session.cwd || sessionInput?.cwd)
         if (context) await opencodeKernel.setInstructionEntry(session.id, 'bongproject-project-context', context).catch(() => {})
       }
       const memory = learningService?.sessionContext?.({ hub: Boolean(input?.hub) }) || ''

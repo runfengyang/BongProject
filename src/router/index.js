@@ -10,6 +10,7 @@ import PaperWatchReviewView from '../paper-watch/views/ReviewView.vue'
 import PaperWatchAuthorsView from '../paper-watch/views/AuthorsView.vue'
 import PaperWatchRunsView from '../paper-watch/views/RunsView.vue'
 import PaperWatchSettingsView from '../paper-watch/views/SettingsView.vue'
+import HubLiteratureView from '../hub/views/HubLiteratureView.vue'
 import { capability } from '../utils/platform-capabilities'
 
 const router = createRouter({
@@ -41,6 +42,7 @@ const router = createRouter({
             { path: 'runs', name: 'PaperWatchRrRuns', component: PaperWatchRunsView }
           ]
         },
+        { path: 'literature', name: 'PaperWatchLiterature', component: HubLiteratureView },
         { path: 'settings', name: 'PaperWatchSettings', component: PaperWatchSettingsView }
       ]
     },

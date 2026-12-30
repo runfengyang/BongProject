@@ -1311,6 +1311,7 @@ function browsePlugins(scope) {
 
 const landingPluginMenuOpen = ref(false)
 const landingPluginMenuPos = ref({ left: 0, top: 0 })
+const landingPluginMenuEl = ref(null)
 const landingPluginBtnRef = ref(null)
 
 const landingPluginTiles = computed(() => {
@@ -1322,33 +1323,52 @@ const landingPluginTiles = computed(() => {
 
 function onLandingPluginWindowResize() {
   landingPluginMenuOpen.value = false
+  folderMenuOpen.value = false
   resize()
+}
+
+function positionLandingPluginMenu() {
+  const btn = landingPluginBtnRef.value
+  if (!btn) return
+  const rect = btn.getBoundingClientRect()
+  const bar = btn.closest('.bp-kimi-hub-landing-bar')
+  const anchor = (bar || btn).getBoundingClientRect()
+  const width = 250
+  const menuHeight = landingPluginMenuEl.value?.offsetHeight || 312
+  const gap = 6
+  const belowTop = anchor.bottom + gap
+  const fitsBelow = belowTop + menuHeight <= window.innerHeight - 8
+  const rawTop = fitsBelow ? belowTop : anchor.top - gap - menuHeight
+  const top = Math.max(8, Math.min(window.innerHeight - menuHeight - 8, rawTop))
+  landingPluginMenuPos.value = {
+    left: Math.round(Math.max(8, Math.min(window.innerWidth - width - 8, rect.left - 14))),
+    top: Math.round(top)
+  }
 }
 
 function toggleLandingPluginMenu() {
   if (!props.hubMode || !props.draftMode) return
   if (landingPluginMenuOpen.value) { landingPluginMenuOpen.value = false; return }
-  const btn = landingPluginBtnRef.value
-  if (btn) {
-    const rect = btn.getBoundingClientRect()
-    const width = 250
-    landingPluginMenuPos.value = {
-      left: Math.max(8, Math.min(window.innerWidth - width - 8, rect.left - 14)),
-      top: Math.min(window.innerHeight - 120, (btn.closest('.bp-kimi-hub-landing-bar')?.getBoundingClientRect().bottom || rect.bottom) + 6)
-    }
-  }
   landingPluginMenuOpen.value = true
   plusMenuOpen.value = false
   folderMenuOpen.value = false
   menu.value = ''
   showTodo.value = false
   showTasks.value = false
-  loadPlusPlugins({ silent: plusPlugins.value.length > 0 }).catch(() => {})
+  positionLandingPluginMenu()
+  nextTick(positionLandingPluginMenu)
+  loadPlusPlugins({ silent: plusPlugins.value.length > 0 }).then(() => {
+    if (landingPluginMenuOpen.value) nextTick(positionLandingPluginMenu)
+  }).catch(() => {})
 }
 
 const folderMenuOpen = ref(false)
+const folderMenuBtnRef = ref(null)
+const folderMenuEl = ref(null)
+const folderMenuPos = ref({ left: 0, top: 0 })
+const recentHubProjects = ref([])
+let recentHubProjectsSeq = 0
 const hubDefaultCwd = ref('')
-const recentFolders = ref(loadRecentHubFolders())
 const boundFolder = computed(() => (props.hubMode && props.draftMode ? String(store.draft.boundFolder || '') : ''))
 const boundFolderName = computed(() => folderLabelOf(boundFolder.value))
 
@@ -1360,31 +1380,43 @@ function folderLabelOf(p) {
   const s = stripDirSlash(p)
   return s.split('/').filter(Boolean).pop() || s || ''
 }
-function parentLabelOf(p) {
-  const s = stripDirSlash(p)
-  const idx = s.lastIndexOf('/')
-  if (idx <= 0) return ''
-  const parent = s.slice(0, idx)
-  return parent.split('/').filter(Boolean).pop() || parent
-}
-function loadRecentHubFolders() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem('bong:hub-recent-folders') || '[]')
-    return Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string' && x).slice(0, 5) : []
-  } catch { return [] }
-}
-function rememberRecentFolder(dir) {
-  const clean = stripDirSlash(dir)
-  if (!clean) return
-  recentFolders.value = [clean, ...recentFolders.value.filter(x => x !== clean)].slice(0, 5)
-  try { localStorage.setItem('bong:hub-recent-folders', JSON.stringify(recentFolders.value)) } catch { /* ignore */ }
-}
 async function loadHubDefaultCwd() {
-  if (!hubToolsApi?.overview) return
+  if (!hubToolsApi?.overview) return ''
   try {
     const res = await hubToolsApi.overview()
     hubDefaultCwd.value = String(res?.workspaceDir || '')
   } catch { /* ignore */ }
+  return hubDefaultCwd.value
+}
+function recentProjectIdOrder() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem('bongproject:recent-projects') || '[]')
+    return Array.isArray(parsed) ? parsed.map(Number).filter(id => Number.isSafeInteger(id) && id > 0) : []
+  } catch { return [] }
+}
+async function loadRecentHubProjects() {
+  const seq = ++recentHubProjectsSeq
+  try {
+    const api = window.electronAPI
+    if (!api?.getProjects) { recentHubProjects.value = []; return }
+    const all = await api.getProjects().catch(() => [])
+    const list = (Array.isArray(all) ? all : []).filter(p => Number(p?.id) > 0)
+    const byId = new Map(list.map(p => [Number(p.id), p]))
+    const ordered = []
+    for (const id of recentProjectIdOrder()) if (byId.has(id) && !ordered.includes(byId.get(id))) ordered.push(byId.get(id))
+    const rest = [...list].sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0) || Number(b.id) - Number(a.id))
+    for (const p of rest) if (ordered.length < 5 && !ordered.includes(p)) ordered.push(p)
+    const top = ordered.slice(0, 5)
+    const rows = await Promise.all(top.map(async p => {
+      const ws = await api.getWorkspace?.(Number(p.id)).catch(() => null)
+      const dir = (ws?.sources || []).find(s => s?.kind === 'directory' && s?.path)?.path || ''
+      return { id: Number(p.id), name: String(p.name || folderLabelOf(dir) || `项目 ${p.id}`), path: stripDirSlash(dir) }
+    }))
+    if (seq !== recentHubProjectsSeq) return
+    recentHubProjects.value = rows.filter(row => row.path)
+  } catch {
+    if (seq === recentHubProjectsSeq) recentHubProjects.value = []
+  }
 }
 function toggleFolderMenu() {
   if (!props.hubMode || !props.draftMode) return
@@ -1396,12 +1428,28 @@ function toggleFolderMenu() {
     showTodo.value = false
     showTasks.value = false
     if (!hubDefaultCwd.value) loadHubDefaultCwd()
+    loadRecentHubProjects().then(() => nextTick(positionFolderMenu))
+    positionFolderMenu()
   }
+}
+function positionFolderMenu() {
+  const btn = folderMenuBtnRef.value
+  if (!btn) return
+  const bar = btn.closest('.bp-kimi-hub-landing-bar')
+  const anchor = (bar || btn).getBoundingClientRect()
+  const menuHeight = folderMenuEl.value?.offsetHeight || 380
+  const gap = 6
+  const belowTop = anchor.bottom + gap
+  const fitsBelow = belowTop + menuHeight <= window.innerHeight - 8
+  const rawTop = fitsBelow ? belowTop : anchor.top - gap - menuHeight
+  const top = Math.max(8, Math.min(window.innerHeight - menuHeight - 8, rawTop))
+  const left = Math.max(8, Math.min(window.innerWidth - 268 - 8, anchor.left + 8))
+  folderMenuPos.value = { left: Math.round(left), top: Math.round(top) }
 }
 async function applyBoundFolder(dir) {
   const clean = stripDirSlash(dir)
   store.draft.boundFolder = clean
-  const targetCwd = clean || hubDefaultCwd.value || store.draft.cwd
+  const targetCwd = clean || hubDefaultCwd.value || (await loadHubDefaultCwd()) || store.draft.cwd
   if (targetCwd) {
     store.draft.cwd = targetCwd
     store.draft.roots = [targetCwd]
@@ -1409,9 +1457,11 @@ async function applyBoundFolder(dir) {
     store.loadSkills('').catch(() => {})
   }
   folderMenuOpen.value = false
-  if (clean) rememberRecentFolder(clean)
   saveDraftSnapshot(true)
   nextTick(focus)
+}
+async function chooseRecentProject(project) {
+  await applyBoundFolder(project?.path || '')
 }
 async function pickBoundFolder() {
   folderMenuOpen.value = false
@@ -1422,14 +1472,56 @@ async function pickBoundFolder() {
     localError.value = errorMessage(failure)
   }
 }
-async function createNewBoundFolder() {
+const createProjectOpen = ref(false)
+const createProjectName = ref('')
+const createProjectParent = ref('')
+const createProjectBusy = ref(false)
+const createProjectError = ref('')
+const createProjectInput = ref(null)
+const createProjectParentKey = 'bong:hub-project-parent'
+const canCreateProject = computed(() => Boolean(createProjectName.value.trim() && createProjectParent.value.trim()) && !createProjectBusy.value)
+
+async function openCreateProjectModal() {
   folderMenuOpen.value = false
+  createProjectName.value = ''
+  createProjectError.value = ''
+  createProjectBusy.value = false
+  let savedParent = ''
+  try { savedParent = localStorage.getItem(createProjectParentKey) || '' } catch { savedParent = '' }
+  createProjectParent.value = savedParent || String(await window.electronAPI?.projectDefaultParent?.().catch(() => '') || '')
+  createProjectOpen.value = true
+  nextTick(() => createProjectInput.value?.focus())
+}
+function closeCreateProject() {
+  if (createProjectBusy.value) return
+  createProjectOpen.value = false
+}
+async function pickCreateProjectParent() {
+  if (createProjectBusy.value) return
   try {
-    const base = boundFolder.value || store.draft.cwd || hubDefaultCwd.value || ''
-    const res = await window.electronAPI?.createLocalFolder?.(base)
-    if (res && !res.canceled && res.path) await applyBoundFolder(res.path)
+    const res = await window.electronAPI?.pickLocalDirectory?.(createProjectParent.value)
+    if (res && !res.canceled && res.path) {
+      createProjectParent.value = res.path
+      try { localStorage.setItem(createProjectParentKey, res.path) } catch { /* ignore */ }
+    }
   } catch (failure) {
-    localError.value = errorMessage(failure)
+    createProjectError.value = errorMessage(failure)
+  }
+}
+async function submitCreateProject() {
+  if (!canCreateProject.value) return
+  createProjectBusy.value = true
+  createProjectError.value = ''
+  try {
+    const res = await window.electronAPI?.makeProjectFolder?.(createProjectParent.value, createProjectName.value)
+    if (res?.path) {
+      createProjectOpen.value = false
+      await applyBoundFolder(res.path)
+    }
+  } catch (failure) {
+    createProjectError.value = String(failure?.message || failure).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '')
+  } finally {
+    createProjectBusy.value = false
   }
 }
 
@@ -1438,6 +1530,11 @@ function unbindFolder() {
 }
 
 function onPlusGlobalKeydown(event) {
+  if (event.key === 'Escape' && createProjectOpen.value) {
+    event.preventDefault()
+    closeCreateProject()
+    return
+  }
   if (event.key === 'Escape' && (plusMenuOpen.value || folderMenuOpen.value || landingPluginMenuOpen.value)) {
     event.preventDefault()
     plusMenuOpen.value = false
@@ -1826,11 +1923,11 @@ function onDocumentClick(event) {
 function closeMenus(event) {
   const target = event?.target
   if (plusMenuOpen.value && !target?.closest?.('.bp-kimi-plus-menu') && !target?.closest?.('[data-menu="plus"]')) plusMenuOpen.value = false
-  if (folderMenuOpen.value && !target?.closest?.('.bp-kimi-folder-menu') && !target?.closest?.('[data-menu="folder"]')) folderMenuOpen.value = false
+  if (folderMenuOpen.value && !target?.closest?.('.bp-hub-bar-project-menu') && !target?.closest?.('[data-menu="folder"]')) folderMenuOpen.value = false
   if (landingPluginMenuOpen.value && !target?.closest?.('.bp-hub-bar-plugin-menu') && !target?.closest?.('[data-menu="landing-plugins"]')) landingPluginMenuOpen.value = false
   if (target?.closest?.('.bp-kimi-context-menu')) return
   if (contextMenu.value) contextMenu.value = null
-  if (target?.closest?.('.bp-kimi-composer, .bp-kimi-menu, .bp-hub-bar-plugin-menu, .bp-kimi-todo-pop, .bp-kimi-task-pop')) return
+  if (target?.closest?.('.bp-kimi-composer, .bp-kimi-menu, .bp-hub-bar-plugin-menu, .bp-hub-bar-project-menu, .bp-kimi-todo-pop, .bp-kimi-task-pop')) return
   if (menu.value) menu.value = ''
   if (showTodo.value) showTodo.value = false
   if (showTasks.value) { showTasks.value = false; stopTaskClock(); collapseTask() }
@@ -2167,10 +2264,10 @@ onBeforeUnmount(() => {
     <KimiSlashMenu :open="menu === 'slash'" :items="slashItems" :active-index="slashActive" :query="slashQuery" @pick="pickSlash" @hover="slashActive = $event" @close="menu = ''" />
     </div>
 
-    <div v-if="hubMode && draftMode" class="bp-kimi-hub-landing-bar" role="toolbar" aria-label="新建项目与插件">
-      <button type="button" data-menu="folder" class="bp-hub-bar-btn bp-hub-bar-project-btn" :class="{ 'is-open': folderMenuOpen, 'is-bound': Boolean(boundFolder) }" :title="boundFolder ? `工作目录：${boundFolder}` : '新建项目（选择或新建工作目录）'" :aria-expanded="folderMenuOpen" @mousedown.prevent @click.stop="toggleFolderMenu">
+    <div v-if="hubMode && draftMode" class="bp-kimi-hub-landing-bar" role="toolbar" aria-label="选择项目与插件">
+      <button ref="folderMenuBtnRef" type="button" data-menu="folder" class="bp-hub-bar-btn bp-hub-bar-project-btn" :class="{ 'is-open': folderMenuOpen, 'is-bound': Boolean(boundFolder) }" :title="boundFolder ? `工作目录：${boundFolder}` : '选择项目（最近项目或新建工作目录）'" :aria-expanded="folderMenuOpen" aria-haspopup="menu" @mousedown.prevent @click.stop="toggleFolderMenu">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 7.4a1.8 1.8 0 0 1 1.8-1.8h4.2l1.8 1.8h8.6a1.8 1.8 0 0 1 1.8 1.8v7.2a1.8 1.8 0 0 1-1.8 1.8H5.2a1.8 1.8 0 0 1-1.8-1.8Z"/></svg>
-        <span class="bp-hub-bar-label">{{ boundFolder ? boundFolderName : '新建项目' }}</span>
+        <span class="bp-hub-bar-label">{{ boundFolder ? boundFolderName : '选择项目' }}</span>
       </button>
       <button ref="landingPluginBtnRef" type="button" data-menu="landing-plugins" class="bp-hub-bar-btn bp-hub-bar-plugins-btn" :class="{ 'is-open': landingPluginMenuOpen, 'has-plugin': inlinePluginCount > 0 }" title="选择插件插入到光标处" :aria-expanded="landingPluginMenuOpen" @mousedown.prevent @click.stop="toggleLandingPluginMenu">
         <span class="bp-hub-bar-tile-stack" aria-hidden="true">
@@ -2183,7 +2280,30 @@ onBeforeUnmount(() => {
     </div>
 
     <Teleport to="body">
-      <div v-if="landingPluginMenuOpen" class="bp-hub-bar-plugin-menu" role="menu" aria-label="已安装插件" :style="{ left: `${landingPluginMenuPos.left}px`, top: `${landingPluginMenuPos.top}px` }" @mousedown.prevent @pointerdown.stop @click.stop>
+      <div v-if="hubMode && draftMode && folderMenuOpen" ref="folderMenuEl" class="bp-hub-bar-project-menu" role="menu" aria-label="选择项目" :style="{ left: `${folderMenuPos.left}px`, top: `${folderMenuPos.top}px` }" @mousedown.prevent @pointerdown.stop @click.stop>
+        <template v-if="recentHubProjects.length">
+          <div class="bp-hub-bar-proj-list" role="group" aria-label="最近项目">
+            <button v-for="p in recentHubProjects" :key="p.id" type="button" class="bp-hub-bar-plugin-row bp-hub-bar-proj-row" :class="{ 'is-selected': boundFolder === p.path }" role="menuitem" :title="p.path" @click="chooseRecentProject(p)">
+              <span class="bp-hub-bar-row-icon bp-hub-bar-proj-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 7.4a1.8 1.8 0 0 1 1.8-1.8h4.2l1.8 1.8h8.6a1.8 1.8 0 0 1 1.8 1.8v7.2a1.8 1.8 0 0 1-1.8 1.8H5.2a1.8 1.8 0 0 1-1.8-1.8Z"/></svg></span>
+              <span class="bp-hub-bar-row-name">{{ p.name }}</span>
+            </button>
+          </div>
+          <div class="bp-hub-bar-plugin-sep bp-hub-bar-proj-sep" role="separator"></div>
+        </template>
+        <button type="button" class="bp-hub-bar-plugin-row bp-hub-bar-proj-row" role="menuitem" @click="openCreateProjectModal">
+          <span class="bp-hub-bar-row-icon bp-hub-bar-proj-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
+          <span class="bp-hub-bar-row-name">新建空白项目</span>
+        </button>
+        <button type="button" class="bp-hub-bar-plugin-row bp-hub-bar-proj-row" role="menuitem" @click="pickBoundFolder">
+          <span class="bp-hub-bar-row-icon bp-hub-bar-proj-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 7.4a1.8 1.8 0 0 1 1.8-1.8h4.2l1.8 1.8h8.6a1.8 1.8 0 0 1 1.8 1.8v7.2a1.8 1.8 0 0 1-1.8 1.8H5.2a1.8 1.8 0 0 1-1.8-1.8Z"/><path d="M12 11.5v5M9.5 14h5"/></svg></span>
+          <span class="bp-hub-bar-row-name">使用现有文件夹</span>
+        </button>
+        <button type="button" class="bp-hub-bar-plugin-row bp-hub-bar-proj-row" role="menuitem" @click="unbindFolder">
+          <span class="bp-hub-bar-row-icon bp-hub-bar-proj-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 7.4a1.8 1.8 0 0 1 1.8-1.8h4.2l1.8 1.8h8.6a1.8 1.8 0 0 1 1.8 1.8v7.2a1.8 1.8 0 0 1-1.8 1.8H5.2a1.8 1.8 0 0 1-1.8-1.8Z"/><path d="m10.4 12.4 3.2 3.2m0-3.2-3.2 3.2"/></svg></span>
+          <span class="bp-hub-bar-row-name">不使用文件夹</span>
+        </button>
+      </div>
+      <div v-if="landingPluginMenuOpen" ref="landingPluginMenuEl" class="bp-hub-bar-plugin-menu" role="menu" aria-label="已安装插件" :style="{ left: `${landingPluginMenuPos.left}px`, top: `${landingPluginMenuPos.top}px` }" @mousedown.prevent @pointerdown.stop @click.stop>
         <div class="bp-hub-bar-plugin-head">已安装</div>
         <div class="bp-hub-bar-plugin-list">
           <div v-if="plusPluginsLoading && !plusPlugins.length" class="bp-hub-bar-plugin-empty">正在读取…</div>
@@ -2202,6 +2322,31 @@ onBeforeUnmount(() => {
           <span class="bp-hub-bar-row-name">管理插件</span>
         </button>
         <p v-if="plusPluginError" class="bp-plus-error" role="alert">{{ plusPluginError }}</p>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div v-if="createProjectOpen" class="bp-hub-create-mask" @mousedown.self="closeCreateProject" @click.self="closeCreateProject">
+        <form class="bp-hub-create-modal" role="dialog" aria-modal="true" aria-labelledby="bp-hub-create-title" @submit.prevent="submitCreateProject" @mousedown.stop @click.stop>
+          <header class="bp-hub-create-head">
+            <h2 id="bp-hub-create-title">创建项目</h2>
+            <button type="button" class="bp-hub-create-close" aria-label="关闭" :disabled="createProjectBusy" @click="closeCreateProject">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+            </button>
+          </header>
+          <label class="bp-hub-create-label" for="bp-hub-create-name">项目名称 <b aria-hidden="true">*</b></label>
+          <input id="bp-hub-create-name" ref="createProjectInput" v-model="createProjectName" class="bp-hub-create-input" type="text" maxlength="80" placeholder="请输入文件夹名称" autocomplete="off" :disabled="createProjectBusy" />
+          <label class="bp-hub-create-label">选择项目路径 <b aria-hidden="true">*</b></label>
+          <button type="button" class="bp-hub-create-path" :title="`点击选择路径：${createProjectParent}`" :disabled="createProjectBusy" @click="pickCreateProjectParent">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.4 7.4a1.8 1.8 0 0 1 1.8-1.8h4.2l1.8 1.8h8.6a1.8 1.8 0 0 1 1.8 1.8v7.2a1.8 1.8 0 0 1-1.8 1.8H5.2a1.8 1.8 0 0 1-1.8-1.8Z"/></svg>
+            <span>{{ createProjectParent || '点击选择文件夹' }}</span>
+          </button>
+          <p v-if="createProjectError" class="bp-hub-create-error" role="alert">{{ createProjectError }}</p>
+          <footer class="bp-hub-create-foot">
+            <button type="button" class="bp-hub-create-btn is-ghost" :disabled="createProjectBusy" @click="closeCreateProject">取消</button>
+            <button type="submit" class="bp-hub-create-btn is-primary" :disabled="!canCreateProject">{{ createProjectBusy ? '创建中…' : '保存' }}</button>
+          </footer>
+        </form>
       </div>
     </Teleport>
 
@@ -2271,32 +2416,6 @@ onBeforeUnmount(() => {
       </button>
 
       <p v-if="plusPluginError" class="bp-plus-error" role="alert">{{ plusPluginError }}</p>
-    </div>
-
-    <div v-if="hubMode && draftMode && folderMenuOpen" class="bp-kimi-folder-menu" role="menu" aria-label="绑定工作目录" @click.stop>
-      <div v-if="boundFolder" class="bp-folder-bound-row" :title="boundFolder">
-        <span class="bp-folder-bound-name">{{ boundFolderName }}</span>
-        <span class="bp-folder-bound-tag">已绑定</span>
-      </div>
-      <button type="button" class="bp-folder-menu-row" role="menuitem" @click="pickBoundFolder">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10z"/><path d="M12 11v6M9 14h6"/></svg>
-        <span>选择文件夹…</span>
-      </button>
-      <button type="button" class="bp-folder-menu-row" role="menuitem" @click="createNewBoundFolder">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5v7M8.5 7h7"/><path d="M3.5 12.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-5z"/></svg>
-        <span>新建文件夹…</span>
-      </button>
-      <button v-if="boundFolder" type="button" class="bp-folder-menu-row" role="menuitem" @click="unbindFolder">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
-        <span>取消绑定</span>
-      </button>
-      <template v-if="recentFolders.length">
-        <div class="bp-folder-menu-sep" role="separator"></div>
-        <button v-for="f in recentFolders" :key="f" type="button" class="bp-folder-menu-row is-recent" :class="{ active: boundFolder === f }" role="menuitem" :title="f" @click="applyBoundFolder(f)">
-          <span class="bp-folder-recent-name">{{ folderLabelOf(f) }}</span>
-          <span class="bp-folder-recent-parent">{{ parentLabelOf(f) }}</span>
-        </button>
-      </template>
     </div>
 
     <div v-if="menu === 'mode'" class="bp-kimi-menu bp-kimi-mode-menu" role="menu" aria-label="权限与模式">
@@ -2444,21 +2563,6 @@ onBeforeUnmount(() => {
 .bp-kimi-plugin-chip-x:hover { background: color-mix(in srgb, var(--bm-primary) 12%, transparent); color: var(--bm-primary); }
 .bp-kimi-plus-btn .bp-kimi-plus-icon { transition: transform 160ms ease; }
 .bp-kimi-plus-btn .bp-kimi-plus-icon.rotated { transform: rotate(45deg); }
-.bp-kimi-folder-btn { gap: 4px; }
-.bp-kimi-folder-btn svg { width: 16px; height: 16px; flex: none; }
-.bp-kimi-folder-btn.is-bound { color: var(--bm-primary); background: color-mix(in srgb, var(--bm-primary) 8%, var(--bm-bg-card)); }
-.bp-folder-btn-label { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bp-kimi-folder-menu { position: absolute; left: 16px; bottom: calc(100% + 8px); z-index: 46; width: min(320px, 90vw); padding: 8px; border: 1px solid var(--bm-border-default); border-radius: 14px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md, 0 18px 50px rgb(0 0 0 / .16)); display: flex; flex-direction: column; gap: 4px; }
-.bp-folder-bound-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px; border-radius: 8px; background: var(--bm-bg-sidebar); }
-.bp-folder-bound-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 600; color: var(--bm-text-primary); }
-.bp-folder-bound-tag { flex: none; font-size: 11px; color: var(--bm-primary); }
-.bp-folder-menu-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 4px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-primary); font-size: 13px; text-align: left; cursor: pointer; }
-.bp-folder-menu-row:hover { background: var(--bm-bg-hover); }
-.bp-folder-menu-row svg { width: 16px; height: 16px; flex: none; color: var(--bm-text-secondary); }
-.bp-folder-menu-sep { height: 1px; margin: 4px 8px; background: var(--bm-border-subtle); }
-.bp-folder-menu-row.is-recent.active .bp-folder-recent-name { color: var(--bm-primary); }
-.bp-folder-recent-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bp-folder-recent-parent { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--bm-text-muted); font-size: 11.5px; }
 .bp-kimi-plus-menu { position: absolute; left: 8px; bottom: calc(100% + 8px); z-index: 45; width: min(440px, 92vw); padding: 12px 0 0; border: 1px solid var(--bm-border-default); border-radius: 15px; background: var(--bm-bg-card); box-shadow: var(--bm-shadow-md, 0 18px 50px rgb(0 0 0 / .18)); overflow: hidden; }
 .bp-plus-action-row, .bp-plus-market-row { display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 16px; border: 0; background: transparent; color: var(--bm-text-primary); text-align: left; cursor: pointer; }
 .bp-plus-action-row:hover, .bp-plus-market-row:hover { background: var(--bm-bg-hover); }
@@ -2651,4 +2755,36 @@ onBeforeUnmount(() => {
 .bp-hub-bar-plugin-empty { padding: 12px 10px; color: #999999; font-size: 12px; }
 .bp-hub-bar-plugin-sep { height: 1px; margin: 6px 4px; background: rgba(0, 0, 0, .08); }
 .bp-hub-bar-plugin-row.is-manage .bp-hub-bar-row-icon { color: #4a4a4c; }
+.bp-hub-bar-project-menu { position: fixed; z-index: 2400; width: 268px; padding: 10px; border-radius: 16px; border: 1px solid rgba(0, 0, 0, .07); background: #ffffff; box-shadow: 0 14px 38px rgba(0, 0, 0, .14), 0 2px 8px rgba(0, 0, 0, .05); color: #222222; animation: bpHubProjMenuIn .16s cubic-bezier(.22, 1, .36, 1) both; }
+@keyframes bpHubProjMenuIn { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+.bp-hub-bar-proj-list { display: flex; flex-direction: column; gap: 2px; }
+.bp-hub-bar-proj-row { min-height: 40px; padding: 6px 12px; font-size: 14px; border-radius: 10px; }
+.bp-hub-bar-proj-icon { color: #333333; width: 22px; }
+.bp-hub-bar-proj-sep { margin: 8px 8px; }
+@media (prefers-reduced-motion: reduce) { .bp-hub-bar-project-menu { animation: none; } }
+
+.bp-hub-create-mask { position: fixed; inset: 0; z-index: 2600; display: grid; place-items: center; background: rgba(0, 0, 0, .34); backdrop-filter: blur(2px); }
+.bp-hub-create-modal { width: min(560px, calc(100vw - 40px)); padding: 28px 32px 24px; border-radius: 20px; background: #ffffff; box-shadow: 0 24px 64px rgba(0, 0, 0, .22); color: #222222; }
+.bp-hub-create-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 22px; }
+.bp-hub-create-head h2 { margin: 0; font-size: 20px; font-weight: 600; color: #1f1f21; }
+.bp-hub-create-close { display: grid; place-items: center; width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent; color: #6e6e73; cursor: pointer; }
+.bp-hub-create-close:hover { background: #f2f2f4; color: #222222; }
+.bp-hub-create-label { display: block; margin: 18px 0 10px; font-size: 15px; font-weight: 600; color: #222222; }
+.bp-hub-create-label b { color: #e5484d; font-weight: 600; }
+.bp-hub-create-input { width: 100%; height: 48px; padding: 0 16px; border: 1px solid rgba(0, 0, 0, .1); border-radius: 12px; background: #f5f5f6; color: #222222; font-size: 15px; box-sizing: border-box; outline: none; transition: border-color .15s ease, box-shadow .15s ease; }
+.bp-hub-create-input::placeholder { color: #a0a0a6; }
+.bp-hub-create-input:focus { border-color: var(--bm-accent-blue); background: #ffffff; box-shadow: 0 0 0 3px color-mix(in srgb, var(--bm-accent-blue) 14%, transparent); }
+.bp-hub-create-path { display: flex; align-items: center; gap: 12px; width: 100%; height: 52px; padding: 0 16px; border: 1px solid transparent; border-radius: 12px; background: #f5f5f6; color: #6e6e73; font-size: 15px; text-align: left; cursor: pointer; box-sizing: border-box; transition: background .15s ease, border-color .15s ease; }
+.bp-hub-create-path:hover { background: #efeff1; border-color: rgba(0, 0, 0, .1); color: #333333; }
+.bp-hub-create-path svg { flex: none; color: #5a5a5e; }
+.bp-hub-create-path span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-hub-create-error { margin: 12px 0 0; font-size: 13px; color: #d9383a; }
+.bp-hub-create-foot { display: flex; justify-content: flex-end; gap: 12px; margin-top: 28px; }
+.bp-hub-create-btn { min-width: 88px; height: 40px; padding: 0 22px; border: 0; border-radius: 10px; font-size: 14px; font-weight: 500; cursor: pointer; transition: background .15s ease, color .15s ease; }
+.bp-hub-create-btn.is-ghost { background: #f5f5f6; color: #222222; }
+.bp-hub-create-btn.is-ghost:hover:not(:disabled) { background: #ececef; }
+.bp-hub-create-btn.is-primary { background: var(--bm-primary); color: #ffffff; }
+.bp-hub-create-btn.is-primary:hover:not(:disabled) { background: var(--bm-primary-hover); }
+.bp-hub-create-btn:disabled { cursor: default; }
+.bp-hub-create-btn.is-primary:disabled { background: #e6e6e9; color: #a2a2a8; }
 </style>

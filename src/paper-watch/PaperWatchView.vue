@@ -15,11 +15,13 @@ const dockTip = ref({ show: false, text: '', left: 0, top: 0 })
 const mainItems = [
   { view: 'search', label: '检索顶刊', path: '/paper-watch', icon: 'search' },
   { view: 'rr', label: 'R&R 管理', path: '/paper-watch/rr', icon: 'repeat' },
+  { view: 'literature', label: '文献管理', path: '/paper-watch/literature', icon: 'lit-star' },
 ]
 const settingsItem = { view: 'settings', label: '设置', path: '/paper-watch/settings', icon: 'sliders' }
 
 const activeView = computed(() => {
   if (route.path.startsWith('/paper-watch/rr')) return 'rr'
+  if (route.path.startsWith('/paper-watch/literature')) return 'literature'
   if (route.path.startsWith('/paper-watch/settings')) return 'settings'
   return 'search'
 })
@@ -144,7 +146,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <main class="pw-workspace">
+    <main class="pw-workspace" :class="{ 'is-literature': activeView === 'literature' }">
       <RouterView v-slot="{ Component }">
         <component :is="Component" />
       </RouterView>

@@ -331,6 +331,50 @@ class DatabaseService {
         created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
       );
+      CREATE TABLE IF NOT EXISTS hub_literature_collections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL DEFAULT 0,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        deleted_at TEXT,
+        UNIQUE (project_id, name)
+      );
+      CREATE TABLE IF NOT EXISTS hub_literature_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL,
+        authors TEXT NOT NULL DEFAULT '',
+        year INTEGER,
+        journal TEXT NOT NULL DEFAULT '',
+        doi TEXT NOT NULL DEFAULT '',
+        url TEXT NOT NULL DEFAULT '',
+        abstract TEXT NOT NULL DEFAULT '',
+        tags TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        attachment_path TEXT NOT NULL DEFAULT '',
+        attachment_name TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_hub_literature_items_project ON hub_literature_items(project_id, deleted_at);
+      CREATE TABLE IF NOT EXISTS hub_literature_item_collections (
+        item_id INTEGER NOT NULL REFERENCES hub_literature_items(id) ON DELETE CASCADE,
+        collection_id INTEGER NOT NULL REFERENCES hub_literature_collections(id) ON DELETE CASCADE,
+        PRIMARY KEY (item_id, collection_id)
+      );
+      CREATE TABLE IF NOT EXISTS hub_literature_attachments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL DEFAULT 0,
+        item_id INTEGER NOT NULL REFERENCES hub_literature_items(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        deleted_at INTEGER,
+        UNIQUE (item_id, path)
+      );
+      CREATE INDEX IF NOT EXISTS idx_hub_literature_attachments_item ON hub_literature_attachments(item_id, deleted_at);
       CREATE TABLE IF NOT EXISTS chat_sessions (
         id TEXT PRIMARY KEY,
         source TEXT NOT NULL,

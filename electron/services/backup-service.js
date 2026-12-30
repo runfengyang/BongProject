@@ -15,6 +15,7 @@ const ARCHIVE_VERSION = 2
 const EXPORT_TABLES = [
   'projects', 'sources',
   'literature_collections', 'literature_items', 'literature_item_collections', 'literature_attachments', 'pdf_marks',
+  'hub_literature_collections', 'hub_literature_items', 'hub_literature_item_collections', 'hub_literature_attachments',
   'local_notes', 'local_note_categories', 'hub_notes', 'hub_note_categories', 'hub_apple_note_links',
   'project_tasks', 'project_task_subtasks', 'project_task_attachments', 'project_events',
   'submissions', 'submission_accounts',
@@ -171,6 +172,7 @@ function relocateLibraryPaths(db, libraryDir) {
     return fs.existsSync(candidate) ? candidate : raw
   }
   const update = (table, column) => {
+    if (!tableExists(db, table)) return
     const rows = db.prepare(`SELECT id, ${column} AS path FROM ${table} WHERE ${column} != ''`).all()
     const statement = db.prepare(`UPDATE ${table} SET ${column} = ? WHERE id = ?`)
     for (const row of rows) {
@@ -180,6 +182,8 @@ function relocateLibraryPaths(db, libraryDir) {
   }
   update('literature_items', 'attachment_path')
   update('literature_attachments', 'path')
+  update('hub_literature_items', 'attachment_path')
+  update('hub_literature_attachments', 'path')
   update('pdf_marks', 'path')
 }
 
@@ -351,6 +355,10 @@ class BackupService {
     } catch { /* 表可能不存在 */ }
     try {
       for (const row of db.prepare('SELECT path FROM literature_attachments WHERE deleted_at IS NULL').all()) add(row.path)
+    } catch { /* 表可能不存在 */ }
+    try {
+      for (const row of db.prepare("SELECT attachment_path AS path FROM hub_literature_items WHERE attachment_path != ''").all()) add(row.path)
+      for (const row of db.prepare('SELECT path FROM hub_literature_attachments WHERE deleted_at IS NULL').all()) add(row.path)
     } catch { /* 表可能不存在 */ }
     let copied = 0
     for (const file of paths) {
@@ -720,6 +728,8 @@ class BackupService {
         const collectionMap = new Map()
         const itemMap = new Map()
         const attachmentMap = new Map()
+        const hubCollectionMap = new Map()
+        const hubItemMap = new Map()
         if (tableExists(db, 'literature_collections', 'src')) {
           const findCollection = db.prepare('SELECT id FROM literature_collections WHERE project_id = ? AND name = ?')
           const insertCollection = db.prepare('INSERT INTO literature_collections (project_id, name, created_at, deleted_at) VALUES (?, ?, ?, ?)')
@@ -813,6 +823,78 @@ class BackupService {
             if (!targetPath) continue
             if (findMark.get(projectId, targetPath, row.kind, row.page, row.offset ?? 0, row.deleted_at ?? null)) continue
             insertMark.run(projectId, targetPath, row.kind, row.page, row.offset ?? 0, String(row.text || ''), String(row.note || ''), String(row.color || 'yellow'), String(row.rects_json || '[]'), Number(row.created_at) || Date.now(), Number(row.updated_at) || Date.now(), row.deleted_at ?? null)
+          }
+        }
+
+        /* ---------- hub literature (关注文献) ---------- */
+        if (tableExists(db, 'hub_literature_collections', 'src')) {
+          const findCollection = db.prepare('SELECT id FROM hub_literature_collections WHERE project_id = 0 AND name = ?')
+          const insertCollection = db.prepare('INSERT INTO hub_literature_collections (project_id, name, created_at, deleted_at) VALUES (0, ?, ?, ?)')
+          for (const row of db.prepare('SELECT * FROM src.hub_literature_collections ORDER BY id').all()) {
+            let found = findCollection.get(row.name)
+            if (!found) {
+              const info = insertCollection.run(row.name, Number(row.created_at) || Date.now(), row.deleted_at ?? null)
+              found = { id: Number(info.lastInsertRowid) }
+            }
+            hubCollectionMap.set(row.id, found.id)
+          }
+        }
+        if (tableExists(db, 'hub_literature_items', 'src')) {
+          const findItemByDoi = db.prepare("SELECT id FROM hub_literature_items WHERE project_id = 0 AND deleted_at IS NULL AND doi <> '' AND lower(doi) = lower(?) ORDER BY id LIMIT 1")
+          const findItemByTitle = db.prepare('SELECT id FROM hub_literature_items WHERE project_id = 0 AND deleted_at IS NULL AND lower(title) = lower(?) AND COALESCE(year, -1) = COALESCE(?, -1) ORDER BY id LIMIT 1')
+          const insertItem = db.prepare(`INSERT INTO hub_literature_items
+            (project_id, title, authors, year, journal, doi, url, abstract, tags, notes, attachment_path, attachment_name, created_at, updated_at, deleted_at)
+            VALUES (0, @title, @authors, @year, @journal, @doi, @url, @abstract, @tags, @notes, @attachment_path, @attachment_name, @created_at, @updated_at, @deleted_at)`)
+          for (const row of db.prepare('SELECT * FROM src.hub_literature_items WHERE deleted_at IS NULL ORDER BY id').all()) {
+            const doi = String(row.doi || '').trim()
+            const title = String(row.title || '')
+            const year = row.year == null ? null : Number(row.year)
+            const existing = (doi && findItemByDoi.get(doi)) || findItemByTitle.get(title, year)
+            if (existing) {
+              hubItemMap.set(row.id, existing.id)
+              continue
+            }
+            const attachmentPath = resolveLibraryFile(row.attachment_path)
+            const info = insertItem.run({
+              title,
+              authors: String(row.authors || ''),
+              year: Number.isFinite(year) ? year : null,
+              journal: String(row.journal || ''),
+              doi,
+              url: String(row.url || ''),
+              abstract: String(row.abstract || ''),
+              tags: String(row.tags || ''),
+              notes: String(row.notes || ''),
+              attachment_path: attachmentPath,
+              attachment_name: attachmentPath ? String(row.attachment_name || path.basename(attachmentPath)) : '',
+              created_at: Number(row.created_at) || Date.now(),
+              updated_at: Number(row.updated_at) || Date.now(),
+              deleted_at: row.deleted_at ?? null
+            })
+            hubItemMap.set(row.id, Number(info.lastInsertRowid))
+            stats.literatureAdded += 1
+          }
+        }
+        if (tableExists(db, 'hub_literature_attachments', 'src')) {
+          const findAttachment = db.prepare('SELECT id FROM hub_literature_attachments WHERE item_id = ? AND path = ? AND deleted_at IS NULL')
+          const insertAttachment = db.prepare(`INSERT INTO hub_literature_attachments (project_id, item_id, path, name, created_at, updated_at, deleted_at)
+            VALUES (0, ?, ?, ?, ?, ?, NULL)`)
+          for (const row of db.prepare('SELECT * FROM src.hub_literature_attachments WHERE deleted_at IS NULL ORDER BY id').all()) {
+            const itemId = hubItemMap.get(row.item_id)
+            if (!itemId) continue
+            const targetPath = resolveLibraryFile(row.path)
+            if (!targetPath) continue
+            if (findAttachment.get(itemId, targetPath)) continue
+            insertAttachment.run(itemId, targetPath, String(row.name || path.basename(targetPath)), Number(row.created_at) || Date.now(), Number(row.updated_at) || Date.now())
+            stats.literatureAttachmentsAdded += 1
+          }
+        }
+        if (tableExists(db, 'hub_literature_item_collections', 'src')) {
+          const insertLink = db.prepare('INSERT OR IGNORE INTO hub_literature_item_collections (item_id, collection_id) VALUES (?, ?)')
+          for (const row of db.prepare('SELECT * FROM src.hub_literature_item_collections').all()) {
+            const itemId = hubItemMap.get(row.item_id)
+            const collectionId = hubCollectionMap.get(row.collection_id)
+            if (itemId && collectionId) insertLink.run(itemId, collectionId)
           }
         }
 

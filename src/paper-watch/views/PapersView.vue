@@ -11,7 +11,7 @@ import SaveToProjectDialog from '../components/SaveToProjectDialog.vue'
 import Seg from '../components/Seg.vue'
 import { api } from '../lib/api'
 import type { JournalCount, LocalPaperInput, PaperDetail, PaperRow } from '../lib/types'
-import type { SavePaperPayload } from '../lib/project-library'
+import { findMatchingLiteratureItem, removePaperFromHub, savePaperToHub, type SavePaperPayload } from '../lib/project-library'
 import { useAppStore } from '../stores/app'
 import { formatCount, shortDate, statusChip } from '../lib/ui'
 
@@ -198,10 +198,65 @@ function openSaveFromDetail() {
 }
 
 function onPaperSaved(payload: { project: any; duplicate: boolean }) {
+  if (Number(payload.project?.id) === 0) {
+    store.notify(payload.duplicate ? '「关注文献」里已有这篇文献' : '已加入关注文献', payload.duplicate ? 'info' : 'success')
+    return
+  }
   store.notify(
     payload.duplicate ? `「${payload.project.name}」文献库已有这篇文献` : `已存入「${payload.project.name}」文献库`,
     payload.duplicate ? 'info' : 'success',
   )
+}
+
+const followingRowId = ref('')
+const hubItems = ref<any[]>([])
+const hubSubs: Array<() => void> = []
+
+async function loadHubItems() {
+  const api = (window as any).electronAPI
+  if (!api?.listLiterature) return
+  try {
+    const list = await api.listLiterature(0)
+    hubItems.value = Array.isArray(list) ? list : []
+  } catch { hubItems.value = [] }
+}
+function isFollowed(paper: { title?: string; doi?: string }): boolean {
+  return Boolean(findMatchingLiteratureItem(hubItems.value, paper))
+}
+const detailFollowed = computed(() => {
+  if (!detail.value) return false
+  const payload = payloadFromDetail()
+  return Boolean(payload.title && isFollowed(payload))
+})
+
+async function toggleFollowPayload(payload: SavePaperPayload, key: string) {
+  if (followingRowId.value || !payload?.title) return
+  followingRowId.value = key
+  try {
+    const existing = findMatchingLiteratureItem(hubItems.value, payload)
+    if (existing) {
+      await removePaperFromHub(payload)
+      store.notify('已取消关注', 'info')
+    } else {
+      await savePaperToHub(payload)
+      store.notify('已加入关注文献', 'success')
+    }
+    await loadHubItems()
+  } catch (caught) {
+    store.notify(String((caught as any)?.message || caught), 'error')
+  } finally {
+    followingRowId.value = ''
+  }
+}
+
+function quickFollowRow(row: PaperRow) {
+  if (!row) return
+  return toggleFollowPayload(payloadFromRow(row), String(row.row_id || row.title))
+}
+
+function quickFollowDetail() {
+  if (!detail.value) return
+  return toggleFollowPayload(payloadFromDetail(), String(detail.value.paper.row_id || detail.value.paper.title))
 }
 
 async function followAuthor(name: string) {
@@ -370,7 +425,14 @@ function closeExportMenuOnOutside(event: MouseEvent) {
 
 onMounted(async () => {
   document.addEventListener('pointerdown', closeExportMenuOnOutside)
-  await Promise.all([loadJournals(), load(1)])
+  const api = (window as any).electronAPI
+  const offHub = api?.hub?.onChanged?.((msg: any) => {
+    if (!msg || msg.scope !== 'hub-tools' || !msg.domain || msg.domain === 'literature') loadHubItems()
+  })
+  if (typeof offHub === 'function') hubSubs.push(offHub)
+  const offDb = api?.onProjectDbChange?.(() => { loadHubItems().catch(() => {}) })
+  if (typeof offDb === 'function') hubSubs.push(offDb)
+  await Promise.all([loadJournals(), load(1), loadHubItems()])
   if (route.query.paper) {
     try {
       drawerOpen.value = true
@@ -387,6 +449,8 @@ onMounted(async () => {
 onUnmounted(() => {
   window.clearTimeout(searchTimer)
   document.removeEventListener('pointerdown', closeExportMenuOnOutside)
+  for (const dispose of hubSubs) dispose()
+  hubSubs.length = 0
 })
 </script>
 
@@ -442,7 +506,10 @@ onUnmounted(() => {
             <td class="pw-who">{{ row.source_author || '—' }}</td>
             <td class="pw-mut">{{ shortDate(row.first_seen) }}</td>
             <td class="pw-r">
-              <button type="button" class="pw-btn sm" @click.stop="openSaveRow(row)">存入项目</button>
+              <div class="pw-td-actions">
+                <button type="button" class="pw-btn sm pw-follow-btn" :class="{ 'is-followed': isFollowed({ title: row.title, doi: row.doi }) }" :title="isFollowed({ title: row.title, doi: row.doi }) ? '取消关注' : '加入关注文献'" :disabled="Boolean(followingRowId)" @click.stop="quickFollowRow(row)">{{ isFollowed({ title: row.title, doi: row.doi }) ? '已关注' : '关注' }}</button>
+                <button type="button" class="pw-btn sm" @click.stop="openSaveRow(row)">存入项目</button>
+              </div>
             </td>
           </tr>
         </tbody>
@@ -487,6 +554,9 @@ onUnmounted(() => {
         <div class="pw-d-actions">
           <button type="button" class="pw-btn primary" @click="openSaveFromDetail">
             <Icon name="library" />存入项目文献库
+          </button>
+          <button type="button" class="pw-btn pw-follow-btn" :class="{ 'is-followed': detailFollowed }" :title="detailFollowed ? '取消关注' : '加入关注文献'" :disabled="Boolean(followingRowId)" @click="quickFollowDetail">
+            <Icon :name="detailFollowed ? 'check' : 'lit-star'" />{{ detailFollowed ? '已关注' : '关注文献' }}
           </button>
           <button v-if="detail.paper.evidence_url" type="button" class="pw-btn" @click="openLink(detail.paper.evidence_url)">
             证据页 <Icon name="external" />
