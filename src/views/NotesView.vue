@@ -476,7 +476,7 @@
                         <h1 class="preview-note-title">{{ editTitle || '无标题便签' }}</h1>
                         <div class="preview-note-meta">
                           <span class="meta-pill" :class="{ empty: !selectedNoteCategory }">{{ selectedNoteCategory || '未分类' }}</span>
-                          <span class="meta-pill link">{{ projectName }}</span>
+                          <span v-if="projectId > 0" class="meta-pill link">{{ projectName }}</span>
                           <span class="meta-time">更新于 {{ formatFullDate(selectedNote.updated_at) }}</span>
                         </div>
                       </div>
@@ -765,6 +765,7 @@ let saveStateTimer = null
 let reloadTimer = null
 let loadToken = 0
 let unsubscribe = null
+let unsubscribeHubNotes = null
 let unsubscribeProject = null
 let unsubscribeNotesLive = null
 let sidebarSwitchTimer = null
@@ -2258,6 +2259,11 @@ onMounted(async () => {
   unsubscribe = api.onBongmasterChange?.(scheduleReload)
   unsubscribeProject = api.onProjectDbChange?.(scheduleReload)
   unsubscribeNotesLive = onLiveChange(props.projectId, 'notes', scheduleReload)
+  unsubscribeHubNotes = props.projectId === 0
+    ? api.hub?.onChanged?.(payload => {
+      if (payload?.scope === 'hub-tools' && (!payload?.domain || payload?.domain === 'notes')) scheduleReload()
+    })
+    : null
   nextTick(() => {
     const listEl = listScrollEl()
     listEl?.addEventListener('scroll', schedulePersistUiState, { passive: true })
@@ -2328,6 +2334,8 @@ onUnmounted(() => {
     noteRefreshTimer = null
   }
   unsubscribe?.()
+  unsubscribeHubNotes?.()
+  unsubscribeHubNotes = null
   unsubscribeProject?.()
   unsubscribeNotesLive?.()
   unsubscribeNotesLive = null

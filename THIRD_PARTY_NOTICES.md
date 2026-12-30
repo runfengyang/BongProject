@@ -44,7 +44,7 @@ directory at runtime.
 
 Upstream project: https://github.com/anomalyco/opencode
 License: MIT
-Bundled version: 2.6.6
+Bundled version: 2.7.0
 
 ## whisper.cpp
 

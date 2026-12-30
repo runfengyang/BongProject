@@ -69,6 +69,14 @@ function resolveNamedId(items, id, name, label) {
   return undefined
 }
 
+function noteIdsFrom(args = {}) {
+  const raw = args.ids !== undefined ? args.ids : (args.id ?? args.noteId)
+  const list = Array.isArray(raw) ? raw : (raw === undefined || raw === null ? [] : [raw])
+  const ids = list.map(Number).filter(n => Number.isInteger(n) && n > 0)
+  if (!ids.length || ids.length !== list.length) throw new Error('缺少有效的便签 id 或 ids（正整数）')
+  return [...new Set(ids)]
+}
+
 function hubIdsFrom(args = {}) {
   const raw = args.ids !== undefined ? args.ids : (args.id !== undefined ? [args.id] : [])
   const ids = (Array.isArray(raw) ? raw : [raw]).map(Number).filter(n => Number.isInteger(n) && n > 0)
@@ -241,7 +249,7 @@ function reminderListPayloadFrom(args = {}) {
 
 // 供主进程桥接调用：主页 AI 专属 MCP 的全部动作都映射到主进程里的实时服务。
 // 绝不读写 BongMaster 库；技能/插件/连接器/工具集改动都只作用于大总管 workspace / hub 目录。
-function createHubBridgeHandler({ getHubCapabilities, getLearning, getPlannerHub, emitChange = () => {} }) {
+function createHubBridgeHandler({ getHubCapabilities, getLearning, getPlannerHub, getHubNotes, emitChange = () => {} }) {
   const svc = () => {
     const s = getHubCapabilities()
     if (!s) throw new Error('主页 AI 工具服务尚未就绪')
@@ -251,6 +259,11 @@ function createHubBridgeHandler({ getHubCapabilities, getLearning, getPlannerHub
     const l = getLearning()
     if (!l) throw new Error('学习服务尚未就绪')
     return l
+  }
+  const hubNotesSvc = () => {
+    const s = getHubNotes?.()
+    if (!s) throw new Error('主页便签服务尚未就绪')
+    return s
   }
   const planner = () => {
     const p = typeof getPlannerHub === 'function' ? getPlannerHub() : null
@@ -643,6 +656,81 @@ function createHubBridgeHandler({ getHubCapabilities, getLearning, getPlannerHub
       const ids = hubIdsFrom(args)
       for (const id of ids) p.deleteTask(id)
       return { ok: true, deletedIds: ids }
+    } },
+
+    // ---- 主页「便签」（/hub/notes，杂项便签，独立 hub_notes 表，与项目便签隔离） ----
+    hub_note_list: { run: async (args = {}) => {
+      const s = hubNotesSvc()
+      const scope = args.archived || 'active'
+      if (!['active', 'archived', 'all'].includes(scope)) throw new Error('archived 只能是 active / archived / all')
+      const cat = args.category !== undefined ? String(args.category) : ''
+      const needle = String(args.query || '').trim().toLowerCase()
+      const includeContent = Boolean(args.includeContent ?? args.include_content)
+      const all = s.listNotes(0).filter(n => {
+        if (scope === 'active' && n.is_archived) return false
+        if (scope === 'archived' && !n.is_archived) return false
+        if (cat && n.category !== cat) return false
+        if (needle && !`${n.title}\n${n.content}`.toLowerCase().includes(needle)) return false
+        return true
+      })
+      const limit = Math.min(1000, Math.max(1, Number(args.limit) || 100))
+      const notes = all.slice(0, limit).map(n => {
+        if (includeContent) return n
+        const { content, ...rest } = n
+        return { ...rest, preview: String(content || '').slice(0, 240), contentLength: String(content || '').length }
+      })
+      return { total: all.length, categories: s.listCategories(0), notes }
+    } },
+    hub_note_get: { run: async (args = {}) => {
+      const id = Number(pickField(args, 'id', 'noteId'))
+      if (!Number.isInteger(id) || id <= 0) throw new Error('缺少有效的便签 id')
+      const note = hubNotesSvc().getNote(0, id)
+      if (!note) throw new Error(`主页便签不存在或已删除：${id}`)
+      return note
+    } },
+    hub_note_save: { write: true, domain: 'notes', run: async (args = {}) => {
+      const s = hubNotesSvc()
+      const rawId = pickField(args, 'id', 'noteId')
+      const patch = {}
+      if (args.title !== undefined) patch.title = String(args.title)
+      if (args.content !== undefined) patch.content = String(args.content)
+      if (args.category !== undefined) patch.category = String(args.category)
+      const pin = pickField(args, 'isPinned', 'is_pinned')
+      const arc = pickField(args, 'isArchived', 'is_archived')
+      if (pin !== undefined) patch.is_pinned = Boolean(pin)
+      if (arc !== undefined) patch.is_archived = Boolean(arc)
+      if (rawId === undefined || rawId === null || rawId === '') {
+        let note = s.createNote(0, { title: patch.title || '', content: patch.content || '', category: patch.category || '' })
+        if (patch.is_pinned !== undefined || patch.is_archived !== undefined) {
+          note = s.updateNote(0, note.id, { is_pinned: patch.is_pinned, is_archived: patch.is_archived }).note
+        }
+        return { conflict: false, note }
+      }
+      const id = Number(rawId)
+      if (!Number.isInteger(id) || id <= 0) throw new Error('无效的便签 id')
+      return s.updateNote(0, id, patch, args.expectedHash ?? args.expected_hash)
+    } },
+    hub_note_delete: { write: true, domain: 'notes', run: async (args = {}) => {
+      const s = hubNotesSvc()
+      const ids = noteIdsFrom(args)
+      for (const id of ids) {
+        if (!s.deleteNote(0, id).deleted) throw new Error(`主页便签不存在或已删除：${id}`)
+      }
+      return { ok: true, deletedIds: ids }
+    } },
+    hub_note_restore: { write: true, domain: 'notes', run: async (args = {}) => {
+      const s = hubNotesSvc()
+      const ids = noteIdsFrom(args)
+      return { ok: true, restored: ids.map(id => s.restoreNote(0, id)) }
+    } },
+    hub_note_categories: { run: async () => ({ categories: hubNotesSvc().listCategories(0) }) },
+    hub_note_category_create: { write: true, domain: 'notes', run: async (args = {}) => {
+      return { categories: hubNotesSvc().createCategory(0, args.name) }
+    } },
+    hub_note_category_delete: { write: true, domain: 'notes', run: async (args = {}) => {
+      const s = hubNotesSvc()
+      const res = s.deleteCategory(0, args.name)
+      return { ...res, categories: s.listCategories(0) }
     } },
 
     hub_ai_profile: { run: async () => svc().aiProfile() }

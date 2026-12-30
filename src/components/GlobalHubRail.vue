@@ -41,6 +41,12 @@ const ITEMS = [
     icon: '<g class="hub-glyph"><rect x="4" y="4.2" width="4" height="15.6" rx="1.1" stroke-width="1.5"/><rect x="10" y="4.2" width="4" height="11.4" rx="1.1" stroke-width="1.5"/><rect x="16" y="4.2" width="4" height="7.2" rx="1.1" stroke-width="1.5"/><circle class="hub-acc" cx="18" cy="18.6" r="1.5"/></g>'
   },
   {
+    id: 'notes',
+    label: '便签',
+    to: '/hub/notes',
+    icon: '<g class="hub-glyph"><g class="hub-pen"><path d="M15.6 3.4L18.6 6.4 12.2 12.8 8.2 13.8 9.2 9.8Z"/><path d="M14.2 4.8l3 3"/></g><path class="note-ink" d="M4.4 18.8c1.8-2.6 3.2 1.8 5.2-.6 1.6-1.9 3.2 1.4 5.2-.2 1.8-1.4 3.2.8 4.2-.2"/><circle class="note-dot" cx="20.1" cy="17.5" r="1.6"/></g>'
+  },
+  {
     id: 'paperwatch',
     label: 'Paper Watch',
     to: '/paper-watch',
@@ -54,6 +60,7 @@ const activeId = computed(() => {
   if (route.name === 'HubCalendar') return 'calendar'
   if (route.name === 'HubReminders') return 'reminders'
   if (route.name === 'HubTasks') return 'board'
+  if (route.name === 'HubNotes') return 'notes'
   if (route.path.startsWith('/paper-watch')) return 'paperwatch'
   return ''
 })
@@ -193,4 +200,15 @@ onBeforeUnmount(() => {
 .bp-global-hub-rail .bp-rail-link.active :deep(.hub-acc) { transform: scale(1.25); }
 .bp-global-hub-rail :deep(.hub-spark) { transform-box: view-box; transform-origin: 12px 12px; transition: transform .36s cubic-bezier(.34, 1.56, .64, 1); }
 .bp-global-hub-rail .bp-rail-link:hover :deep(.hub-spark), .bp-global-hub-rail .bp-rail-link.active :deep(.hub-spark) { transform: rotate(90deg) scale(1.08); }
+.bp-global-hub-rail :deep(.hub-pen) { transform-box: fill-box; transform-origin: center; transition: transform .3s cubic-bezier(.34, 1.56, .64, 1); }
+.bp-global-hub-rail :deep(.note-dot) { fill: var(--bm-accent-blue); stroke: none; transform-box: fill-box; transform-origin: center; transition: transform .32s cubic-bezier(.34, 1.56, .64, 1); }
+.bp-global-hub-rail .bp-rail-link:hover :deep(.hub-pen), .bp-global-hub-rail .bp-rail-link:focus-visible :deep(.hub-pen) { transform: translate(-.7px, .5px); }
+.bp-global-hub-rail .bp-rail-link:hover :deep(.note-dot), .bp-global-hub-rail .bp-rail-link:focus-visible :deep(.note-dot) { transform: scale(1.28); }
+.bp-global-hub-rail .bp-rail-link.active :deep(.note-dot) { transform: scale(1.12); }
+@keyframes bpNoteInkDraw { from { stroke-dashoffset: 22; } to { stroke-dashoffset: 0; } }
+.bp-global-hub-rail .bp-rail-link:hover :deep(.note-ink), .bp-global-hub-rail .bp-rail-link:focus-visible :deep(.note-ink) { stroke-dasharray: 22; animation: bpNoteInkDraw .36s ease-out; }
+@media (prefers-reduced-motion: reduce) {
+  .bp-global-hub-rail :deep(.hub-pen), .bp-global-hub-rail :deep(.note-dot) { transition: none; }
+  .bp-global-hub-rail .bp-rail-link:hover :deep(.note-ink), .bp-global-hub-rail .bp-rail-link:focus-visible :deep(.note-ink) { animation: none; }
+}
 </style>

@@ -161,6 +161,7 @@ let pdfMarkService
 let pdfEngine
 let bongmaster
 let localNotes
+let hubNotes
 let noteImages
 let chatService
 let kimiLive
@@ -798,7 +799,8 @@ function hubContextInstructionText() {
     '你是 BongProject 主页的「AI 大总管」，负责跨项目协调、任务与日程统筹、文献与资料整理以及通用研究与自动化工作。',
     '你的技能集独立于各个项目内部的 skill，并与「学习」功能打通（长期记忆与已沉淀的学习技能对你生效）。',
     '主页「提醒」页（提醒事项）、「日历」页（日程）和「任务看板」页的数据与增删改，必须使用 hub-tools MCP 的 hub_reminder_*、hub_calendar_*、hub_task_* 工具（工具不直接可见时，在 Code Mode 里 search 命名空间 "hub-tools" 或关键词 reminder / calendar / task，再用 execute 调用）。bongproject MCP 没有提醒、日历或任务工具，不要去 bongproject 里搜这些功能。',
-    'bongproject MCP 用于项目、文献、资产/文件、项目便签（note_*，需 projectId）、投稿、PDF、LaTeX 和会话检索；涉及具体项目文件时，使用下方对应的项目目录绝对路径。',
+    '主页「便签」页（左侧全局导航「便签」，记录杂项事项，与项目便签完全分开）用 hub-tools MCP 的 hub_note_list / hub_note_get / hub_note_save / hub_note_delete / hub_note_restore / hub_note_categories（Code Mode 里 search 命名空间 "hub-tools" 或关键词 note / 便签）。用户说「写便签 / 记个便签 / 把…记到便签里」且没有明确指定某个项目时，一律写进主页便签（hub_note_save，不需要 projectId），不要写进项目便签，也不要写进提醒或任务看板。',
+    'bongproject MCP 用于项目、文献、资产/文件、项目便签（note_*，仅当用户明确要操作某个项目的便签时使用，需该项目 projectId；其 note_* 传 projectId=0 也会落到主页便签，但优先直接用 hub-tools 的 hub_note_*）、投稿、PDF、LaTeX 和会话检索；涉及具体项目文件时，使用下方对应的项目目录绝对路径。',
     '当前 BongProject 项目一览：',
     ...projectRows
   ].join('\n')
@@ -1732,27 +1734,40 @@ function setupHandlers() {
   // 便签、任务、提醒、日程统一读写 BongProject 本地库（个人版与公开版一致，不再与 BongMaster 同步）。
   // 保留 bongmaster:* 通道名以兼容现有渲染层 preload 与 MCP 调用，内部全部走 localNotes / localTasks。
   receive('bongmaster:status', () => ({ available: false, disabled: true, error: '', path: '' }))
+  // projectId = 0 保留给主页便签（杂项便签，存 hub_notes 表，与项目 local_notes 完全隔离）；正整数仍是项目便签。
+  const notesServiceFor = projectId => {
+    if (Number(projectId) === 0) return hubNotes
+    database.getProject(projectId)
+    return localNotes
+  }
+  const emitHubNotesChanged = projectId => {
+    if (Number(projectId) !== 0) return
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.webContents.send('hub:changed', { scope: 'hub-tools', domain: 'notes' })
+    }
+  }
   receive('bongmaster:notes', projectId => {
-    database.getProject(projectId)
-    return { linked: false, local: true, available: true, notes: localNotes.listNotes(projectId), error: '', path: '' }
+    const svc = notesServiceFor(projectId)
+    return { linked: false, local: true, available: true, notes: svc.listNotes(projectId), error: '', path: '' }
   })
-  receive('bongmaster:note:create', (projectId, input) => { database.getProject(projectId); return localNotes.createNote(projectId, input) })
-  receive('bongmaster:note:update', (projectId, noteId, input, expectedHash) => { database.getProject(projectId); return localNotes.updateNote(projectId, noteId, input, expectedHash) })
-  receive('bongmaster:note:delete', (projectId, noteId) => { database.getProject(projectId); return localNotes.deleteNote(projectId, noteId) })
-  receive('bongmaster:note:restore', (projectId, noteId) => { database.getProject(projectId); return localNotes.restoreNote(projectId, noteId) })
-  receive('bongmaster:categories', projectId => { database.getProject(projectId); return localNotes.listCategories(projectId) })
-  receive('bongmaster:category:create', (projectId, name) => { database.getProject(projectId); return localNotes.createCategory(projectId, name) })
-  receive('bongmaster:category:delete', (projectId, name) => { database.getProject(projectId); return localNotes.deleteCategory(projectId, name) })
+  receive('bongmaster:note:create', (projectId, input) => { const r = notesServiceFor(projectId).createNote(projectId, input); emitHubNotesChanged(projectId); return r })
+  receive('bongmaster:note:update', (projectId, noteId, input, expectedHash) => { const r = notesServiceFor(projectId).updateNote(projectId, noteId, input, expectedHash); emitHubNotesChanged(projectId); return r })
+  receive('bongmaster:note:delete', (projectId, noteId) => { const r = notesServiceFor(projectId).deleteNote(projectId, noteId); emitHubNotesChanged(projectId); return r })
+  receive('bongmaster:note:restore', (projectId, noteId) => { const r = notesServiceFor(projectId).restoreNote(projectId, noteId); emitHubNotesChanged(projectId); return r })
+  receive('bongmaster:categories', projectId => notesServiceFor(projectId).listCategories(projectId))
+  receive('bongmaster:category:create', (projectId, name) => { const r = notesServiceFor(projectId).createCategory(projectId, name); emitHubNotesChanged(projectId); return r })
+  receive('bongmaster:category:delete', (projectId, name) => { const r = notesServiceFor(projectId).deleteCategory(projectId, name); emitHubNotesChanged(projectId); return r })
   receive('notes:imageBaseDir', projectId => {
-    database.getProject(projectId)
+    if (Number(projectId) !== 0) database.getProject(projectId)
     return noteImages.baseDirFor(false)
   })
   receive('notes:saveImage', (projectId, noteId, imageData, ext) => {
-    database.getProject(projectId)
-    return noteImages.saveImage(false, noteId, imageData, ext)
+    const isHub = Number(projectId) === 0
+    if (!isHub) database.getProject(projectId)
+    return noteImages.saveImage(false, isHub ? `hub-${noteId}` : noteId, imageData, ext)
   })
   receive('notes:exportPdf', async (projectId, input) => {
-    database.getProject(projectId)
+    if (Number(projectId) !== 0) database.getProject(projectId)
     const title = String(input?.title || '').trim() || '无标题便签'
     const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
       title: '导出便签为 PDF',
@@ -2920,6 +2935,7 @@ if (!app.requestSingleInstanceLock()) {
     pdfEngine = new PdfEngineService()
     bongmaster = new BongMasterService(process.env.BONGMASTER_DB_PATH || path.join(app.getPath('appData'), 'bongmaster-vue', 'database.db'))
     localNotes = new LocalNotesService(database.db)
+    hubNotes = new LocalNotesService(database.db, { hub: true })
     noteImages = new NoteImageService({
       localBaseDir: path.join(app.getPath('userData'), 'note-images'),
       linkedBaseDir: path.join(path.dirname(process.env.BONGMASTER_DB_PATH || path.join(app.getPath('appData'), 'bongmaster-vue', 'database.db')), 'images')
@@ -3170,6 +3186,7 @@ if (!app.requestSingleInstanceLock()) {
         getHubCapabilities: () => hubCapabilities,
         getLearning: () => learningService,
         getPlannerHub: () => plannerHub,
+        getHubNotes: () => hubNotes,
         emitChange: domain => {
           if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('hub:changed', { scope: 'hub-tools', domain })
         }

@@ -49,6 +49,39 @@ notes.createNote(failed.id, { title: '探索笔记', content: '失败时保留' 
 database.exploreProject(failed.id, 'fail', '证据不足')
 assert.equal(notes.listNotes(failed.id).length, 1)
 
+// 主页便签：独立 hub_notes 表，与项目便签彻底隔离
+const hubNotes = new LocalNotesService(database.db, { hub: true })
+const hubCreated = hubNotes.createNote(0, { title: '杂项备忘', content: '水电费缴费时间', category: '生活' })
+assert.ok(hubCreated.id > 0)
+assert.deepEqual(hubNotes.listNotes(0).map(n => n.id), [hubCreated.id])
+assert.deepEqual(hubNotes.listCategories(0), ['生活'])
+assert.ok(!notes.listNotes(project.id).some(n => n.id === hubCreated.id && n.title === '杂项备忘'), '主页便签不出现在项目便签里')
+assert.ok(!hubNotes.listNotes(0).some(n => n.title === '假设'), '项目便签不出现在主页便签里')
+assert.notEqual(notes.getNote(project.id, hubCreated.id)?.title, '杂项备忘', '同数字 id 不会跨表串数据')
+
+const hubPin = hubNotes.updateNote(0, hubCreated.id, { content: '水电费改到月底', is_pinned: true, is_archived: true }, hubCreated.content_hash)
+assert.equal(hubPin.conflict, false)
+assert.equal(hubPin.note.is_pinned, true)
+assert.equal(hubPin.note.is_archived, true)
+assert.equal(hubNotes.updateNote(0, hubCreated.id, { content: 'x' }, hubCreated.content_hash).conflict, true)
+assert.throws(() => hubNotes.updateNote(project.id, hubCreated.id + 999, { content: 'x' }), /便签不存在/)
+assert.deepEqual(hubNotes.createCategory(0, '灵感'), ['灵感', '生活'].sort((a, b) => a.localeCompare(b, 'zh-CN')))
+assert.throws(() => hubNotes.createCategory(0, '灵感'), /分类已存在/)
+assert.deepEqual(hubNotes.deleteCategory(0, '生活'), { deleted: true, changed: 1 })
+assert.equal(hubNotes.getNote(0, hubCreated.id).category, '')
+
+assert.equal(hubNotes.deleteNote(0, hubCreated.id).deleted, true)
+assert.equal(hubNotes.getNote(0, hubCreated.id), null)
+assert.equal(hubNotes.restoreNote(0, hubCreated.id).id, hubCreated.id)
+
+const doomed = database.saveProject({ name: '即将删除的项目', status: '进行中' })
+notes.createNote(doomed.id, { title: '项目随删便签', content: 'cascade' })
+const projectCountBefore = database.db.prepare('SELECT count(*) AS c FROM local_notes WHERE project_id = ?').get(doomed.id).c
+database.db.prepare('DELETE FROM projects WHERE id = ?').run(doomed.id)
+assert.ok(projectCountBefore === 1)
+assert.equal(database.db.prepare('SELECT count(*) AS c FROM local_notes WHERE project_id = ?').get(doomed.id).c, 0, '删项目级联删除项目便签')
+assert.equal(hubNotes.listNotes(0).length, 1, '删项目绝不影响主页便签')
+
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bong-notes-'))
 const bmPath = path.join(tmp, 'bongmaster.db')
 const bmDb = new Database(bmPath)

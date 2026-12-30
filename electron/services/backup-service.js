@@ -15,7 +15,7 @@ const ARCHIVE_VERSION = 2
 const EXPORT_TABLES = [
   'projects', 'sources',
   'literature_collections', 'literature_items', 'literature_item_collections', 'literature_attachments', 'pdf_marks',
-  'local_notes', 'local_note_categories',
+  'local_notes', 'local_note_categories', 'hub_notes', 'hub_note_categories',
   'project_tasks', 'project_task_subtasks', 'project_task_attachments', 'project_events',
   'submissions', 'submission_accounts',
   'project_workspaces',
@@ -293,7 +293,7 @@ class BackupService {
           sources: counts.sources || 0,
           literature: counts.literature_items || 0,
           literatureAttachments: counts.literature_attachments || 0,
-          notes: counts.local_notes || 0,
+          notes: (counts.local_notes || 0) + (counts.hub_notes || 0),
           tasks: counts.project_tasks || 0,
           chatSessions: counts.chat_sessions || 0,
           chatMessages: counts.chat_messages || 0,
@@ -849,6 +849,36 @@ class BackupService {
           for (const row of db.prepare('SELECT * FROM src.local_note_categories').all()) {
             const projectId = projectMap.get(row.project_id)
             if (projectId) insertCategory.run(projectId, row.name, String(row.created_at || new Date().toISOString()))
+          }
+        }
+        if (tableExists(db, 'hub_notes', 'src')) {
+          const columns = new Set(columnsOf(db, 'src', 'hub_notes'))
+          const findUuid = columns.has('uuid') ? db.prepare('SELECT id FROM hub_notes WHERE uuid = ?') : null
+          const findSame = db.prepare('SELECT id FROM hub_notes WHERE title = ? AND created_at = ?')
+          const insertNote = db.prepare(`INSERT INTO hub_notes (title, content, category, is_pinned, is_archived, created_at, updated_at, deleted_at, uuid)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+          const nowText = new Date().toISOString()
+          for (const row of db.prepare('SELECT * FROM src.hub_notes ORDER BY id').all()) {
+            if (row.uuid && findUuid?.get(row.uuid)) continue
+            if (!row.uuid && findSame.get(String(row.title || ''), String(row.created_at || ''))) continue
+            insertNote.run(
+              String(row.title || ''),
+              String(row.content || ''),
+              String(row.category || ''),
+              Number(row.is_pinned) ? 1 : 0,
+              Number(row.is_archived) ? 1 : 0,
+              String(row.created_at || nowText),
+              String(row.updated_at || nowText),
+              row.deleted_at ?? null,
+              String(row.uuid || randomUUID())
+            )
+            stats.notesAdded += 1
+          }
+        }
+        if (tableExists(db, 'hub_note_categories', 'src')) {
+          const insertCategory = db.prepare('INSERT OR IGNORE INTO hub_note_categories (name, created_at) VALUES (?, ?)')
+          for (const row of db.prepare('SELECT * FROM src.hub_note_categories').all()) {
+            insertCategory.run(row.name, String(row.created_at || new Date().toISOString()))
           }
         }
 

@@ -760,15 +760,16 @@ function createMcpServer(context, options = {}) {
     return { duplicate: false, project: { id: project.id, name: project.name }, item }
   })
 
+  const noteProjectId = z.number().int().min(0).describe('项目 ID（正整数）；传 0 表示主页便签（杂项便签，存独立表，不属于任何项目）')
   registerTool(server, 'note_list', {
-    title: '列出便签', description: '列出项目便签、分类和与 BongMaster 的连接状态。', inputSchema: { projectId }, annotations: read
+    title: '列出便签', description: '列出项目便签（projectId>0）或主页便签（projectId=0）、分类。', inputSchema: { projectId: noteProjectId }, annotations: read
   }, ({ projectId }) => context.notes.list(projectId))
   registerTool(server, 'note_get', {
-    title: '读取便签', description: '读取一条便签的完整内容。', inputSchema: { projectId, noteId: id('便签 ID') }, annotations: read
+    title: '读取便签', description: '读取一条便签的完整内容（projectId=0 时读主页便签）。', inputSchema: { projectId: noteProjectId, noteId: id('便签 ID') }, annotations: read
   }, ({ projectId, noteId }) => context.notes.get(projectId, noteId))
   registerTool(server, 'note_save', {
-    title: '新建或更新便签', description: '新建便签或更新便签；可传 expectedHash 做冲突保护。', inputSchema: {
-      projectId,
+    title: '新建或更新便签', description: '新建或更新便签（projectId>0 写项目便签；projectId=0 写主页杂项便签）；可传 expectedHash 做冲突保护。', inputSchema: {
+      projectId: noteProjectId,
       noteId: id('便签 ID，更新时传入').optional(),
       title: z.string().max(300).optional(),
       content: z.string().optional(),
@@ -781,13 +782,13 @@ function createMcpServer(context, options = {}) {
     ? context.notes.update(projectId, noteId, input, expectedHash)
     : context.notes.create(projectId, input))
   registerTool(server, 'note_delete', {
-    title: '删除便签', description: '软删除便签。', inputSchema: { projectId, noteId: id('便签 ID') }, annotations: destructive
+    title: '删除便签', description: '软删除便签（projectId=0 时操作主页便签）。', inputSchema: { projectId: noteProjectId, noteId: id('便签 ID') }, annotations: destructive
   }, ({ projectId, noteId }) => context.notes.delete(projectId, noteId))
   registerTool(server, 'note_restore', {
-    title: '恢复便签', description: '恢复软删除的便签。', inputSchema: { projectId, noteId: id('便签 ID') }, annotations: write
+    title: '恢复便签', description: '恢复软删除的便签（projectId=0 时恢复主页便签）。', inputSchema: { projectId: noteProjectId, noteId: id('便签 ID') }, annotations: write
   }, ({ projectId, noteId }) => context.notes.restore(projectId, noteId))
   registerTool(server, 'note_categories', {
-    title: '列出便签分类', description: '列出当前项目便签使用的分类。', inputSchema: { projectId }, annotations: read
+    title: '列出便签分类', description: '列出项目便签（projectId>0）或主页便签（projectId=0）使用的分类。', inputSchema: { projectId: noteProjectId }, annotations: read
   }, ({ projectId }) => context.notes.list(projectId).categories)
 
 

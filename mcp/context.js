@@ -76,6 +76,7 @@ function createServices(config = resolveConfig()) {
   const literature = new LiteratureService(database, config.userData)
   const bongmaster = new BongMasterService(config.bongmasterPath)
   const localNotes = new LocalNotesService(database.db)
+  const hubNotes = new LocalNotesService(database.db, { hub: true })
   // 便签统一存 BongProject 本地库（个人版与公开版一致，不再连接 BongMaster 数据库）。
   const bongmasterEnabled = false
   const kimiKernelEnabled = require('../package.json').kimiKernel === true
@@ -84,6 +85,7 @@ function createServices(config = resolveConfig()) {
   const paperWatch = new PaperWatchService({ databasePath: config.dbPath })
 
   function noteBackend(projectId) {
+    if (Number(projectId) === 0) return { type: 'hub', projectId: 0, service: hubNotes }
     const project = database.getProject(projectId)
     if (!bongmasterEnabled || !project.bongmaster_id) return { type: 'local', project, service: localNotes }
     return { type: 'bongmaster', project, service: bongmaster, projectId: project.bongmaster_id }
@@ -124,7 +126,7 @@ function createServices(config = resolveConfig()) {
   const notes = {
     status(projectId) {
       const backend = noteBackend(projectId)
-      if (backend.type === 'local') return { linked: false, local: true, available: true, error: '', path: '' }
+      if (backend.type !== 'bongmaster') return { linked: false, local: true, available: true, error: '', path: '' }
       return { linked: true, local: false, ...backend.service.status() }
     },
     list(projectId) {
@@ -132,14 +134,14 @@ function createServices(config = resolveConfig()) {
       const status = notes.status(projectId)
       const rows = backend.type === 'bongmaster'
         ? (status.available ? bongmaster.listNotes(backend.projectId) : [])
-        : localNotes.listNotes(projectId)
+        : backend.service.listNotes(projectId)
       return { ...status, notes: rows, categories: backend.type === 'bongmaster'
         ? (status.available ? bongmaster.listCategories() : [])
-        : localNotes.listCategories(projectId) }
+        : backend.service.listCategories(projectId) }
     },
     get(projectId, noteId) {
       const backend = noteBackend(projectId)
-      if (backend.type === 'local') return localNotes.getNote(projectId, noteId)
+      if (backend.type !== 'bongmaster') return backend.service.getNote(projectId, noteId)
       if (!bongmasterNote(projectId, noteId)) throw new Error('便签不存在或不属于该项目')
       return bongmaster.getNote(noteId)
     },
@@ -147,7 +149,7 @@ function createServices(config = resolveConfig()) {
       const backend = noteBackend(projectId)
       return backend.type === 'bongmaster'
         ? bongmaster.createNote(backend.projectId, input)
-        : localNotes.createNote(projectId, input)
+        : backend.service.createNote(projectId, input)
     },
     update(projectId, noteId, input, expectedHash) {
       const backend = noteBackend(projectId)
@@ -155,7 +157,7 @@ function createServices(config = resolveConfig()) {
         if (!bongmasterNote(projectId, noteId)) throw new Error('便签不存在或不属于该项目')
         return bongmaster.updateNote(noteId, input, expectedHash)
       }
-      return localNotes.updateNote(projectId, noteId, input, expectedHash)
+      return backend.service.updateNote(projectId, noteId, input, expectedHash)
     },
     delete(projectId, noteId) {
       const backend = noteBackend(projectId)
@@ -163,7 +165,7 @@ function createServices(config = resolveConfig()) {
         if (!bongmasterNote(projectId, noteId)) throw new Error('便签不存在或不属于该项目')
         return bongmaster.deleteNote(noteId)
       }
-      return localNotes.deleteNote(projectId, noteId)
+      return backend.service.deleteNote(projectId, noteId)
     },
     restore(projectId, noteId) {
       const backend = noteBackend(projectId)
@@ -171,7 +173,7 @@ function createServices(config = resolveConfig()) {
         if (!bongmasterNote(projectId, noteId)) throw new Error('便签不存在或不属于该项目')
         return bongmaster.restoreNote(noteId)
       }
-      return localNotes.restoreNote(projectId, noteId)
+      return backend.service.restoreNote(projectId, noteId)
     }
   }
 

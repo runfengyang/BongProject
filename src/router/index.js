@@ -20,6 +20,7 @@ const router = createRouter({
     { path: '/hub/calendar', name: 'HubCalendar', component: () => import('../hub/views/CalendarView.vue'), meta: { hub: true } },
     { path: '/hub/reminders', name: 'HubReminders', component: () => import('../hub/views/RemindersView.vue'), meta: { hub: true } },
     { path: '/hub/tasks', name: 'HubTasks', component: () => import('../hub/views/TaskBoardView.vue'), meta: { hub: true } },
+    { path: '/hub/notes', name: 'HubNotes', component: () => import('../hub/views/HubNotesView.vue'), meta: { hub: true } },
     { path: '/hub/ai', name: 'HubAi', component: () => import('../views/GlobalAiModuleView.vue'), meta: { hub: true } },
     { path: '/hub/tools', redirect: '/hub/ai' },
     { path: '/habit', name: 'HabitHub', component: () => import('../hub/views/HabitHubView.vue'), meta: { hub: true } },

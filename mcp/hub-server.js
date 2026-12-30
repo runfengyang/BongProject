@@ -319,6 +319,46 @@ function createHubMcpServer() {
   }, 'hub_task_update')
   tool('hub_task_delete', '删除任务看板的任务（软删除，可用 hub_task_update 传 restore=true 恢复）。', idOrIds, 'hub_task_delete', { destructive: true })
 
+  // ---- 主页「便签」（左侧导航「便签」/hub/notes，记录杂项事项，与项目便签完全隔离，不需要 projectId） ----
+  // 用户说「写便签 / 记个便签 / 便签里记一下」且未指定具体项目时用这组工具，不要用 note_* 或提醒/任务代替。
+  tool('hub_note_list', '查询主页「便签」页（杂项便签，不属于任何项目，区别于项目便签 note_*）。默认只返回未归档便签的摘要（preview 前 240 字 + contentLength），完整正文用 hub_note_get 或传 includeContent=true；同时返回分类 categories。', {
+    category: z.string().optional().describe('只看某个分类（精确匹配分类名）'),
+    query: z.string().optional().describe('关键词，匹配标题和正文'),
+    archived: z.enum(['active', 'archived', 'all']).optional().describe('active 未归档（默认）/ archived 已归档 / all 全部'),
+    includeContent: z.boolean().optional().describe('true 返回完整正文 content（默认 false 只返回摘要）'),
+    limit: z.number().int().min(1).max(1000).optional().describe('最多返回条数，默认 100')
+  }, 'hub_note_list', { readOnly: true })
+  tool('hub_note_get', '读取主页「便签」页某条便签的完整内容（含正文 content 和 content_hash，更新时可传 expectedHash 做冲突保护）。', {
+    id: z.number().int().positive().optional().describe('便签 id'),
+    noteId: z.number().int().positive().optional().describe('便签 id（与 id 二选一）')
+  }, 'hub_note_get', { readOnly: true })
+  tool('hub_note_save', '在主页「便签」页新建或更新杂项便签（记便签 / 写便签 / 把…记到便签里）。不传 id 新建，传 id 更新（只传要改的字段）。支持 Markdown 正文、分类、置顶、归档。', {
+    id: z.number().int().positive().optional().describe('要更新的便签 id（不传则新建）'),
+    noteId: z.number().int().positive().optional().describe('同 id（兼容字段）'),
+    title: z.string().max(300).optional().describe('便签标题'),
+    content: z.string().optional().describe('便签正文（支持 Markdown）'),
+    category: z.string().max(80).optional().describe('分类名称（自动归入或创建该分类；传空字符串清除分类）'),
+    isPinned: z.boolean().optional().describe('是否置顶'),
+    isArchived: z.boolean().optional().describe('是否归档'),
+    expectedHash: z.string().optional().describe('可选：基于某次读取的 content_hash 做冲突保护')
+  }, 'hub_note_save')
+  tool('hub_note_delete', '软删除主页「便签」页的便签（可用 hub_note_restore 恢复，不会触碰任何项目便签）。', {
+    id: z.number().int().positive().optional().describe('单条便签 id'),
+    noteId: z.number().int().positive().optional().describe('单条便签 id（同 id）'),
+    ids: z.array(z.number().int().positive()).optional().describe('多条便签 id 数组')
+  }, 'hub_note_delete', { destructive: true })
+  tool('hub_note_restore', '恢复主页「便签」页已软删除的便签。', {
+    id: z.number().int().positive().optional().describe('单条便签 id'),
+    ids: z.array(z.number().int().positive()).optional().describe('多条便签 id 数组')
+  }, 'hub_note_restore')
+  tool('hub_note_categories', '列出主页「便签」页的所有分类名称。', {}, 'hub_note_categories', { readOnly: true })
+  tool('hub_note_category_create', '在主页「便签」页新建一个便签分类。', {
+    name: z.string().min(1).describe('分类名称')
+  }, 'hub_note_category_create')
+  tool('hub_note_category_delete', '删除主页「便签」页的一个分类（该分类下的便签不会被删除，只变为无分类）。', {
+    name: z.string().min(1).describe('分类名称')
+  }, 'hub_note_category_delete', { destructive: true })
+
   return server
 }
 

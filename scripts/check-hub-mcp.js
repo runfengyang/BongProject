@@ -4,6 +4,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { DatabaseService } = require('../electron/services/database-service')
 const { LocalTaskService } = require('../electron/services/local-task-service')
+const { LocalNotesService } = require('../electron/services/local-notes-service')
 const { PlannerHubService } = require('../electron/services/planner-hub-service')
 const { LearningService } = require('../electron/services/learning-service')
 const { HubCapabilitiesService } = require('../electron/services/hub-capabilities-service')
@@ -34,16 +35,19 @@ async function main() {
     const hubCapabilities = new HubCapabilitiesService({ kernel: fakeKernel, learningService, userData: tmp, home: tmp, tokenUsage: () => ({ total: 12345, today: 100, activeDays: 3, peak: 5000, models: [{ model: 'm', tokens: 12345, share: 1 }], days: [{ day: '2026-12-28', tokens: 12345 }] }) })
     const plannerEvents = []
     const plannerHub = new PlannerHubService(database, { bongmaster: null, localTasks, userData: tmp, onChange: scope => plannerEvents.push(scope) })
+    const hubNotes = new LocalNotesService(database.db, { hub: true })
 
     // Workspace root sample file -> 资料库产物
     fs.writeFileSync(path.join(hubCapabilities.workspaceDir, 'deck-output.pptx'), 'fake-pptx-content-for-library-check')
 
     let changedEvents = 0
+    const changeDomains = []
     bridge = await listenForHubBridge(tmp, createHubBridgeHandler({
       getHubCapabilities: () => hubCapabilities,
       getLearning: () => learningService,
       getPlannerHub: () => plannerHub,
-      emitChange: () => { changedEvents += 1 }
+      getHubNotes: () => hubNotes,
+      emitChange: domain => { changedEvents += 1; changeDomains.push(domain) }
     }))
     assert.ok(bridge.available && fs.existsSync(bridge.path), 'hub bridge socket listening')
 
@@ -73,7 +77,9 @@ async function main() {
       'hub_reminder_subtask_save', 'hub_reminder_subtask_delete',
       'hub_calendar_events', 'hub_calendar_event_create', 'hub_calendar_event_update', 'hub_calendar_event_delete', 'hub_calendar_event_restore',
       'hub_calendar_create', 'hub_calendar_update', 'hub_calendar_delete',
-      'hub_task_list', 'hub_task_create', 'hub_task_update', 'hub_task_delete'
+      'hub_task_list', 'hub_task_create', 'hub_task_update', 'hub_task_delete',
+      'hub_note_list', 'hub_note_get', 'hub_note_save', 'hub_note_delete', 'hub_note_restore',
+      'hub_note_categories', 'hub_note_category_create', 'hub_note_category_delete'
     ]) {
       assert.ok(names.has(expected), `MCP server exposes ${expected}`)
     }
@@ -310,16 +316,71 @@ async function main() {
       assert.ok(ovAfter.planner && ovAfter.planner.today === today && typeof ovAfter.planner.openReminders === 'number', 'hub_overview 带提醒概况')
     }
 
+    // 主页「便签」（杂项便签）：真实 stdio MCP → Unix socket → LocalNotesService(hub) → 独立 hub_notes 表
+    {
+      const beforeNoteWrites = changedEvents
+      assert.ok(!(await call('hub_note_list', { includeContent: true })).notes.length, '初始无主页便签')
+      const created = (await call('hub_note_save', { title: '报销票据归档', content: '12 月差旅票据放在 NAS', category: '财务' })).note
+      assert.ok(created.id > 0 && created.content === '12 月差旅票据放在 NAS')
+      assert.deepEqual(await call('hub_note_categories'), { categories: ['财务'] })
+      const projectSeed = new LocalNotesService(database.db)
+      const proj = database.saveProject({ name: '便签隔离项目' })
+      projectSeed.createNote(proj.id, { title: '项目内便签', content: '不应混入主页' })
+      assert.equal(projectSeed.listNotes(proj.id).length, 1)
+      assert.equal((await call('hub_note_list')).total, 1, '主页便签只列 hub_notes')
+
+      const listRes = await call('hub_note_list', { query: '差旅' })
+      assert.equal(listRes.total, 1)
+      assert.equal(listRes.notes[0].preview.includes('12 月'), true)
+      assert.equal(listRes.notes[0].content, undefined, '默认列表不带全文，防上下文膨胀')
+      assert.equal(listRes.notes[0].contentLength > 5, true)
+      const full = await call('hub_note_get', { id: created.id })
+      assert.equal(full.content, '12 月差旅票据放在 NAS')
+
+      const upd = await call('hub_note_save', { id: created.id, isPinned: true, isArchived: true })
+      assert.equal(upd.conflict, false)
+      assert.equal(upd.note.is_pinned, true)
+      assert.equal(upd.note.is_archived, true)
+      assert.equal((await call('hub_note_list')).total, 0, '归档后 active 默认不显示')
+      assert.equal((await call('hub_note_list', { archived: 'all' })).total, 1)
+      assert.equal((await call('hub_note_list', { archived: 'archived' })).total, 1)
+      await call('hub_note_save', { id: created.id, isArchived: false, content: '更新后的票据说明' })
+      assert.equal((await call('hub_note_get', { noteId: created.id })).content, '更新后的票据说明')
+      assert.equal((await call('hub_note_save', { id: created.id, content: '冲突写', expectedHash: 'bad-hash' })).conflict, true)
+
+      assert.deepEqual(await call('hub_note_category_create', { name: '随手记' }), { categories: ['随手记', '财务'].sort((a, b) => a.localeCompare(b, 'zh-CN')) })
+      const catDel = await call('hub_note_category_delete', { name: '财务' })
+      assert.equal(catDel.deleted, true)
+      assert.equal((await call('hub_note_get', { id: created.id })).category, '', '删分类不删便签')
+
+      await call('hub_note_delete', { id: created.id })
+      assert.equal((await call('hub_note_list')).total, 0, '软删后主页便签列表为空')
+      await assert.rejects(() => call('hub_note_get', { id: created.id }), /不存在|已删除/)
+      const restored = await call('hub_note_restore', { id: created.id })
+      assert.equal(restored.ok, true)
+      assert.equal((await call('hub_note_get', { id: created.id })).title, '报销票据归档')
+      assert.ok(changedEvents > beforeNoteWrites, '主页便签写操作发出 hub-tools 变更通知')
+      assert.ok(changeDomains.includes('notes'), '主页便签写操作 domain 为 notes')
+      assert.equal(projectSeed.listNotes(proj.id).length, 1, '项目便签未受主页便签增删改影响')
+    }
+
     // Static wiring guards: main.js passes getPlannerHub + correct hubCtx guidance; GlobalHubRail screenshot right-click menu
     {
       const mainSrc = fs.readFileSync(path.resolve(__dirname, '../electron/main.js'), 'utf8')
       assert.ok(mainSrc.includes('getPlannerHub: () => plannerHub'), 'main.js passes getPlannerHub to hub bridge handler')
+      assert.ok(mainSrc.includes('getHubNotes: () => hubNotes'), 'main.js passes getHubNotes to hub bridge handler')
       assert.ok(mainSrc.includes('hub_reminder_*') && mainSrc.includes('hub_calendar_*'), 'hub AI context mentions hub_reminder_*/hub_calendar_* tools')
+      assert.ok(mainSrc.includes('hub_note_save') && mainSrc.includes('hub_note_*'), 'hub AI context guides notes to hub_note_*')
       assert.ok(!mainSrc.includes('你可以通过 bongproject MCP 工具查询和管理项目、文献、资产、任务、提醒、日历与笔记'), 'hub AI context no longer misleads model to bongproject MCP for reminders/calendar')
       const railSrc = fs.readFileSync(path.resolve(__dirname, '../src/components/GlobalHubRail.vue'), 'utf8')
       assert.ok(railSrc.includes('@contextmenu.prevent.stop="openShotMenu"'), 'GlobalHubRail screenshot button has contextmenu handler')
       assert.ok(railSrc.includes('bp-shot-context-menu') && railSrc.includes('隐藏窗口截图') && railSrc.includes('hideMainWindow: true'), 'GlobalHubRail screenshot context menu offers hidden-window capture')
       assert.ok(railSrc.includes('watch(() => route.fullPath, closeShotMenu)'), 'GlobalHubRail persistent rail closes shot menu on route change')
+      assert.ok(railSrc.includes("label: '便签'") && railSrc.includes("to: '/hub/notes'") && railSrc.includes("route.name === 'HubNotes'"), 'GlobalHubRail exposes 便签 tab for /hub/notes')
+      const routerSrc = fs.readFileSync(path.resolve(__dirname, '../src/router/index.js'), 'utf8')
+      assert.ok(routerSrc.includes("path: '/hub/notes'") && routerSrc.includes("name: 'HubNotes'"), 'router registers /hub/notes HubNotes')
+      const notesViewSrc = fs.readFileSync(path.resolve(__dirname, '../src/views/NotesView.vue'), 'utf8')
+      assert.ok(notesViewSrc.includes('props.projectId === 0') && notesViewSrc.includes("domain === 'notes'"), 'NotesView hub mode subscribes notes domain changes')
     }
 
     // hub-tools MCP config only in hub workspace and preserves disabled flag
