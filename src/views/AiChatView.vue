@@ -1027,6 +1027,13 @@ const groupDialogEl = ref(null)
 const groupNameInput = ref(null)
 const groupDialog = ref({ mode: 'create', groupId: '', name: '', memberIds: [] })
 const moveSubFlipLeft = ref(false)
+const moveSubOpen = ref(false)
+let moveSubCloseTimer = null
+const moveSubPointer = { x: -1, y: -1 }
+function trackMoveSubPointer(event) {
+  moveSubPointer.x = event.clientX
+  moveSubPointer.y = event.clientY
+}
 const pendingNewInGroupId = ref('')
 const projDragKind = ref('') // '' | 'session' | 'group'
 const projDragIds = ref([])
@@ -1229,29 +1236,50 @@ function moveMenuTargetsToGroup(gid) {
 function ungroupMenuTargets() {
   moveMenuTargetsToGroup('')
 }
+function openMoveSubmenu() {
+  if (!projGroups.value.length || props.globalMode) return
+  clearTimeout(moveSubCloseTimer)
+  if (!moveSubOpen.value) {
+    moveSubOpen.value = true
+    positionMoveSubmenu()
+  }
+}
+function scheduleCloseMoveSubmenu() {
+  clearTimeout(moveSubCloseTimer)
+  moveSubCloseTimer = setTimeout(() => {
+    const wrap = menuPopover.value?.querySelector('.bp-move-grp-sub')
+    const hit = wrap && moveSubPointer.x >= 0 ? document.elementFromPoint(moveSubPointer.x, moveSubPointer.y) : null
+    if (wrap && hit && wrap.contains(hit)) return
+    moveSubOpen.value = false
+  }, 300)
+}
 function positionMoveSubmenu() {
+  if (!projGroups.value.length) return
   nextTick(() => {
     const menu = menuPopover.value
     const sub = menu?.querySelector('.bp-move-grp-sub > .submenu')
     const wrap = menu?.querySelector('.bp-move-grp-sub')
-    if (!menu || !sub || !wrap || !menu.matches(':popover-open') || !sub.offsetHeight) return
-    const wrapScreenTop = menu.offsetTop + wrap.offsetTop
-    const desiredScreenTop = wrapScreenTop - 5
-    const minScreenTop = 8
-    const maxScreenTop = Math.max(minScreenTop, window.innerHeight - sub.offsetHeight - 8)
-    const clampedScreenTop = Math.min(maxScreenTop, Math.max(minScreenTop, desiredScreenTop))
-    sub.style.top = `${Math.round(clampedScreenTop - wrapScreenTop)}px`
+    if (!menu || !sub || !wrap || !menu.matches(':popover-open')) return
+    const subHeight = sub.offsetHeight || Math.min(projGroups.value.length * 30 + 48, 320, window.innerHeight - 60)
+    const wrapTop = wrap.getBoundingClientRect().top
+    const minTop = 8
+    const maxTop = Math.max(minTop, window.innerHeight - subHeight - 8)
+    const clampedTop = Math.min(maxTop, Math.max(minTop, wrapTop - 5))
+    sub.style.top = `${Math.round(clampedTop - wrapTop)}px`
   })
 }
 
 onMounted(() => {
   window.addEventListener('bp:proj-chat-groups', onExternalProjGroupsChange)
   window.addEventListener('storage', onExternalProjGroupsChange)
+  document.addEventListener('mousemove', trackMoveSubPointer, { passive: true, capture: true })
 })
 onBeforeUnmount(() => {
   window.removeEventListener('bp:proj-chat-groups', onExternalProjGroupsChange)
   window.removeEventListener('storage', onExternalProjGroupsChange)
+  document.removeEventListener('mousemove', trackMoveSubPointer, true)
   clearTimeout(projHoverExpandTimer)
+  clearTimeout(moveSubCloseTimer)
 })
 watch(() => props.projectId, id => {
   projGroups.value = props.globalMode ? [] : loadProjectGroups(typeof localStorage !== 'undefined' ? localStorage : null, id)
@@ -2748,6 +2776,8 @@ async function openSessionMenu(session, event, trigger = null) {
   menu.querySelector('[role="menuitem"]')?.focus({ preventScroll: true })
 }
 function closeSessionMenu(restoreFocus = true) {
+  clearTimeout(moveSubCloseTimer)
+  moveSubOpen.value = false
   if (menuPopover.value?.matches(':popover-open')) menuPopover.value.hidePopover()
   sessionMenu.value = { visible: false, session: null, targets: [] }
   if (restoreFocus) menuTrigger?.focus?.({ preventScroll: true })
@@ -4642,7 +4672,7 @@ watch(transcriptRef, (element, previous) => {
 
     <ChatEmojiPicker v-if="emojiPicker.open" :x="emojiPicker.x" :y="emojiPicker.y" :current="emojiPicker.session?.emoji || ''" @pick="pickEmoji" @remove="removeEmoji" @close="closeEmojiPicker" />
 
-    <div ref="menuPopover" popover="manual" class="bp-chat-menu bp-cmenu" role="menu" aria-label="对话操作" @keydown="onMenuKeydown">
+    <div ref="menuPopover" popover="manual" class="bp-chat-menu bp-cmenu bp-session-menu" role="menu" aria-label="对话操作" @keydown="onMenuKeydown">
       <template v-if="sessionMenu.session">
         <p v-if="menuTargetCount() > 1" class="bp-chat-menu-count">已选 {{ menuTargetCount() }} 个对话</p>
         <button v-if="menuTargetCount() === 1" type="button" role="menuitem" :disabled="Boolean(mutatingId)" @click="openEmojiPicker(sessionMenu.session)">
@@ -4675,19 +4705,18 @@ watch(transcriptRef, (element, previous) => {
         </button>
         <div class="bp-overview-menu-divider" role="separator"></div>
         <template v-if="!globalMode">
-          <div class="has-sub bp-move-grp-sub" :class="{ 'is-flip-left': moveSubFlipLeft }" @mouseenter="positionMoveSubmenu">
-            <button type="button" role="menuitem" aria-haspopup="menu" @click.stop="positionMoveSubmenu">
+          <div class="has-sub bp-move-grp-sub" :class="{ 'is-flip-left': moveSubFlipLeft, 'is-disabled': !projGroups.length, 'is-open': moveSubOpen && projGroups.length }" @mouseenter="openMoveSubmenu" @mouseleave="scheduleCloseMoveSubmenu">
+            <button type="button" role="menuitem" aria-haspopup="menu" :aria-expanded="moveSubOpen && projGroups.length ? 'true' : 'false'" :disabled="!projGroups.length" @click.stop="openMoveSubmenu">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="13" height="11" rx="2.5"/><path d="M8 19h9a2 2 0 0 0 2-2v-8" opacity=".55"/></svg>
               移动到分组 <span class="bp-grp-sub-caret">›</span>
             </button>
-            <div class="submenu" role="menu" aria-label="移动到分组" @mouseenter="positionMoveSubmenu">
+            <div class="submenu" role="menu" aria-label="移动到分组" @mouseenter="openMoveSubmenu" @mouseleave="scheduleCloseMoveSubmenu">
               <button v-for="g in projGroups" :key="g.id" type="button" role="menuitem" :title="g.name" @click.stop="moveMenuTargetsToGroup(g.id)">
                 <img v-if="groupEmojiSrc(g.emoji)" :src="groupEmojiSrc(g.emoji)" class="bp-grp-sub-emoji" alt="">
                 <span v-else-if="g.emoji" class="bp-grp-sub-emoji">{{ g.emoji }}</span>
                 <span class="bp-grp-sub-name">{{ g.name }}</span>
                 <svg v-if="menuTargetsAllInGroup(g.id)" class="bp-grp-sub-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4 10-10"/></svg>
               </button>
-              <p v-if="!projGroups.length" class="bp-grp-sub-empty">还没有分组</p>
               <div class="bp-overview-menu-divider" role="separator"></div>
               <button type="button" role="menuitem" @click.stop="openGroupDialog('create', '', menuTargets().map(t => t.id))">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>新建分组并移入…
@@ -6766,13 +6795,14 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
 .bp-chat-row.is-grp-ins-before::before { top: -2px; }
 .bp-chat-row.is-grp-ins-after::after { bottom: -2px; }
 
+.bp-chat .bp-cmenu.bp-session-menu { overflow: visible; }
 .bp-chat .bp-cmenu .bp-move-grp-sub > button { justify-content: flex-start; }
-.bp-chat .bp-cmenu .bp-move-grp-sub > .submenu { width: 212px; max-height: min(320px, calc(100vh - 60px)); overflow-y: auto; left: calc(100% + 2px); top: -5px; }
-.bp-chat .bp-cmenu .bp-move-grp-sub.is-flip-left > .submenu { left: auto; right: calc(100% + 2px); }
+.bp-chat .bp-cmenu .bp-move-grp-sub > .submenu { display: none; width: 212px; max-height: min(320px, calc(100vh - 60px)); overflow-y: auto; left: calc(100% + 4px); top: -5px; }
+body .bp-chat .bp-cmenu.bp-cmenu .bp-move-grp-sub.is-open > .submenu { display: block; }
+.bp-chat .bp-cmenu .bp-move-grp-sub.is-flip-left > .submenu { left: auto; right: calc(100% + 4px); }
 .bp-grp-sub-emoji { width: 16px; height: 16px; flex: none; object-fit: contain; font-size: 13px; line-height: 16px; text-align: center; }
 .bp-chat .bp-cmenu .submenu .bp-grp-sub-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bp-chat .bp-cmenu .submenu .bp-grp-sub-check { margin-left: auto; color: var(--bm-primary); }
-.bp-grp-sub-empty { margin: 4px 8px; color: var(--ink-5); font-size: 11.5px; }
 
 .bp-grp-drag-hint { position: fixed; z-index: 10000; pointer-events: none; display: inline-flex; align-items: center; max-width: 300px; height: 26px; padding: 0 11px; border-radius: 999px; background: rgba(24, 24, 23, .88); color: #fff; font-size: 11.5px; font-weight: 500; white-space: nowrap; box-shadow: 0 6px 20px rgba(0, 0, 0, .18); overflow: hidden; text-overflow: ellipsis; }
 
