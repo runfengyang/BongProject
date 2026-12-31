@@ -708,7 +708,7 @@ function displayProvider(row, vendor, counts, index) {
   const id = String(row.provider || '')
   const name = vendor.labels[id] || id
   let displayName = name
-  if (id === 'thirdparty' && counts.thirdparty > 1 && row.accountName) {
+  if (counts[id] > 1 && row.accountName && (id === 'thirdparty' || id === 'kimi' || id === 'deepseek')) {
     displayName = `${name} · ${row.accountName}`
   }
   const suffix = String(row.accountKey || row.accountName || row.accountLabel || '').trim()
@@ -726,9 +726,11 @@ function displayProvider(row, vendor, counts, index) {
 }
 
 function normalizeVendoredRows(rows, vendor) {
-  const counts = { thirdparty: 0 }
+  const counts = {}
   for (const row of rows) {
-    if (row?.provider === 'thirdparty' && row.status !== 'notConfigured' && row.status !== 'disabled') counts.thirdparty += 1
+    const id = String(row?.provider || '')
+    if (!id || row.status === 'notConfigured' || row.status === 'disabled') continue
+    counts[id] = (counts[id] || 0) + 1
   }
   const seen = new Set()
   const providers = []

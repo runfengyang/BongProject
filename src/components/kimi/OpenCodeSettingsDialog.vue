@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useKimiLiveStore } from '../../stores/kimi-live-store'
 import { errorMessage } from '../../stores/project-store'
+import { uniqueCustomProviderId } from '../../utils/provider-id.mjs'
 import VoiceSettingsPanel from './VoiceSettingsPanel.vue'
 
 const props = defineProps({
@@ -60,6 +61,7 @@ const message = ref('')
 const query = ref('')
 const selectedId = ref('')
 const keyInput = ref('')
+const connectLabel = ref('')
 
 const providerFormOpen = ref(false)
 const editingProviderId = ref('')
@@ -82,7 +84,11 @@ const DEFAULT_CONTEXT = 256000
 function protocolLabel(id) {
   return protocols.find(item => item.id === id)?.label || String(id || '')
 }
-const resolvedProviderId = computed(() => editingProviderId.value || providerForm.id.trim() || providerIdFrom(providerForm.name))
+const takenProviderIds = computed(() => new Set([
+  ...customProviders.value.map(item => String(item.id || '')),
+  ...integrations.value.map(item => String(item.id || ''))
+]))
+const resolvedProviderId = computed(() => editingProviderId.value || uniqueCustomProviderId(providerForm.id.trim() || providerIdFrom(providerForm.name), takenProviderIds.value))
 const providerInitial = computed(() => {
   const source = String(providerForm.name || 'P').trim()
   return (source.match(/[a-zA-Z0-9\u4e00-\u9fa5]/)?.[0] || 'P').toUpperCase()
@@ -344,6 +350,7 @@ watch(() => props.open, open => {
   providerMessage.value = ''
   providerError.value = ''
   keyInput.value = ''
+  connectLabel.value = ''
   selectedId.value = ''
   query.value = ''
   resetProviderForm()
@@ -503,17 +510,50 @@ async function connect() {
   if (!settings || busy.value || !selectedId.value) return
   const key = keyInput.value.trim()
   if (!key) { error.value = '请填写 API Key'; return }
+  const label = connectLabel.value.trim()
   busy.value = 'connect'
   error.value = ''
   message.value = ''
   try {
-    await settings.connectKey(selectedId.value, key, {})
+    await settings.connectKey(selectedId.value, key, label ? { label } : {})
     keyInput.value = ''
-    message.value = `已连接 ${selected.value?.name || selectedId.value}`
+    connectLabel.value = ''
+    message.value = `已添加 ${selected.value?.name || selectedId.value} 账户（当前使用）`
     await load()
     await new Promise(resolve => setTimeout(resolve, 800))
     await store.refreshStatus?.(true).catch(() => {})
     await store.loadModels?.()
+  } catch (failure) {
+    error.value = errorMessage(failure)
+  } finally {
+    busy.value = ''
+  }
+}
+
+function integrationNameOf(id) {
+  const key = String(id || '')
+  return integrations.value.find(item => item.id === key)?.name || key || 'Provider'
+}
+
+function integrationCredCount(id) {
+  return credentials.value.filter(item => String(item.integrationID || item.integration_id || '') === String(id)).length
+}
+
+function credKeyTail(cred) {
+  const key = String(cred?.value?.key || '')
+  return key.length > 4 ? key.slice(-4) : ''
+}
+
+async function activateCredential(cred) {
+  if (!settings || busy.value || !cred?.id || cred.active) return
+  busy.value = 'activate'
+  error.value = ''
+  message.value = ''
+  try {
+    await settings.activateCredential(cred.id)
+    message.value = `已切换当前使用账户：${cred.label || integrationNameOf(cred.integrationID || cred.integration_id)}`
+    await load()
+    await store.refreshStatus?.(true).catch(() => {})
   } catch (failure) {
     error.value = errorMessage(failure)
   } finally {
@@ -675,6 +715,7 @@ async function saveCustomProvider() {
   try {
     await settings.saveCustomProvider({
       id: resolvedProviderId.value,
+      createOnly: !editingProviderId.value,
       name: providerForm.name.trim(),
       protocol: providerForm.protocol,
       baseURL: providerForm.baseURL.trim(),
@@ -905,12 +946,19 @@ async function restartKernel() {
             <p v-if="providerError" class="bp-kimi-settings-error" role="alert">{{ providerError }}</p>
             <div class="bp-kimi-settings-group">
               <div class="bp-kimi-settings-row">
-                <span>已连接 Provider</span>
+                <span>已连接账户</span>
                 <strong>{{ credentials.length }} 个</strong>
               </div>
               <div v-for="cred in credentials" :key="cred.id" class="bp-oc-cred-row">
-                <span>{{ cred.label || cred.integrationID || cred.id }}</span>
-                <button type="button" class="bm-btn" :disabled="Boolean(busy)" @click="removeCredential(cred.id)">移除</button>
+                <div class="bp-oc-cred-main">
+                  <strong>{{ integrationNameOf(cred.integrationID || cred.integration_id) }}</strong>
+                  <small v-if="cred.label">{{ cred.label }}<template v-if="credKeyTail(cred)"> · …{{ credKeyTail(cred) }}</template></small>
+                  <em v-if="cred.active" class="bp-oc-active-pill">当前使用</em>
+                </div>
+                <div class="bp-oc-cred-actions">
+                  <button v-if="!cred.active" type="button" class="bm-btn" :disabled="Boolean(busy)" @click="activateCredential(cred)">设为当前</button>
+                  <button type="button" class="bm-btn" :disabled="Boolean(busy)" @click="removeCredential(cred.id)">移除</button>
+                </div>
               </div>
               <p v-if="!credentials.length" class="bp-kimi-settings-note">还没有连接 Provider</p>
             </div>
@@ -931,7 +979,7 @@ async function restartKernel() {
                   @click="pickProvider(item.id)"
                 >
                   <span>{{ item.name }}</span>
-                  <small>{{ item.id }}<template v-if="connectedIds.has(item.id)"> · 已连接</template></small>
+                  <small>{{ item.id }}<template v-if="integrationCredCount(item.id)"> · 已连接 {{ integrationCredCount(item.id) }} 个</template></small>
                 </button>
               </div>
               <div v-if="selected" class="bp-oc-connect">
@@ -970,10 +1018,11 @@ async function restartKernel() {
                   <p v-if="oauthError" class="bp-kimi-settings-error" role="alert">{{ oauthError }}</p>
                   <div class="bp-oc-divider">或填写 API Key</div>
                 </template>
-                <p class="bp-kimi-settings-note">为 {{ selected.name }} 填写 API Key</p>
+                <p class="bp-kimi-settings-note">为 {{ selected.name }} 添加 API Key（可添加多个账户）</p>
+                <input v-model="connectLabel" class="bm-form-control" placeholder="账户备注（可选，如：主号 / 备用号）" autocomplete="off">
                 <input v-model="keyInput" type="password" class="bm-form-control" :placeholder="`${selected.name} API Key`" @keydown.enter.prevent="connect">
                 <div class="bp-kimi-settings-actions">
-                  <button type="button" class="bm-btn bm-btn-primary" :disabled="Boolean(busy)" @click="connect">{{ busy === 'connect' ? '连接中…' : '保存并连接' }}</button>
+                  <button type="button" class="bm-btn bm-btn-primary" :disabled="Boolean(busy)" @click="connect">{{ busy === 'connect' ? '添加中…' : '添加账户' }}</button>
                 </div>
               </div>
             </div>
@@ -1240,6 +1289,11 @@ async function restartKernel() {
 .bp-oc-icon-x:disabled { opacity: .4; cursor: default; }
 .bp-oc-cred-row small { color: var(--bm-text-muted); font-weight: 400; }
 .bp-oc-cred-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-oc-cred-main { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; white-space: nowrap; }
+.bp-oc-cred-main > strong { flex: none; font-weight: 550; }
+.bp-oc-cred-main > small { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.bp-oc-active-pill { flex: none; padding: 1px 6px; border-radius: 999px; background: color-mix(in srgb, #2f8f5b 12%, transparent); color: #2f8f5b; font-size: 10px; font-style: normal; }
+.bp-oc-cred-actions { display: flex; align-items: center; gap: 4px; flex: none; }
 .bp-oc-skill-row-actions { display: flex; flex: none; align-items: center; gap: 8px; }
 .bp-oc-scope-tag { flex: none; color: var(--bm-text-muted); font-size: 11px; font-weight: 400; }
 .bp-oc-learning-toggle { display: inline-flex; align-items: center; gap: 8px; color: var(--bm-text-secondary); font-size: 11.5px; cursor: pointer; }

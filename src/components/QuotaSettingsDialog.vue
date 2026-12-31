@@ -15,7 +15,7 @@ const secretInputs = reactive({})
 const secretConfigured = reactive({})
 const secretCleared = reactive({})
 const profileRows = ref([])
-const profileGroups = reactive({ opencodeProfiles: [], openrouterProfiles: [] })
+const profileGroups = reactive({})
 
 const refreshOptions = [
   { value: 60000, label: '1 分钟' },
@@ -144,8 +144,7 @@ function resetState() {
   expanded.value = new Set()
   providers.value = []
   profileRows.value = []
-  profileGroups.opencodeProfiles = []
-  profileGroups.openrouterProfiles = []
+  for (const key of Object.keys(profileGroups)) delete profileGroups[key]
   for (const key of Object.keys(fieldValues)) delete fieldValues[key]
   for (const key of Object.keys(secretInputs)) delete secretInputs[key]
   for (const key of Object.keys(secretConfigured)) delete secretConfigured[key]
@@ -186,12 +185,20 @@ function applyData(data) {
     authMode: profile.authMode || 'bearer',
     divisor: profile.divisor ?? 1
   }))
-  for (const key of ['opencodeProfiles', 'openrouterProfiles']) {
-    profileGroups[key] = (data.profileGroups?.[key] || []).map(profile => ({
-      ...profile,
-      cookie: '',
-      apiKey: ''
-    }))
+  for (const key of Object.keys(profileGroups)) delete profileGroups[key]
+  for (const provider of providers.value) {
+    for (const field of provider.fields || []) {
+      if (field.kind === 'profiles' && field.key !== 'thirdPartyProfiles') {
+        profileGroups[field.key] = (data.profileGroups?.[field.key] || []).map(profile => ({
+          ...profile,
+          cookie: '',
+          apiKey: ''
+        }))
+      }
+    }
+  }
+  for (const [key, list] of Object.entries(data.profileGroups || {})) {
+    if (!Array.isArray(profileGroups[key])) profileGroups[key] = (list || []).map(profile => ({ ...profile, cookie: '', apiKey: '' }))
   }
 }
 
@@ -256,6 +263,7 @@ function groupSecretKeys(key) {
 function addGroupProfile(key) {
   const row = { name: '', enabled: true }
   for (const secret of groupSecretKeys(key)) row[secret] = ''
+  if (!Array.isArray(profileGroups[key])) profileGroups[key] = []
   profileGroups[key].push(row)
 }
 
@@ -283,14 +291,15 @@ async function save() {
     error.value = '第三方额度账户名称不能重复。'
     return
   }
-  for (const key of ['opencodeProfiles', 'openrouterProfiles']) {
-    const groupNames = profileGroups[key].map(row => String(row.name || '').trim())
+  for (const rows of Object.values(profileGroups)) {
+    if (!Array.isArray(rows)) continue
+    const groupNames = rows.map(row => String(row.name || '').trim())
     if (groupNames.some(name => !name)) {
       error.value = '请先填写账户名称，或删除空白的账户。'
       return
     }
     if (new Set(groupNames).size !== groupNames.length) {
-      error.value = '账户名称不能重复。'
+      error.value = '同一供应商下的账户名称不能重复。'
       return
     }
   }
@@ -333,19 +342,15 @@ async function save() {
         ...(profile.refreshToken ? { refreshToken: profile.refreshToken } : {}),
         ...(profile.apiKey ? { apiKey: profile.apiKey } : {})
       })),
-      profileGroups: {
-        opencodeProfiles: profileGroups.opencodeProfiles.map(row => ({
+      profileGroups: Object.fromEntries(Object.entries(profileGroups).map(([key, rows]) => [
+        key,
+        (rows || []).map(row => ({
           name: row.name,
           enabled: Boolean(row.enabled),
           ...(row.cookie ? { cookie: row.cookie } : {}),
           ...(row.apiKey ? { apiKey: row.apiKey } : {})
-        })),
-        openrouterProfiles: profileGroups.openrouterProfiles.map(row => ({
-          name: row.name,
-          enabled: Boolean(row.enabled),
-          ...(row.apiKey ? { apiKey: row.apiKey } : {})
         }))
-      }
+      ]))
     }
     const result = await api.saveQuotaSettings(JSON.parse(JSON.stringify(payload)))
     applyData(result)

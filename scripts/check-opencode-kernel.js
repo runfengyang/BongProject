@@ -367,15 +367,49 @@ async function main() {
     assert.ok(respProvider.models.some(model => Array.isArray(model.input) && model.input.includes('pdf')), 'custom provider models should declare PDF input')
     assert.equal(chatProvider.attachments, false, 'attachment capability should be configurable')
     assert.deepEqual(chatProvider.models[0].input, ['text'], 'disabled attachment capability should stay text-only')
+
+    const { uniqueCustomProviderId } = await import('../src/utils/provider-id.mjs')
+    assert.equal(uniqueCustomProviderId('Kimi', ['kimi']), 'kimi-2')
+    assert.equal(uniqueCustomProviderId('kimi', ['kimi', 'kimi-2']), 'kimi-3')
+    assert.equal(uniqueCustomProviderId('中文名称', []), 'relay')
+    assert.equal(uniqueCustomProviderId('Relay API', ['relay-api']), 'relay-api-2')
+
+    const dup1 = service.saveCustomProvider({
+      id: 'relay-check',
+      createOnly: true,
+      name: 'Relay Check 2',
+      baseURL: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'second-key',
+      models: [{ id: 'relay-model-2', context: 64000 }]
+    })
+    const dup2 = service.saveCustomProvider({
+      id: 'relay-check',
+      createOnly: true,
+      name: 'Relay Check 3',
+      baseURL: `http://127.0.0.1:${port}/v1`,
+      apiKey: 'third-key',
+      models: [{ id: 'relay-model-3', context: 64000 }]
+    })
+    assert.equal(dup1.provider.id, 'relay-check-2', 'createOnly suffixes duplicate id instead of overwriting')
+    assert.equal(dup2.provider.id, 'relay-check-3', 'createOnly keeps incrementing suffix')
+    const afterDup = service.listCustomProviders()
+    assert.ok(afterDup.find(p => p.id === 'relay-check').models.some(m => m.id === 'relay-model'), 'original custom provider models untouched')
+    assert.ok(afterDup.find(p => p.id === 'relay-check-2')?.models.some(m => m.id === 'relay-model-2'), 'second account saved as independent provider')
+
     await service.restartServer()
     let relayModels = []
     assert.ok(await waitFor(async () => {
       relayModels = await service.listModels()
-      return relayModels.some(model => model.model === 'relay-check/relay-model') && relayModels.some(model => model.model === 'relay-resp/resp-model')
+      return relayModels.some(model => model.model === 'relay-check/relay-model')
+        && relayModels.some(model => model.model === 'relay-resp/resp-model')
+        && relayModels.some(model => model.model === 'relay-check-2/relay-model-2')
+        && relayModels.some(model => model.model === 'relay-check-3/relay-model-3')
     }, 8000, 250), 'custom provider models should be listed after restart')
     service.removeCustomProvider('relay-check')
     service.removeCustomProvider('relay-resp')
-    assert.ok(!service.listCustomProviders().some(provider => provider.id === 'relay-check' || provider.id === 'relay-resp'), 'custom provider should be removed')
+    service.removeCustomProvider('relay-check-2')
+    service.removeCustomProvider('relay-check-3')
+    assert.ok(!service.listCustomProviders().some(provider => ['relay-check', 'relay-resp', 'relay-check-2', 'relay-check-3'].includes(provider.id)), 'custom provider should be removed')
 
     const clearedRoutes = []
     const originalApiData = service.apiData

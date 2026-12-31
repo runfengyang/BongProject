@@ -305,6 +305,81 @@ async function main() {
   assert.equal(trend.spendSource, 'api')
   assert.equal(sub2apiSpendFromTrend({ code: 1, data: { trend: [] } }, now), null)
 
+  // 同一供应商多账户额度（kimi / deepseek）：存储脱敏、传参进 limitsAccountConfig、多行输出与旧单 Key 兼容
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bong-quota-profiles-'))
+  try {
+    const pStore = new QuotaSettingsStore({ dataDir: profileDir })
+    pStore.save({
+      enabled: ['kimi', 'deepseek'],
+      order: ['kimi', 'deepseek'],
+      profileGroups: {
+        kimiProfiles: [
+          { name: '主号', enabled: true, apiKey: 'sk-kimi-main' },
+          { name: '副号', enabled: true, apiKey: 'sk-kimi-sub' },
+          { name: '停用号', enabled: false, apiKey: 'sk-kimi-off' }
+        ],
+        deepseekProfiles: [
+          { name: 'DS1', enabled: true, apiKey: 'sk-ds-1' },
+          { name: 'DS2', enabled: true, apiKey: 'sk-ds-2' }
+        ]
+      }
+    })
+    const redacted = pStore.getForRenderer()
+    assert.equal(redacted.profileGroups.kimiProfiles.length, 3)
+    assert.equal(redacted.profileGroups.kimiProfiles[0].hasApiKey, true)
+    assert.ok(!JSON.stringify(redacted).includes('sk-kimi-main'), 'profile api keys never cross renderer bridge')
+    const savedCreds = pStore.readCredentials()
+    assert.equal(savedCreds.kimiProfiles['主号'].apiKey, 'sk-kimi-main')
+    const accountSettings = require('../electron/vendor/token-monitor/src/electron/limits/accountSettings')
+    const limitsOpts = accountSettings.limitsAccountConfig({ ...pStore.readSettings(), ...pStore.readCredentials() })
+    assert.equal(limitsOpts.kimiProfiles['主号'].apiKey, 'sk-kimi-main', 'limitsAccountConfig passes profiles into fetcher options')
+
+    // 未传新 secret 的再次保存保留已有 key
+    pStore.save({ profileGroups: { kimiProfiles: [{ name: '主号', enabled: true, apiKey: '' }] } })
+    assert.equal(pStore.readCredentials().kimiProfiles['主号'].apiKey, 'sk-kimi-main')
+
+    const kimiLimits = require('../electron/vendor/token-monitor/src/shared/providers/kimi/limits')
+    assert.deepEqual(kimiLimits.kimiMultiAccounts(limitsOpts, {}), [
+      { name: '主号', apiKey: 'sk-kimi-main', webToken: '' },
+      { name: '副号', apiKey: 'sk-kimi-sub', webToken: '' }
+    ], 'disabled and empty profiles are skipped')
+
+    const kimiFakeFetch = async (url, opts = {}) => {
+      const token = String(opts.headers?.Authorization || '').replace(/^Bearer /, '')
+      const ratio = token === 'sk-kimi-main' ? 0.2 : 0.6
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ usages: { limit_5h: { used_ratio: ratio }, limit_month_total: { used_ratio: ratio } } })
+      }
+    }
+    const kimiRows = await kimiLimits.fetchKimiLimits(limitsOpts, { fetch: kimiFakeFetch, env: {} })
+    assert.ok(Array.isArray(kimiRows) && kimiRows.length === 2, 'multi-account Kimi returns two rows')
+    assert.deepEqual(kimiRows.map(r => r.accountName), ['主号', '副号'])
+    assert.equal(kimiRows[0].status, 'ok')
+    assert.equal(Math.round(kimiRows[0].windows.find(w => w.kind === 'session').remainingPercent), 80)
+    assert.equal(Math.round(kimiRows[1].windows.find(w => w.kind === 'session').remainingPercent), 40)
+    assert.notEqual(kimiRows[0].accountKey, kimiRows[1].accountKey)
+
+    const singleKimi = await kimiLimits.fetchKimiLimits({ kimiApiKey: 'sk-kimi-main' }, { fetch: kimiFakeFetch, env: {} })
+    assert.ok(!Array.isArray(singleKimi) && singleKimi.provider === 'kimi' && singleKimi.status === 'ok', 'legacy single kimiApiKey still returns one row object')
+
+    const dsLimits = require('../electron/vendor/token-monitor/src/shared/providers/deepseek/limits')
+    const dsFakeFetch = async (url, opts = {}) => {
+      const token = String(opts.headers?.Authorization || '').replace(/^Bearer /, '')
+      const amt = token === 'sk-ds-1' ? '111.00' : '222.00'
+      return { ok: true, status: 200, json: async () => ({ balance_infos: [{ currency: 'CNY', total_balance: amt, topped_up_balance: amt }] }) }
+    }
+    const dsRows = await dsLimits.fetchDeepSeekLimits(limitsOpts, { fetch: dsFakeFetch, env: {}, probe: true, deepseekStorePath: path.join(profileDir, 'ds.json') })
+    assert.ok(Array.isArray(dsRows) && dsRows.length === 2, 'multi-account DeepSeek returns two rows')
+    assert.deepEqual(dsRows.map(r => r.accountName), ['DS1', 'DS2'])
+    assert.deepEqual(dsRows.map(r => r.balance.amount), [111, 222])
+    const singleDs = await dsLimits.fetchDeepSeekLimits({ deepseekApiKey: 'sk-ds-1' }, { fetch: dsFakeFetch, env: {}, probe: true, deepseekStorePath: path.join(profileDir, 'ds.json') })
+    assert.ok(!Array.isArray(singleDs) && singleDs.balance.amount === 111, 'legacy single deepseekApiKey returns one row')
+  } finally {
+    fs.rmSync(profileDir, { recursive: true, force: true })
+  }
+
   fs.rmSync(settingsDir, { recursive: true, force: true })
   console.log('quota check passed')
 }

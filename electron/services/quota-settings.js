@@ -103,6 +103,16 @@ function accountFields() {
   return (vendor?.accounts || []).flatMap(entry => entry.fields.map(field => ({ ...field, provider: entry.id })))
 }
 
+function profileGroupKeys() {
+  return accountFields()
+    .filter(field => field.kind === 'profiles' && field.key !== 'thirdPartyProfiles')
+    .map(field => field.key)
+}
+
+function profileGroupSecretKeys(key) {
+  return key === 'opencodeProfiles' ? ['cookie', 'apiKey'] : ['apiKey']
+}
+
 function editableCredentialKeys() {
   return new Set(accountFields()
     .filter(field => field.kind === 'credential' || field.kind === 'setting')
@@ -231,10 +241,10 @@ class QuotaSettingsStore {
       source: config.source,
       providers: catalog(config.credentials),
       thirdPartyProfiles: redactProfiles(config.credentials.thirdPartyProfiles),
-      profileGroups: {
-        opencodeProfiles: redactNamedProfiles(config.credentials.opencodeProfiles, ['cookie', 'apiKey']),
-        openrouterProfiles: redactNamedProfiles(config.credentials.openrouterProfiles, ['apiKey'])
-      }
+      profileGroups: Object.fromEntries(profileGroupKeys().map(key => [
+        key,
+        redactNamedProfiles(config.credentials[key], profileGroupSecretKeys(key))
+      ]))
     }
   }
 
@@ -258,9 +268,9 @@ class QuotaSettingsStore {
       credentials.thirdPartyProfiles = this.mergeProfiles(credentials.thirdPartyProfiles, input.profiles)
     }
     if (isObject(input.profileGroups)) {
-      for (const key of ['opencodeProfiles', 'openrouterProfiles']) {
+      for (const key of profileGroupKeys()) {
         if (Array.isArray(input.profileGroups[key])) {
-          credentials[key] = this.mergeNamedProfiles(credentials[key], input.profileGroups[key])
+          credentials[key] = this.mergeNamedProfiles(credentials[key], input.profileGroups[key], profileGroupSecretKeys(key))
         }
       }
     }
@@ -268,7 +278,7 @@ class QuotaSettingsStore {
     return this.getForRenderer()
   }
 
-  mergeNamedProfiles(existing, incoming) {
+  mergeNamedProfiles(existing, incoming, secretKeys = ['cookie', 'apiKey']) {
     const previous = isObject(existing) ? existing : {}
     const out = Object.create(null)
     for (const profile of incoming) {
@@ -276,7 +286,7 @@ class QuotaSettingsStore {
       if (!name) continue
       const before = isObject(previous[name]) ? previous[name] : {}
       const merged = { ...before, enabled: profile.enabled !== false }
-      for (const key of ['cookie', 'apiKey']) {
+      for (const key of secretKeys) {
         const value = cleanSecret(profile[key])
         if (value) merged[key] = value
       }

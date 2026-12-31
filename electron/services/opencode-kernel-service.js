@@ -2640,7 +2640,7 @@ class OpenCodeKernelService {
   saveCustomProvider(input = {}) {
     const name = String(input.name || input.displayName || input.id || '').trim()
     const rawId = String(input.id || '').trim()
-    const id = (rawId || name).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
+    let id = (rawId || name).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
     if (!id || !/^[a-z0-9][a-z0-9._-]*$/i.test(id)) throw new OpenCodeApiError('Provider 标识只能包含字母、数字、点、下划线和连字符')
     const baseURL = this.normalizeBaseURL(input.baseURL || input.baseUrl || '')
     if (!baseURL || !/^https?:\/\//i.test(baseURL)) throw new OpenCodeApiError('请填写有效的 HTTP(S) Base URL')
@@ -2652,6 +2652,11 @@ class OpenCodeKernelService {
     const disabled = Array.isArray(config.disabled_providers) ? config.disabled_providers.map(String) : []
     if (!disabled.includes('opencode')) config.disabled_providers = [...disabled, 'opencode']
     if (!config.providers || typeof config.providers !== 'object' || Array.isArray(config.providers)) config.providers = {}
+    if (input.createOnly) {
+      const base = id
+      let n = 2
+      while (Object.prototype.hasOwnProperty.call(config.providers, id)) id = `${base}-${n++}`
+    }
     const existing = config.providers[id] && typeof config.providers[id] === 'object' ? config.providers[id] : {}
     const settings = existing.settings && typeof existing.settings === 'object' ? { ...existing.settings } : {}
     settings.baseURL = baseURL
