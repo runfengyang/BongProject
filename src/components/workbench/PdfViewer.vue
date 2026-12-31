@@ -1,7 +1,8 @@
 <script setup>
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { pdfjsLib } from '../../utils/pdf-worker'
-import { normalizeRotation, rotateRect } from '../../utils/pdf-rotation.mjs'
+import { normalizeRotation, rotatePoint, rotateRect } from '../../utils/pdf-rotation.mjs'
+import { INK_PALETTE, INK_WIDTHS, inkStrokeHits, normalizeInkStrokes } from '../../utils/pdf-ink.mjs'
 import PdfPage from './PdfPage.vue'
 const assetBase = new URL('pdfjs/', document.baseURI).href
 const viewerId = selectionRegistry().nextId()
@@ -36,6 +37,16 @@ const searchInput = ref(null)
 const searchedQuery = ref('')
 const menu = ref({ visible: false, x: 0, y: 0, hasSelection: false, text: '', rects: [] })
 const marks = ref([])
+const inkMode = ref(false)
+const inkTool = ref('pen')
+const inkColor = ref(INK_PALETTE[0])
+const inkWidth = ref(INK_WIDTHS[1][0])
+const inkStrokes = shallowRef([])
+const inkVersion = ref(0)
+const inkHistory = reactive({ undo: false, redo: false })
+let inkPast = []
+let inkFuture = []
+let inkDraw = null
 const marksOpen = ref(false)
 const markBusy = ref(false)
 const marksError = ref('')
@@ -684,6 +695,132 @@ async function jumpToMark(mark) {
   const top = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop + offset - 60
   scroller.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
 }
+function inkStorageKey() {
+  return props.filePath ? `bp-pdf-ink:${props.projectId || 0}:${props.filePath}` : ''
+}
+function loadInk() {
+  inkDraw = null
+  inkPast = []
+  inkFuture = []
+  inkStrokes.value = []
+  const key = inkStorageKey()
+  if (key) {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key) || 'null')
+      inkStrokes.value = normalizeInkStrokes(parsed?.strokes)
+    } catch { inkStrokes.value = [] }
+  }
+  inkVersion.value += 1
+  syncInkHistory()
+}
+function saveInk() {
+  const key = inkStorageKey()
+  if (!key) return
+  try { localStorage.setItem(key, JSON.stringify({ v: 1, strokes: inkStrokes.value })) } catch { /* 存储空间不足或被禁用时忽略 */ }
+}
+function inkClone() {
+  return JSON.parse(JSON.stringify(inkStrokes.value))
+}
+function syncInkHistory() {
+  inkHistory.undo = inkPast.length > 0
+  inkHistory.redo = inkFuture.length > 0
+}
+function pushInkHistory(before) {
+  inkPast.push(before)
+  if (inkPast.length > 80) inkPast.shift()
+  inkFuture = []
+  saveInk()
+  syncInkHistory()
+}
+function enterInkMode() {
+  if (!pdf.value) return
+  inkMode.value = true
+  inkDraw = null
+  thumbsOpen.value = false
+  marksOpen.value = false
+  closeMenu()
+}
+function exitInkMode() {
+  inkMode.value = false
+  inkDraw = null
+}
+function inkUndo() {
+  if (!inkPast.length) return
+  inkFuture.push(inkClone())
+  inkStrokes.value = inkPast.pop()
+  inkVersion.value += 1
+  saveInk()
+  syncInkHistory()
+}
+function inkRedo() {
+  if (!inkFuture.length) return
+  inkPast.push(inkClone())
+  inkStrokes.value = inkFuture.pop()
+  inkVersion.value += 1
+  saveInk()
+  syncInkHistory()
+}
+function inkClearPage() {
+  const target = page.value
+  if (!inkStrokes.value.some(stroke => stroke.page === target)) return
+  const before = inkClone()
+  inkStrokes.value = inkStrokes.value.filter(stroke => stroke.page !== target)
+  inkVersion.value += 1
+  pushInkHistory(before)
+}
+function inkErase(number, point) {
+  const radius = 9 / Math.max(0.1, scale.value)
+  const current = inkStrokes.value
+  const next = current.filter(stroke => stroke.page !== number || !inkStrokeHits(stroke, point, radius))
+  if (next.length === current.length) return
+  if (inkDraw) inkDraw.changed = true
+  inkStrokes.value = next
+  inkVersion.value += 1
+}
+function inkPoint(element, rotation, scaleValue, clientX, clientY) {
+  const rect = element.getBoundingClientRect()
+  const displayWidth = rect.width / scaleValue
+  const displayHeight = rect.height / scaleValue
+  const display = { x: (clientX - rect.left) / scaleValue, y: (clientY - rect.top) / scaleValue }
+  return rotatePoint(display, (360 - rotation) % 360, displayWidth, displayHeight)
+}
+function onInkPointerDown(event) {
+  if (!inkMode.value || event.button !== 0) return
+  const scroller = scrollRef.value
+  const element = event.target instanceof Element ? event.target.closest('.wb-pdf-page') : null
+  if (!scroller || !element || !scroller.contains(element)) return
+  const number = Number(element.dataset.page)
+  if (!number) return
+  event.preventDefault()
+  try { scroller.setPointerCapture(event.pointerId) } catch { /* 指针捕获失败时退化为普通拖动 */ }
+  const rotation = normalizeRotation(pageRotations.value[number] || 0)
+  const state = { pointerId: event.pointerId, number, rotation, element, scroller, before: inkClone(), changed: false, erasing: inkTool.value === 'eraser', stroke: null }
+  inkDraw = state
+  const point = inkPoint(element, rotation, scale.value, event.clientX, event.clientY)
+  if (state.erasing) { inkErase(number, point); return }
+  state.stroke = { page: number, tool: inkTool.value, color: inkColor.value, width: inkWidth.value, points: [point] }
+  state.changed = true
+  inkStrokes.value = [...inkStrokes.value, state.stroke]
+  inkVersion.value += 1
+}
+function onInkPointerMove(event) {
+  const state = inkDraw
+  if (!state || event.pointerId !== state.pointerId) return
+  const point = inkPoint(state.element, state.rotation, scale.value, event.clientX, event.clientY)
+  if (state.erasing) { inkErase(state.number, point); return }
+  const points = state.stroke.points
+  const last = points[points.length - 1]
+  if (Math.hypot(point.x - last.x, point.y - last.y) < 1.1 / Math.max(0.1, scale.value)) return
+  points.push(point)
+  inkVersion.value += 1
+}
+function onInkPointerUp(event) {
+  const state = inkDraw
+  if (!state || event.pointerId !== state.pointerId) return
+  inkDraw = null
+  try { state.scroller.releasePointerCapture(event.pointerId) } catch { /* 已释放 */ }
+  if (state.changed) pushInkHistory(state.before)
+}
 function openMenu(event) {
   if (!viewerActive) return
   const text = selectionText()
@@ -781,6 +918,20 @@ function onPdfKeydown(event) {
   if (!viewerActive) return
   const mod = event.metaKey || event.ctrlKey
   const editable = isEditableTarget(event.target)
+  if (inkMode.value && !editable) {
+    if (mod && event.key.toLowerCase() === 'z') {
+      event.preventDefault()
+      if (event.shiftKey) inkRedo()
+      else inkUndo()
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      if (menu.value.visible) closeMenu()
+      else exitInkMode()
+      return
+    }
+  }
   if (mod && !editable && event.key.toLowerCase() === 'c') {
     if (selectionText().trim()) {
       event.preventDefault()
@@ -813,7 +964,7 @@ function onPdfKeydown(event) {
     else { searchInput.value?.focus(); searchInput.value?.select() }
     return
   }
-  if (!mod && !editable && event.key.toLowerCase() === 'r') {
+  if (!mod && !editable && !inkMode.value && event.key.toLowerCase() === 'r') {
     event.preventDefault()
     rotatePage(event.shiftKey ? -90 : 90)
     return
@@ -880,6 +1031,7 @@ async function load() {
 
 watch(() => props.data, load)
 watch(() => [props.projectId, props.filePath], loadMarks, { immediate: true })
+watch(() => [props.projectId, props.filePath], loadInk, { immediate: true })
 watch([page, scale, fitMode, pageRotations], saveView)
 watch(page, value => { pageInput.value = value })
 watch(pageRotations, () => {
@@ -904,6 +1056,7 @@ onMounted(() => {
 function restoreScroll() {
   if (viewRestoring) return
   viewerActive = true
+  if (inkStrokes.value.length) inkVersion.value += 1
   const restore = () => {
     if (!scrollRef.value) return
     scrollRef.value.scrollTop = savedScrollTop
@@ -946,8 +1099,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="wb-pdf">
-    <div class="wb-pdf-toolbar">
+  <div class="wb-pdf" :class="{ 'is-drawing': inkMode }">
+    <div v-show="!inkMode" class="wb-pdf-toolbar">
       <button type="button" class="wb-pdf-btn" title="返回上一视图" aria-label="返回上一视图" :disabled="!canGoBackView" @click="goBackView"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-4"/></svg></button>
       <button type="button" class="wb-pdf-btn" title="上一页" aria-label="上一页" :disabled="page <= 1" @click="step(-1)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m14.5 5-7 7 7 7"/></svg></button>
       <button type="button" class="wb-pdf-btn" title="下一页" aria-label="下一页" :disabled="page >= total" @click="step(1)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m9.5 5 7 7-7 7"/></svg></button>
@@ -963,6 +1116,8 @@ onBeforeUnmount(() => {
       <span class="wb-pdf-tool-divider"></span>
       <button type="button" class="wb-pdf-btn" :class="{ active: searchOpen }" title="在 PDF 中搜索（⌘F）" aria-label="在 PDF 中搜索" :disabled="!pdf" @click="toggleSearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg></button>
       <button type="button" class="wb-pdf-btn" :class="{ active: thumbsOpen }" title="页面缩略图" aria-label="页面缩略图" :disabled="!pdf" @click="toggleThumbs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3.5" y="3.5" width="7" height="7" rx="1"/><rect x="13.5" y="3.5" width="7" height="7" rx="1"/><rect x="3.5" y="13.5" width="7" height="7" rx="1"/><rect x="13.5" y="13.5" width="7" height="7" rx="1"/></svg></button>
+      <span class="wb-pdf-tool-divider"></span>
+      <button type="button" class="ink-toggle" :disabled="!pdf" title="标注（画笔）" @click="enterInkMode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>标注</button>
     </div>
     <div v-if="searchOpen" class="wb-pdf-search">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg>
@@ -977,11 +1132,38 @@ onBeforeUnmount(() => {
       <span v-else-if="searchedQuery && !searching" class="wb-pdf-search-count">未找到</span>
       <button type="button" class="wb-pdf-btn" title="关闭搜索" @click="toggleSearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
     </div>
-    <div ref="scrollRef" class="wb-pdf-scroll" @scroll.passive="onScroll" @wheel="onPdfWheel" @contextmenu.prevent="openMenu">
+    <div v-if="inkMode" class="wb-pdf-toolbar annotate" role="toolbar" aria-label="标注工具">
+      <span class="ink-chip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>标注模式</span>
+      <span class="wb-pdf-tool-divider"></span>
+      <div class="ink-tools" role="group" aria-label="画笔工具">
+        <button type="button" class="wb-pdf-btn ink-tool" :class="{ active: inkTool === 'pen' }" title="画笔" aria-label="画笔" @click="inkTool = 'pen'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
+        <button type="button" class="wb-pdf-btn ink-tool" :class="{ active: inkTool === 'marker' }" title="马克笔" aria-label="马克笔" @click="inkTool = 'marker'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg></button>
+        <button type="button" class="wb-pdf-btn ink-tool" :class="{ active: inkTool === 'line' }" title="直线" aria-label="直线" @click="inkTool = 'line'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5"/></svg></button>
+        <button type="button" class="wb-pdf-btn ink-tool" :class="{ active: inkTool === 'arrow' }" title="箭头" aria-label="箭头" @click="inkTool = 'arrow'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 19 19 5"/><path d="M11 5h8v8"/></svg></button>
+        <button type="button" class="wb-pdf-btn ink-tool" :class="{ active: inkTool === 'rect' }" title="矩形" aria-label="矩形" @click="inkTool = 'rect'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="6.5" width="16" height="11" rx="1.6"/></svg></button>
+        <button type="button" class="wb-pdf-btn ink-tool" :class="{ active: inkTool === 'ellipse' }" title="椭圆" aria-label="椭圆" @click="inkTool = 'ellipse'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="12" rx="8.5" ry="6.3"/></svg></button>
+        <button type="button" class="wb-pdf-btn ink-tool" :class="{ active: inkTool === 'eraser' }" title="橡皮" aria-label="橡皮" @click="inkTool = 'eraser'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3a2.4 2.4 0 0 1 0-3.4l9.6-9.6a2.4 2.4 0 0 1 3.4 0l5.6 5.6a2.4 2.4 0 0 1 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg></button>
+      </div>
+      <span class="wb-pdf-tool-divider"></span>
+      <div class="ink-swatches" role="group" aria-label="颜色">
+        <button v-for="color in INK_PALETTE" :key="color" type="button" class="ink-swatch" :class="{ 'is-active': inkColor === color }" :style="{ background: color }" :title="color" :aria-label="`颜色 ${color}`" @click="inkColor = color"></button>
+      </div>
+      <span class="wb-pdf-tool-divider"></span>
+      <div class="ink-sizes" role="group" aria-label="粗细">
+        <button v-for="[width, label] in INK_WIDTHS" :key="width" type="button" class="ink-size" :class="{ 'is-active': inkWidth === width }" :data-width="width" :title="label" :aria-label="label" :disabled="inkTool === 'eraser'" @click="inkWidth = width"><i></i></button>
+      </div>
+      <span class="wb-pdf-tool-divider"></span>
+      <button type="button" class="wb-pdf-btn" title="撤销 (⌘Z)" aria-label="撤销" :disabled="!inkHistory.undo" @click="inkUndo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg></button>
+      <button type="button" class="wb-pdf-btn" title="重做 (⇧⌘Z)" aria-label="重做" :disabled="!inkHistory.redo" @click="inkRedo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg></button>
+      <button type="button" class="wb-pdf-btn" title="清除本页标注" aria-label="清除本页标注" @click="inkClearPage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16"/><path d="M9.5 7V4.5h5V7"/><path d="M6.5 7 7.5 20h9l1-13"/></svg></button>
+      <span class="wb-pdf-spacer"></span>
+      <button type="button" class="ink-done" title="完成标注 (Esc)" @click="exitInkMode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7"/></svg>完成</button>
+    </div>
+    <div ref="scrollRef" class="wb-pdf-scroll" @scroll.passive="onScroll" @wheel="onPdfWheel" @contextmenu.prevent="openMenu" @pointerdown="onInkPointerDown" @pointermove="onInkPointerMove" @pointerup="onInkPointerUp" @pointercancel="onInkPointerUp">
       <div v-if="loading" class="wb-viewer-status">正在载入 PDF…</div>
       <p v-if="error" class="wb-viewer-error">{{ error }}</p>
       <div v-if="pdf" class="wb-pdf-pages">
-        <PdfPage v-for="number in total" :key="`${docToken}-${number}`" :pdf="pdf" :number="number" :scale="scale" :rotation="pageRotations[number] || 0" :search-results="searchResults" :search-index="searchIndex" :annotations="annotations" @navigate="onNavigate" />
+        <PdfPage v-for="number in total" :key="`${docToken}-${number}`" :pdf="pdf" :number="number" :scale="scale" :rotation="pageRotations[number] || 0" :search-results="searchResults" :search-index="searchIndex" :annotations="annotations" :ink-strokes="inkStrokes" :ink-version="inkVersion" @navigate="onNavigate" />
       </div>
     </div>
     <div v-if="thumbsOpen" class="wb-pdf-thumbs" :style="{ top: searchOpen ? '72px' : '37px' }">
@@ -1092,6 +1274,35 @@ onBeforeUnmount(() => {
 .wb-pdf-fit:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .wb-pdf-fit.active { border-color: var(--bm-border-default); background: var(--bm-bg-card); color: var(--bm-text-primary); }
 .wb-pdf-tool-divider { width: 1px; height: 15px; margin: 0 3px; background: var(--bm-border-default); }
+.wb-pdf.is-drawing .wb-pdf-scroll { cursor: crosshair; }
+.wb-pdf.is-drawing :deep(.wb-pdf-page) { cursor: crosshair; }
+.wb-pdf.is-drawing :deep(.textLayer) { cursor: crosshair; user-select: none; -webkit-user-select: none; }
+.wb-pdf.is-drawing :deep(.wb-pdf-link) { pointer-events: none; }
+.wb-pdf-toolbar.annotate { gap: 3px; animation: inkModeIn .16s ease; }
+@keyframes inkModeIn { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .wb-pdf-toolbar.annotate { animation: none; } }
+.ink-toggle { display: inline-flex; align-items: center; gap: 4px; height: 26px; flex: none; padding: 0 9px 0 7px; border: 1px solid var(--bm-border-default); border-radius: 6px; background: var(--bm-bg-card); color: var(--bm-text-secondary); font-size: 12px; }
+.ink-toggle svg { width: 13px; height: 13px; }
+.ink-toggle:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.ink-toggle:disabled { opacity: .45; }
+.ink-chip { display: inline-flex; align-items: center; gap: 5px; height: 26px; flex: none; padding: 0 9px 0 7px; border-radius: 6px; background: color-mix(in srgb, var(--bm-accent-blue) 12%, transparent); color: var(--bm-accent-blue-hover); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.ink-chip svg { width: 13px; height: 13px; }
+.ink-tools { display: flex; align-items: center; gap: 2px; }
+.ink-swatches { display: flex; align-items: center; gap: 6px; }
+.ink-swatch { width: 15px; height: 15px; flex: none; padding: 0; border: 1px solid rgba(0, 0, 0, .14); border-radius: 50%; }
+.ink-swatch.is-active { outline: 2px solid var(--bm-primary); outline-offset: 1.5px; }
+.ink-sizes { display: flex; align-items: center; gap: 1px; }
+.ink-size { display: grid; place-items: center; width: 26px; height: 26px; flex: none; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--bm-text-secondary); }
+.ink-size i { display: block; border-radius: 50%; background: currentColor; }
+.ink-size:hover:not(:disabled) { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
+.ink-size.is-active { background: color-mix(in srgb, var(--bm-accent-blue) 12%, transparent); color: var(--bm-accent-blue-hover); }
+.ink-size[data-width="2"] i { width: 5px; height: 5px; }
+.ink-size[data-width="4"] i { width: 8px; height: 8px; }
+.ink-size[data-width="7"] i { width: 11px; height: 11px; }
+.ink-size:disabled { opacity: .35; }
+.ink-done { display: inline-flex; align-items: center; gap: 4px; height: 26px; flex: none; padding: 0 11px 0 8px; border: 0; border-radius: 6px; background: var(--bm-primary); color: #fff; font-size: 12px; font-weight: 550; }
+.ink-done svg { width: 12px; height: 12px; }
+.ink-done:hover { background: color-mix(in srgb, var(--bm-primary) 86%, #000); }
 .wb-pdf-btn.active { background: color-mix(in srgb, var(--bm-accent-blue) 12%, transparent); color: var(--bm-accent-blue-hover); }
 .wb-pdf-search { display: flex; align-items: center; gap: 5px; flex: none; min-height: 38px; padding: 5px 10px; border-bottom: 1px solid var(--bm-border-default); background: color-mix(in srgb, var(--bm-accent-blue) 5%, #fbfbfa); }
 .wb-pdf-search > svg { width: 14px; height: 14px; flex: none; color: var(--bm-accent-blue-hover); }

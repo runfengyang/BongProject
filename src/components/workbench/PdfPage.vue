@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import * as pdfjsLib from 'pdfjs-dist'
 import { layerRotationTransform, normalizeRotation, rotateRect } from '../../utils/pdf-rotation.mjs'
+import { paintInkStroke } from '../../utils/pdf-ink.mjs'
 
 const NativeFontFace = window.FontFace
 if (NativeFontFace && !window.__bongPdfFontPatch) {
@@ -25,7 +26,9 @@ const props = defineProps({
   searchResults: { type: Array, default: () => [] },
   searchIndex: { type: Number, default: -1 },
   annotations: { type: Array, default: () => [] },
-  rotation: { type: Number, default: 0 }
+  rotation: { type: Number, default: 0 },
+  inkStrokes: { type: Array, default: () => [] },
+  inkVersion: { type: Number, default: 0 }
 })
 const emit = defineEmits(['navigate', 'ready'])
 const pageHits = computed(() => props.searchResults.filter(hit => hit.page === props.number))
@@ -54,6 +57,7 @@ function unobserveVisibility(element) {
 
 const wrapper = ref(null)
 const canvas = ref(null)
+const inkCanvas = ref(null)
 const textLayerEl = ref(null)
 const linkLayerEl = ref(null)
 const base = ref({ width: 612, height: 792 })
@@ -103,6 +107,47 @@ function annStyle(rect) {
     width: `${Math.max(1, box.w * props.scale)}px`,
     height: `${Math.max(1, box.h * props.scale)}px`
   }
+}
+function drawInk() {
+  const target = inkCanvas.value
+  const element = wrapper.value
+  if (!target || !element) return
+  const strokes = (props.inkStrokes || []).filter(stroke => stroke.page === props.number)
+  if (!strokes.length) {
+    if (target.width) { target.width = 0; target.height = 0 }
+    return
+  }
+  const width = element.clientWidth
+  const height = element.clientHeight
+  if (!width || !height) return
+  const dpr = window.devicePixelRatio || 1
+  const pixelWidth = Math.round(width * dpr)
+  const pixelHeight = Math.round(height * dpr)
+  if (target.width !== pixelWidth || target.height !== pixelHeight) {
+    target.width = pixelWidth
+    target.height = pixelHeight
+  }
+  const context = target.getContext('2d')
+  context.setTransform(dpr, 0, 0, dpr, 0, 0)
+  context.clearRect(0, 0, width, height)
+  const rotation = normalizeRotation(props.rotation)
+  const boxWidth = base.value.width
+  const boxHeight = base.value.height
+  const scale = props.scale
+  context.save()
+  if (rotation === 90) {
+    context.translate(boxHeight * scale, 0)
+    context.rotate(Math.PI / 2)
+  } else if (rotation === 180) {
+    context.translate(boxWidth * scale, boxHeight * scale)
+    context.rotate(Math.PI)
+  } else if (rotation === 270) {
+    context.translate(0, boxWidth * scale)
+    context.rotate(-Math.PI / 2)
+  }
+  context.scale(scale, scale)
+  for (const stroke of strokes) paintInkStroke(context, stroke)
+  context.restore()
 }
 
 function queueRender() {
@@ -268,6 +313,8 @@ async function renderLinks(page, viewport, current) {
 
 watch(() => props.scale, queueRender)
 watch(() => props.rotation, queueRender)
+watch(() => [props.inkVersion, props.scale, props.rotation, props.number], drawInk, { flush: 'post' })
+watch(base, drawInk, { flush: 'post' })
 watch(() => props.pdf, () => {
   ready.value = false
   renderedScale.value = 0
@@ -283,6 +330,7 @@ watch(() => props.pdf, () => {
 })
 onMounted(() => {
   document.addEventListener('mouseup', endTextSelection)
+  drawInk()
   if (!wrapper.value) return
   observeVisibility(wrapper.value, isVisible => {
     visible.value = isVisible
@@ -312,6 +360,7 @@ onBeforeUnmount(() => {
     <div ref="textLayerEl" class="textLayer" @mousedown="startTextSelection" @mouseup="endTextSelection"></div>
     <div ref="linkLayerEl" class="wb-pdf-link-layer"></div>
     <div class="wb-pdf-overlay"><slot name="overlay" :page="pageProxy" :viewport="viewport" :number="number" /></div>
+    <canvas ref="inkCanvas" class="wb-pdf-ink" aria-hidden="true"></canvas>
   </div>
 </template>
 
@@ -339,5 +388,6 @@ onBeforeUnmount(() => {
 .wb-pdf-link-layer :deep(.wb-pdf-link) { position: absolute; display: block; pointer-events: auto; border-radius: 2px; cursor: pointer; }
 .wb-pdf-link-layer :deep(.wb-pdf-link:hover) { background: rgba(46, 170, 220, .12); outline: 1px solid rgba(46, 170, 220, .35); }
 .wb-pdf-overlay { position: absolute; inset: 0; z-index: 5; pointer-events: none; }
+.wb-pdf-ink { position: absolute; inset: 0; z-index: 5; display: block; width: 100%; height: 100%; pointer-events: none; }
 
 </style>

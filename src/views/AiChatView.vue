@@ -38,6 +38,13 @@ import { parseWechatEmoji, wechatEmojiSrc } from '../utils/wechat-emoji.mjs'
 import ChatTokenUsage from '../components/ChatTokenUsage.vue'
 import OpenCodeSettingsDialog from '../components/kimi/OpenCodeSettingsDialog.vue'
 import { lastAssistantContent } from '../utils/kimi-live-transcript.mjs'
+import { isUnboundHubCwd, normHubDir } from '../utils/hub-workspace.mjs'
+import {
+  PROJ_GROUPS_STORAGE_KEY, loadProjectGroups, saveProjectGroups,
+  moveToGroup, createGroup, renameGroup, setGroupEmoji, setGroupPinned, toggleGroupCollapsed,
+  dissolveGroup, insertSessionsNearInGroup, reorderGroup, buildProjectSidebarEntries, mergeIntoNewGroup,
+  loadUngroupedOrder, saveUngroupedOrder, placeInUngrouped
+} from '../utils/chat-groups.mjs'
 import CodexImportDialog from '../components/kimi/CodexImportDialog.vue'
 import 'katex/dist/katex.min.css'
 
@@ -910,7 +917,10 @@ const listSwitch = ref(false)
 const listSwitchFrom = ref('right')
 const threadSwitchFrom = ref('right')
 const tabIndex = computed(() => statusFilter.value === 'done' ? 1 : 0)
-const selectedDescription = computed(() => [selected.value?.model, selected.value?.cwd].filter(Boolean).join('\n'))
+const selectedDescription = computed(() => {
+  const cwd = props.globalMode && isUnboundHubCwd(selected.value?.cwd, hubWorkspaceDir.value) ? '' : (selected.value?.cwd || '')
+  return [selected.value?.model, cwd].filter(Boolean).join('\n')
+})
 const threadScrolled = ref(false)
 const groupedSessions = computed(() => {
   const visible = sessions.value.filter(item => {
@@ -967,14 +977,12 @@ const hubFolderRename = reactive({ open: false, cwd: '', value: '', busy: false 
 const hubFolderRenameInput = ref(null)
 
 const hubProjectGroups = computed(() => {
-  const normDir = value => String(value || '').trim().replace(/^\/private(?=\/tmp\/)/, '').replace(/\/+$/, '')
-  const def = normDir(hubWorkspaceDir.value)
   const folderMap = new Map()
   const tasks = []
   if (!props.globalMode) return { pinnedFolders: [], pinnedTasks: [], folders: [], tasks }
   for (const item of groupedSessions.value) {
-    const cwd = normDir(item.cwd)
-    const isUnbound = !cwd || (def && cwd === def) || cwd.endsWith('/hub-ai/workspace')
+    const cwd = normHubDir(item.cwd)
+    const isUnbound = isUnboundHubCwd(cwd, hubWorkspaceDir.value)
     if (!isUnbound) {
       if (!folderMap.has(cwd)) {
         const baseName = cwd.split('/').filter(Boolean).pop() || cwd
@@ -1007,6 +1015,425 @@ const hubProjectGroups = computed(() => {
   }
   return { pinnedFolders, pinnedTasks: [...pinnedTasks, ...extraPinned], folders, tasks: unpinnedTasks }
 })
+
+// ── 项目 AI 自定义分组（仅 !globalMode；纯侧栏映射，不改内核 / cwd / project_id） ──
+const projGroups = ref(props.globalMode ? [] : loadProjectGroups(typeof localStorage !== 'undefined' ? localStorage : null, props.projectId))
+const projUngroupedOrder = ref(props.globalMode ? {} : loadUngroupedOrder(typeof localStorage !== 'undefined' ? localStorage : null, props.projectId))
+const groupMenuEl = ref(null)
+const groupMenuState = ref({ visible: false, groupId: '' })
+let groupMenuAnchor = null
+const groupEmojiPicker = ref({ open: false, groupId: '', emoji: '', x: 8, y: 8 })
+const groupDialogEl = ref(null)
+const groupNameInput = ref(null)
+const groupDialog = ref({ mode: 'create', groupId: '', name: '', memberIds: [] })
+const moveSubFlipLeft = ref(false)
+const pendingNewInGroupId = ref('')
+const projDragKind = ref('') // '' | 'session' | 'group'
+const projDragIds = ref([])
+const projDragGid = ref('')
+const projDropIntent = ref(null)
+const projDragCursor = ref({ show: false, x: 0, y: 0, text: '' })
+let projHoverExpandTimer = null
+let projHoverExpandGid = ''
+
+const projDragHasGrouped = computed(() => {
+  if (!projDragIds.value.length) return false
+  const assigned = new Set()
+  for (const g of projGroups.value) for (const id of g.members) assigned.add(id)
+  return projDragIds.value.some(id => assigned.has(id))
+})
+
+function commitProjGroups(next) {
+  if (props.globalMode) return
+  projGroups.value = next
+  saveProjectGroups(typeof localStorage !== 'undefined' ? localStorage : null, props.projectId, next)
+  try { window.dispatchEvent(new CustomEvent('bp:proj-chat-groups', { detail: { projectId: Number(props.projectId) } })) } catch { /* ignore */ }
+}
+
+function commitProjUngroupedOrder(nextOrder) {
+  if (props.globalMode) return
+  projUngroupedOrder.value = nextOrder
+  saveUngroupedOrder(typeof localStorage !== 'undefined' ? localStorage : null, props.projectId, nextOrder)
+}
+
+function displayedUngroupedIds() {
+  return sidebarEntries.value.filter(entry => entry.kind === 'group' && !entry.inProjGroup).map(entry => entry.group.id)
+}
+
+function onExternalProjGroupsChange(event) {
+  if (props.globalMode || !viewActive.value) return
+  const detailPid = Number(event?.detail?.projectId)
+  if (event?.type === 'bp:proj-chat-groups' && detailPid && detailPid !== Number(props.projectId)) return
+  projGroups.value = loadProjectGroups(typeof localStorage !== 'undefined' ? localStorage : null, props.projectId)
+  projUngroupedOrder.value = loadUngroupedOrder(typeof localStorage !== 'undefined' ? localStorage : null, props.projectId)
+}
+
+function groupEmojiSrc(emoji) {
+  return sessionEmojiSrc({ emoji })
+}
+
+function groupOfSession(sessionId) {
+  return projGroups.value.find(g => g.members.includes(sessionId)) || null
+}
+
+function toggleProjGroupCollapsed(gid) {
+  if (props.globalMode) return
+  commitProjGroups(toggleGroupCollapsed(projGroups.value, gid))
+}
+
+async function openGroupMenu(gid, event) {
+  if (props.globalMode) return
+  const g = projGroups.value.find(item => item.id === gid)
+  if (!g) return
+  closeSessionMenu(false)
+  groupMenuAnchor = event?.currentTarget || null
+  groupMenuState.value = { visible: true, groupId: gid }
+  await nextTick()
+  const el = groupMenuEl.value
+  if (!el) return
+  if (!el.matches(':popover-open')) el.showPopover()
+  const margin = 8
+  const x = Math.max(margin, Math.min(Number(event?.clientX) || 16, window.innerWidth - el.offsetWidth - margin))
+  const y = Math.max(margin, Math.min(Number(event?.clientY) || 16, window.innerHeight - el.offsetHeight - margin))
+  el.style.left = `${Math.round(x)}px`
+  el.style.top = `${Math.round(y)}px`
+  el.style.right = 'auto'
+  el.style.bottom = 'auto'
+  el.style.margin = '0'
+  el.querySelector('[role="menuitem"]')?.focus({ preventScroll: true })
+}
+
+function closeGroupMenu(restoreFocus = false) {
+  if (groupMenuEl.value?.matches(':popover-open')) groupMenuEl.value.hidePopover()
+  groupMenuState.value = { visible: false, groupId: '' }
+  if (restoreFocus) groupMenuAnchor?.focus?.({ preventScroll: true })
+  groupMenuAnchor = null
+}
+
+function onGroupMenuKeydown(event) {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  const items = [...(groupMenuEl.value?.querySelectorAll('[role="menuitem"]:not(:disabled)') || [])]
+  if (!items.length) return
+  event.preventDefault()
+  const current = items.indexOf(document.activeElement)
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length
+  items[next].focus()
+}
+
+function groupMenuAction(action) {
+  const gid = groupMenuState.value.groupId
+  const g = projGroups.value.find(item => item.id === gid)
+  if (!g) { closeGroupMenu(false); return }
+  if (action === 'rename') { openGroupDialog('rename', gid); return }
+  if (action === 'emoji') { openGroupEmojiPicker(); return }
+  closeGroupMenu(false)
+  if (action === 'new-chat') {
+    createSessionInProjGroup(gid)
+  } else if (action === 'pin') {
+    commitProjGroups(setGroupPinned(projGroups.value, gid, !g.pinned))
+  } else if (action === 'dissolve') {
+    const res = dissolveGroup(projGroups.value, gid)
+    const baseIds = displayedUngroupedIds()
+    commitProjGroups(res.groups)
+    commitProjUngroupedOrder(placeInUngrouped(projUngroupedOrder.value, baseIds, res.memberIds, { atStart: true }))
+    showToast('已解散分组')
+  }
+}
+
+async function openGroupDialog(mode, groupId = '', memberIds = [], title = '') {
+  if (props.globalMode) return
+  closeSessionMenu(false)
+  closeGroupMenu(false)
+  const g = groupId ? projGroups.value.find(item => item.id === groupId) : null
+  if (mode === 'rename' && !g) return
+  groupDialog.value = { mode, groupId, memberIds: [...memberIds], name: mode === 'rename' && g ? g.name : '未命名分组', title }
+  await nextTick()
+  if (groupDialogEl.value && !groupDialogEl.value.open) groupDialogEl.value.showModal()
+  groupNameInput.value?.focus()
+  groupNameInput.value?.select()
+}
+
+function closeGroupDialog() {
+  groupDialogEl.value?.close()
+}
+
+function submitGroupDialog() {
+  const name = String(groupDialog.value.name || '').trim()
+  if (!name) return
+  if (groupDialog.value.mode === 'rename' && groupDialog.value.groupId) {
+    commitProjGroups(renameGroup(projGroups.value, groupDialog.value.groupId, name))
+  } else {
+    commitProjGroups(createGroup(projGroups.value, { name, memberIds: groupDialog.value.memberIds }).groups)
+  }
+  closeGroupDialog()
+}
+
+function openGroupEmojiPicker() {
+  const gid = groupMenuState.value.groupId
+  const g = projGroups.value.find(item => item.id === gid)
+  const rect = groupMenuEl.value?.getBoundingClientRect()
+  closeGroupMenu(false)
+  if (!g) return
+  const width = 332
+  const height = Math.min(520, window.innerHeight - 16)
+  let x = rect ? rect.right + 8 : 16
+  if (x + width > window.innerWidth - 8) x = rect ? Math.max(8, rect.left - width - 8) : Math.max(8, window.innerWidth - width - 8)
+  const y = Math.max(8, Math.min(rect ? rect.top : 16, window.innerHeight - height - 8))
+  groupEmojiPicker.value = { open: true, groupId: gid, emoji: g.emoji || '', x: Math.round(x), y: Math.round(y) }
+}
+
+function closeGroupEmojiPicker() {
+  groupEmojiPicker.value = { open: false, groupId: '', emoji: '', x: 8, y: 8 }
+}
+
+function pickGroupEmoji(value) {
+  const gid = groupEmojiPicker.value.groupId
+  closeGroupEmojiPicker()
+  if (gid && value && !props.globalMode) commitProjGroups(setGroupEmoji(projGroups.value, gid, value))
+}
+
+function removeGroupEmoji() {
+  const gid = groupEmojiPicker.value.groupId
+  closeGroupEmojiPicker()
+  if (gid && !props.globalMode) commitProjGroups(setGroupEmoji(projGroups.value, gid, ''))
+}
+
+async function createSessionInProjGroup(gid) {
+  if (props.globalMode) return
+  if (!projGroups.value.some(g => g.id === gid)) return
+  pendingNewInGroupId.value = ''
+  await beginDraft()
+  if (draftMode.value && viewActive.value) pendingNewInGroupId.value = gid
+}
+
+// 会话右键菜单：移动到分组 / 移出分组
+function menuTargetsAllInGroup(gid) {
+  const targets = menuTargets()
+  return targets.length > 0 && targets.every(item => groupOfSession(item.id)?.id === gid)
+}
+function menuAnyGroupedTarget() {
+  return menuTargets().some(item => Boolean(groupOfSession(item.id)))
+}
+function moveMenuTargetsToGroup(gid) {
+  const ids = menuTargets().map(item => item.id)
+  closeSessionMenu(false)
+  if (!ids.length || props.globalMode) return
+  if (gid) {
+    commitProjGroups(moveToGroup(projGroups.value, ids, gid))
+  } else {
+    const baseIds = displayedUngroupedIds()
+    commitProjGroups(moveToGroup(projGroups.value, ids, ''))
+    commitProjUngroupedOrder(placeInUngrouped(projUngroupedOrder.value, baseIds, ids, { atStart: true }))
+  }
+}
+function ungroupMenuTargets() {
+  moveMenuTargetsToGroup('')
+}
+function positionMoveSubmenu() {
+  nextTick(() => {
+    const menu = menuPopover.value
+    const sub = menu?.querySelector('.bp-move-grp-sub > .submenu')
+    const wrap = menu?.querySelector('.bp-move-grp-sub')
+    if (!menu || !sub || !wrap || !menu.matches(':popover-open') || !sub.offsetHeight) return
+    const wrapScreenTop = menu.offsetTop + wrap.offsetTop
+    const desiredScreenTop = wrapScreenTop - 5
+    const minScreenTop = 8
+    const maxScreenTop = Math.max(minScreenTop, window.innerHeight - sub.offsetHeight - 8)
+    const clampedScreenTop = Math.min(maxScreenTop, Math.max(minScreenTop, desiredScreenTop))
+    sub.style.top = `${Math.round(clampedScreenTop - wrapScreenTop)}px`
+  })
+}
+
+onMounted(() => {
+  window.addEventListener('bp:proj-chat-groups', onExternalProjGroupsChange)
+  window.addEventListener('storage', onExternalProjGroupsChange)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('bp:proj-chat-groups', onExternalProjGroupsChange)
+  window.removeEventListener('storage', onExternalProjGroupsChange)
+  clearTimeout(projHoverExpandTimer)
+})
+watch(() => props.projectId, id => {
+  projGroups.value = props.globalMode ? [] : loadProjectGroups(typeof localStorage !== 'undefined' ? localStorage : null, id)
+  projUngroupedOrder.value = props.globalMode ? {} : loadUngroupedOrder(typeof localStorage !== 'undefined' ? localStorage : null, id)
+  pendingNewInGroupId.value = ''
+  closeGroupMenu(false)
+  closeGroupEmojiPicker()
+  clearProjDragState()
+  if (groupDialogEl.value?.open) groupDialogEl.value.close()
+})
+
+// ── 拖拽（支持跨组移动、合并建组、组内插入排序、分组调序、移出分组） ──
+const PROJ_DRAG_MIME = 'application/x-bongproject-chat-group'
+
+function clearProjDragState() {
+  projDragKind.value = ''
+  projDragIds.value = []
+  projDragGid.value = ''
+  projDropIntent.value = null
+  projDragCursor.value = { show: false, x: 0, y: 0, text: '' }
+  projHoverExpandGid = ''
+  clearTimeout(projHoverExpandTimer)
+}
+
+function setProjDropIntent(next) {
+  const prev = projDropIntent.value
+  if (!prev && !next) return
+  if (prev && next && prev.type === next.type && prev.gid === next.gid && prev.targetId === next.targetId && prev.targetGid === next.targetGid && prev.before === next.before) return
+  projDropIntent.value = next
+}
+
+function onProjRowDragStart(session, event) {
+  if (props.globalMode) { event.preventDefault(); return }
+  const ids = selectedIds.value.length > 1 && selectedIds.value.includes(session.id) ? [...selectedIds.value] : [session.id]
+  projDragKind.value = 'session'
+  projDragIds.value = ids
+  projDragGid.value = ''
+  closeSessionMenu(false)
+  try {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData(PROJ_DRAG_MIME, JSON.stringify({ kind: 'session', ids }))
+  } catch { /* ignore */ }
+  event.stopPropagation()
+}
+
+function onProjGroupDragStart(gid, event) {
+  if (props.globalMode) { event.preventDefault(); return }
+  projDragKind.value = 'group'
+  projDragGid.value = gid
+  projDragIds.value = []
+  closeGroupMenu(false)
+  try {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData(PROJ_DRAG_MIME, 'group')
+  } catch { /* ignore */ }
+  event.stopPropagation()
+}
+
+function computeProjDropIntent(event, target, clientY) {
+  const listEl = event.currentTarget
+  if (!listEl || (target instanceof Node && !listEl.contains(target))) return null
+  if (projDragKind.value === 'group') {
+    const grpRow = target?.closest?.('.bp-proj-grp-row[data-gid]')
+    if (grpRow && listEl.contains(grpRow) && grpRow.dataset.gid !== projDragGid.value) {
+      const r = grpRow.getBoundingClientRect()
+      const before = clientY < r.top + r.height / 2
+      return { type: 'reorder-group', gid: projDragGid.value, targetGid: grpRow.dataset.gid, before, text: before ? '插到此分组上方' : '插到此分组下方' }
+    }
+    return null
+  }
+  if (projDragKind.value !== 'session') return null
+
+  const ungroupSep = target?.closest?.('[data-ungroup-target]')
+  if (ungroupSep && listEl.contains(ungroupSep)) return { type: 'ungroup', text: '移出分组' }
+
+  const grpHeader = target?.closest?.('.bp-proj-grp-row[data-gid]')
+  if (grpHeader && listEl.contains(grpHeader)) {
+    const gid = grpHeader.dataset.gid
+    const g = projGroups.value.find(item => item.id === gid)
+    if (!g) return null
+    return { type: 'to-group', gid, text: `移入「${g.name}」` }
+  }
+
+  const sRow = target?.closest?.('.bp-chat-row')
+  if (sRow && listEl.contains(sRow) && !sRow.classList.contains('is-sub')) {
+    const sid = sRow.dataset.sid
+    const targetItem = groupedSessions.value.find(item => item.id === sid)
+    if (!targetItem || projDragIds.value.includes(sid)) return null
+    const inGroup = groupOfSession(sid)
+    const r = sRow.getBoundingClientRect()
+    const ratio = r.height > 0 ? (clientY - r.top) / r.height : 0.5
+    if (!inGroup) {
+      if (ratio > 0.28 && ratio < 0.72) return { type: 'merge-new', targetId: sid, text: '新建分组并命名' }
+      const before = ratio <= 0.28
+      return { type: 'ungroup-place', targetId: sid, before, text: before ? '插到它前面' : '插到它后面' }
+    }
+    if (ratio > 0.28 && ratio < 0.72) return { type: 'into-group', gid: inGroup.id, targetId: sid, text: `移入「${inGroup.name}」` }
+    const before = ratio <= 0.28
+    return { type: 'insert-session', gid: inGroup.id, targetId: sid, before, text: before ? '排在前面' : '排在后面' }
+  }
+
+  const customSep = target?.closest?.('[data-proj-sep="custom-groups"]')
+  if (customSep && listEl.contains(customSep)) return { type: 'new-group-from-drop', text: '新建分组并命名' }
+  return null
+}
+
+function onProjListDragOver(event) {
+  if (props.globalMode || !projDragKind.value) return
+  event.preventDefault()
+  try { event.dataTransfer.dropEffect = 'move' } catch { /* ignore */ }
+  const target = event.target
+  const intent = computeProjDropIntent(event, target, event.clientY)
+  setProjDropIntent(intent)
+  if (intent?.type === 'to-group' && intent.gid && projGroups.value.find(g => g.id === intent.gid)?.collapsed) {
+    if (projHoverExpandGid !== intent.gid) {
+      projHoverExpandGid = intent.gid
+      clearTimeout(projHoverExpandTimer)
+      const gid = intent.gid
+      projHoverExpandTimer = setTimeout(() => {
+        if (projDragKind.value && projDropIntent.value?.type === 'to-group' && projDropIntent.value.gid === gid) {
+          commitProjGroups(toggleGroupCollapsed(projGroups.value, gid, false))
+        }
+      }, 550)
+    }
+  } else {
+    projHoverExpandGid = ''
+    clearTimeout(projHoverExpandTimer)
+  }
+  if (intent) {
+    const width = 280
+    const x = Math.max(0, Math.min(window.innerWidth - width, event.clientX + 14))
+    const y = Math.max(0, Math.min(window.innerHeight - 40, event.clientY + 16))
+    projDragCursor.value = { show: true, x, y, text: intent.text }
+  } else {
+    projDragCursor.value = { show: false, x: 0, y: 0, text: '' }
+  }
+}
+
+function onProjListDragLeave(event) {
+  if (!projDragKind.value) return
+  if (event.relatedTarget && event.currentTarget?.contains?.(event.relatedTarget)) return
+  setProjDropIntent(null)
+  projDragCursor.value = { show: false, x: 0, y: 0, text: '' }
+}
+
+function onProjDragEnd() {
+  clearProjDragState()
+}
+
+function onProjListDrop(event) {
+  if (props.globalMode || !projDragKind.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  const intent = projDropIntent.value || computeProjDropIntent(event, event.target, event.clientY)
+  const kind = projDragKind.value
+  const ids = [...projDragIds.value]
+  const current = projGroups.value
+  clearProjDragState()
+  if (!intent) return
+  if (kind === 'session') {
+    if (intent.type === 'to-group') {
+      commitProjGroups(moveToGroup(current, ids, intent.gid))
+    } else if (intent.type === 'into-group') {
+      commitProjGroups(insertSessionsNearInGroup(current, ids, intent.gid, intent.targetId, false))
+    } else if (intent.type === 'ungroup' || intent.type === 'ungroup-place') {
+      const baseIds = displayedUngroupedIds()
+      commitProjGroups(moveToGroup(current, ids, ''))
+      commitProjUngroupedOrder(placeInUngrouped(projUngroupedOrder.value, baseIds, ids, intent.type === 'ungroup' ? { atStart: true } : { anchorId: intent.targetId, before: intent.before }))
+    } else if (intent.type === 'insert-session') {
+      commitProjGroups(insertSessionsNearInGroup(current, ids, intent.gid, intent.targetId, intent.before))
+    } else if (intent.type === 'merge-new') {
+      const res = mergeIntoNewGroup(current, intent.targetId, ids, '未命名分组')
+      commitProjGroups(res.groups)
+      openGroupDialog('rename', res.group.id, [], '给分组命名')
+    } else if (intent.type === 'new-group-from-drop') {
+      openGroupDialog('create', '', ids)
+    }
+  } else if (kind === 'group' && intent.type === 'reorder-group') {
+    commitProjGroups(reorderGroup(current, intent.gid, intent.targetGid, intent.before))
+  }
+}
+
 const sidebarEntries = computed(() => {
   const entries = []
   const pushGroups = list => {
@@ -1021,8 +1448,19 @@ const sidebarEntries = computed(() => {
     })
   }
   if (!props.globalMode) {
-    pushGroups(groupedSessions.value)
-    return entries
+    if (query.value.trim()) {
+      pushGroups(groupedSessions.value)
+      return entries
+    }
+    return buildProjectSidebarEntries({
+      grouped: groupedSessions.value,
+      groups: projGroups.value,
+      queryActive: false,
+      ungroupedOrder: projUngroupedOrder.value,
+      isRunning: item => liveState(item)?.key === 'running',
+      forceUngroupSep: Boolean(projDragKind.value === 'session' && projDragHasGrouped.value),
+      hideEmptyGroups: statusFilter.value === 'done'
+    })
   }
   const { pinnedFolders, pinnedTasks, folders, tasks } = hubProjectGroups.value
   const collapsed = hubSidebarCollapse.value
@@ -1189,15 +1627,9 @@ function confirmHubFolderRename() {
   hubFolderRename.open = false
 }
 const flattenedSessions = computed(() => {
-  if (props.globalMode) {
-    return sidebarEntries.value.filter(entry => entry.kind === 'group').flatMap(entry => [
-      entry.group,
-      ...(expandedParents.value[entry.group.id] ? entry.group.children : [])
-    ])
-  }
-  return groupedSessions.value.flatMap(item => [
-    item,
-    ...(expandedParents.value[item.id] ? item.children : [])
+  return sidebarEntries.value.filter(entry => entry.kind === 'group').flatMap(entry => [
+    entry.group,
+    ...(expandedParents.value[entry.group.id] ? entry.group.children : [])
   ])
 })
 
@@ -2214,6 +2646,7 @@ function selectedSessionRows() {
   return sessions.value.filter(item => ids.has(item.id))
 }
 function selectSessionRow(session, event) {
+  pendingNewInGroupId.value = ''
   if (event.shiftKey && selectionAnchorId.value) {
     const rows = flattenedSessions.value.map(item => item.id)
     if (rows.includes(selectionAnchorId.value) && rows.includes(session.id)) {
@@ -2290,6 +2723,7 @@ async function openSessionMenu(session, event, trigger = null) {
     closeSessionMenu()
     return
   }
+  closeGroupMenu(false)
   if (!selectedIds.value.includes(session.id)) {
     selectionAnchorId.value = session.id
     selectedIds.value = [session.id]
@@ -2309,6 +2743,8 @@ async function openSessionMenu(session, event, trigger = null) {
   y = Math.max(margin, Math.min(y, window.innerHeight - menu.offsetHeight - margin))
   menu.style.left = `${x}px`
   menu.style.top = `${y}px`
+  moveSubFlipLeft.value = (x + menu.offsetWidth + 224) > window.innerWidth - 8
+  positionMoveSubmenu()
   menu.querySelector('[role="menuitem"]')?.focus({ preventScroll: true })
 }
 function closeSessionMenu(restoreFocus = true) {
@@ -2319,7 +2755,7 @@ function closeSessionMenu(restoreFocus = true) {
 }
 function onMenuKeydown(event) {
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-  const items = [...(menuPopover.value?.querySelectorAll('[role="menuitem"]:not(:disabled)') || [])]
+  const items = [...(menuPopover.value?.querySelectorAll('[role="menuitem"]:not(:disabled)') || [])].filter(el => el.getClientRects().length > 0)
   if (!items.length) return
   event.preventDefault()
   const current = items.indexOf(document.activeElement)
@@ -2328,6 +2764,10 @@ function onMenuKeydown(event) {
 }
 function onDocumentPointerDown(event) {
   if (!viewActive.value) return
+  if (groupMenuState.value.visible) {
+    if (groupMenuEl.value?.contains(event.target) || groupMenuAnchor?.contains?.(event.target)) return
+    closeGroupMenu(false)
+  }
   if (imageMenu.value.visible && !(event.target instanceof Element && event.target.closest('.bp-image-menu'))) closeImageMenu()
   if (threadMenu.value.visible && !(event.target instanceof Element && event.target.closest('.bp-chat-thread-menu'))) closeThreadMenu()
   if (fileMenu.value.visible && !(event.target instanceof Element && event.target.closest('.bp-chat-file-menu'))) closeFileMenu()
@@ -2345,6 +2785,7 @@ function onDocumentKeydown(event) {
   if (!viewActive.value) return
   if (event.key !== 'Escape') return
   if (quickSwitchOpen.value) closeQuickSwitch(true)
+  else if (groupMenuState.value.visible) closeGroupMenu(true)
   else if (imageMenu.value.visible) closeImageMenu()
   else if (fileMenu.value.visible) closeFileMenu()
   else if (headMenu.value.visible) closeHeadMenu()
@@ -2888,6 +3329,7 @@ async function loadKimiRoots() {
 }
 
 async function beginDraft() {
+  pendingNewInGroupId.value = ''
   if (!kimi.status?.authenticated) {
     openKimiSettings('account')
     return
@@ -2953,6 +3395,10 @@ async function promoteDraftToSession(apiId) {
     const row = findSessionByApiId(target)
     if (!row) continue
     statusFilter.value = row.is_archived ? 'done' : 'active'
+    if (pendingNewInGroupId.value && !props.globalMode) {
+      commitProjGroups(moveToGroup(projGroups.value, [row.id], pendingNewInGroupId.value))
+      pendingNewInGroupId.value = ''
+    }
     await openSession(row.id, true, { silent: true })
     return
   }
@@ -3729,7 +4175,7 @@ watch(transcriptRef, (element, previous) => {
           <span class="bp-chat-tabs-thumb" :style="{ transform: tabIndex === 1 ? 'translateX(calc(100% + 2px))' : 'none' }" aria-hidden="true"></span>
           <button v-for="item in [{ id: 'active', label: '进行中' }, { id: 'done', label: '已完成' }]" :key="item.id" type="button" role="tab" :aria-selected="statusFilter === item.id" :class="{ active: statusFilter === item.id }" @click="setStatusFilter(item.id)">{{ item.label }}</button>
         </div>
-        <div class="bp-chat-list" :class="{ 'has-multi-selection': selectedIds.length > 1, 'is-switching': listSwitch, 'from-left': listSwitchFrom === 'left' }">
+        <div class="bp-chat-list" :class="{ 'has-multi-selection': selectedIds.length > 1, 'is-switching': listSwitch, 'from-left': listSwitchFrom === 'left' }" @dragover="onProjListDragOver" @dragleave="onProjListDragLeave" @drop="onProjListDrop">
           <template v-for="entry in sidebarEntries" :key="entry.key">
           <button v-if="entry.kind === 'section'" type="button" class="bp-hub-side-sec" :aria-expanded="!entry.collapsed" @click="toggleHubSidebarSection(entry.sectionKey)">
             <span>{{ entry.label }}</span>
@@ -3741,10 +4187,24 @@ watch(transcriptRef, (element, previous) => {
             <svg v-if="hubPinnedFolders.has(entry.cwd)" class="bp-hub-folder-pin-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-label="已置顶" title="已置顶"><path d="m15 4 5 5-3 1-4 4-1 3-3-3 3-1 4-4z"/></svg>
             <svg class="bp-hub-side-folder-caret" :class="{ collapsed: entry.collapsed }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
           </button>
+          <div v-else-if="entry.kind === 'proj-sep'" class="bp-chat-pin-sep bp-proj-sep" :class="{ 'is-grp-drop-ungroup': entry.isUngroupTarget && projDropIntent?.type === 'ungroup', 'is-grp-drop-header': entry.sectionKey === 'custom-groups' && projDropIntent?.type === 'new-group-from-drop' }" role="separator" :data-proj-sep="entry.sectionKey" :data-ungroup-target="entry.isUngroupTarget ? '1' : undefined">
+            <span>{{ entry.isUngroupTarget && projDropIntent?.type === 'ungroup' ? '移出分组' : entry.label }}</span>
+            <button v-if="entry.canAdd" type="button" class="bp-proj-sep-add" title="新建分组" aria-label="新建分组" @click.stop="openGroupDialog('create')"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+          </div>
+          <div v-else-if="entry.kind === 'custom-group'" class="bp-proj-grp-row" :class="{ 'is-grp-drop': projDropIntent?.type === 'to-group' && projDropIntent.gid === entry.gid, 'is-grp-ins-before': projDropIntent?.type === 'reorder-group' && projDropIntent.targetGid === entry.gid && projDropIntent.before, 'is-grp-ins-after': projDropIntent?.type === 'reorder-group' && projDropIntent.targetGid === entry.gid && !projDropIntent.before }" :data-gid="entry.gid" :title="entry.label" draggable="true" role="button" :aria-expanded="!entry.collapsed" tabindex="0" @click="toggleProjGroupCollapsed(entry.gid)" @keydown.enter.prevent="toggleProjGroupCollapsed(entry.gid)" @keydown.space.prevent="toggleProjGroupCollapsed(entry.gid)" @contextmenu.prevent="openGroupMenu(entry.gid, $event)" @dragstart="onProjGroupDragStart(entry.gid, $event)" @dragend="onProjDragEnd">
+            <img v-if="groupEmojiSrc(entry.emoji)" :src="groupEmojiSrc(entry.emoji)" class="bp-proj-grp-emoji" alt="" aria-hidden="true">
+            <span v-else-if="entry.emoji" class="bp-proj-grp-emoji-char" aria-hidden="true">{{ entry.emoji }}</span>
+            <svg v-else class="bp-proj-grp-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.2 4.6h10.2a2.4 2.4 0 0 1 2.4 2.4v6.2" opacity=".48"/><path d="M3.2 8.4a2.4 2.4 0 0 1 2.4-2.4h10.2a2.4 2.4 0 0 1 2.4 2.4v7.2a2.4 2.4 0 0 1-2.4 2.4H8l-4.8 2.4v-12z"/><path d="M7.4 11.9h6.4" stroke-width="2"/></svg>
+            <span class="bp-proj-grp-name">{{ entry.label }}</span>
+            <span v-if="entry.pinned" class="bp-proj-grp-pin" role="img" title="已置顶" aria-label="已置顶"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.1 15.05A7.3 7.3 0 1 1 9.9 18.26L5.2 20.2Z"/><circle cx="10.2" cy="11" r=".95" fill="currentColor" stroke="none"/><circle cx="14.6" cy="11" r=".95" fill="currentColor" stroke="none"/></svg></span>
+            <span v-if="entry.running" class="bp-chat-run-ring" title="组内有对话正在运行"></span>
+            <span class="bp-proj-grp-count">{{ entry.count }}</span>
+            <svg class="bp-proj-grp-caret" :class="{ collapsed: entry.collapsed }" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+          </div>
           <template v-else>
           <div v-if="entry.pinSep" class="bp-chat-pin-sep" role="separator"><span>其他对话</span></div>
-          <div class="bp-chat-group" :class="{ 'is-hub-child': entry.depth > 0 }">
-            <div class="bp-chat-row" :class="{ active: entry.group.id === selectedId, pinned: entry.group.is_pinned, selected: selectedIds.includes(entry.group.id) }">
+          <div class="bp-chat-group" :class="{ 'is-hub-child': entry.depth > 0, 'is-proj-grp-child': entry.inProjGroup }">
+            <div class="bp-chat-row" :data-sid="entry.group.id" :draggable="!globalMode ? 'true' : undefined" :class="{ active: entry.group.id === selectedId, pinned: entry.group.is_pinned, selected: selectedIds.includes(entry.group.id), 'is-proj-dragging': !globalMode && projDragIds.includes(entry.group.id), 'is-grp-merge': !globalMode && (projDropIntent?.type === 'into-group' || projDropIntent?.type === 'merge-new') && projDropIntent.targetId === entry.group.id, 'is-grp-ins-before': !globalMode && (projDropIntent?.type === 'insert-session' || projDropIntent?.type === 'ungroup-place') && projDropIntent.targetId === entry.group.id && projDropIntent.before, 'is-grp-ins-after': !globalMode && (projDropIntent?.type === 'insert-session' || projDropIntent?.type === 'ungroup-place') && projDropIntent.targetId === entry.group.id && !projDropIntent.before }" @dragstart="onProjRowDragStart(entry.group, $event)" @dragend="onProjDragEnd">
               <button type="button" class="bp-chat-card" :aria-current="entry.group.id === selectedId ? 'true' : undefined" @click="selectSessionRow(entry.group, $event)" @contextmenu.prevent="contextSessionRow(entry.group, $event, $event.currentTarget)">
                 <strong :title="entry.group.title"><img v-if="sessionEmojiSrc(entry.group)" class="bp-chat-emoji" :src="sessionEmojiSrc(entry.group)" alt="" aria-hidden="true"><span v-if="entry.group.is_pinned" class="bp-chat-pin" role="img" title="置顶" aria-label="置顶"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.1 15.05A7.3 7.3 0 1 1 9.9 18.26L5.2 20.2Z"/><circle cx="10.2" cy="11" r=".95" fill="currentColor" stroke="none"/><circle cx="14.6" cy="11" r=".95" fill="currentColor" stroke="none"/></svg></span>{{ entry.group.title }}</strong>
                 <span class="bp-chat-card-meta">
@@ -4214,6 +4674,31 @@ watch(transcriptRef, (element, previous) => {
           在 Finder 中显示
         </button>
         <div class="bp-overview-menu-divider" role="separator"></div>
+        <template v-if="!globalMode">
+          <div class="has-sub bp-move-grp-sub" :class="{ 'is-flip-left': moveSubFlipLeft }" @mouseenter="positionMoveSubmenu">
+            <button type="button" role="menuitem" aria-haspopup="menu" @click.stop="positionMoveSubmenu">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="13" height="11" rx="2.5"/><path d="M8 19h9a2 2 0 0 0 2-2v-8" opacity=".55"/></svg>
+              移动到分组 <span class="bp-grp-sub-caret">›</span>
+            </button>
+            <div class="submenu" role="menu" aria-label="移动到分组" @mouseenter="positionMoveSubmenu">
+              <button v-for="g in projGroups" :key="g.id" type="button" role="menuitem" :title="g.name" @click.stop="moveMenuTargetsToGroup(g.id)">
+                <img v-if="groupEmojiSrc(g.emoji)" :src="groupEmojiSrc(g.emoji)" class="bp-grp-sub-emoji" alt="">
+                <span v-else-if="g.emoji" class="bp-grp-sub-emoji">{{ g.emoji }}</span>
+                <span class="bp-grp-sub-name">{{ g.name }}</span>
+                <svg v-if="menuTargetsAllInGroup(g.id)" class="bp-grp-sub-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 4 4 10-10"/></svg>
+              </button>
+              <p v-if="!projGroups.length" class="bp-grp-sub-empty">还没有分组</p>
+              <div class="bp-overview-menu-divider" role="separator"></div>
+              <button type="button" role="menuitem" @click.stop="openGroupDialog('create', '', menuTargets().map(t => t.id))">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>新建分组并移入…
+              </button>
+            </div>
+          </div>
+          <button v-if="menuAnyGroupedTarget()" type="button" role="menuitem" @click="ungroupMenuTargets()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5H5v14h4M14 8l-4 4 4 4M10 12h10"/></svg>移出分组
+          </button>
+          <div class="bp-overview-menu-divider" role="separator"></div>
+        </template>
         <button type="button" role="menuitem" :disabled="Boolean(mutatingId)" @click="toggleSelectedPin">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m8 4 8 0-1 6 3 3v2H6v-2l3-3Z"/><path d="M12 15v5"/></svg>
           {{ menuAllPinned() ? '取消置顶' : '置顶对话' }}
@@ -4229,6 +4714,46 @@ watch(transcriptRef, (element, previous) => {
         </button>
       </template>
     </div>
+
+    <div ref="groupMenuEl" popover="manual" class="bp-cmenu bp-chat-menu bp-proj-grp-menu" role="menu" aria-label="分组操作" @keydown="onGroupMenuKeydown">
+      <button type="button" role="menuitem" @click="groupMenuAction('new-chat')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>在此分组新建对话
+      </button>
+      <button type="button" role="menuitem" @click="groupMenuAction('rename')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 20h4l10-10-4-4L4 16Z"/><path d="m13.5 6.5 4 4"/></svg>重命名分组…
+      </button>
+      <button type="button" role="menuitem" @click="groupMenuAction('emoji')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="8.5"/><path d="M8.3 13.6c.9 1.3 2.1 2 3.7 2s2.8-.7 3.7-2"/><circle cx="9" cy="9.8" r=".9" fill="currentColor" stroke="none"/><circle cx="15" cy="9.8" r=".9" fill="currentColor" stroke="none"/></svg>{{ projGroups.find(g => g.id === groupMenuState.groupId)?.emoji ? '更换图标 Emoji…' : '设置图标 Emoji…' }}
+      </button>
+      <button type="button" role="menuitem" @click="groupMenuAction('pin')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m8 4 8 0-1 6 3 3v2H6v-2l3-3Z"/><path d="M12 15v5"/></svg>{{ projGroups.find(g => g.id === groupMenuState.groupId)?.pinned ? '取消置顶分组' : '置顶分组' }}
+      </button>
+      <div class="bp-overview-menu-divider" role="separator"></div>
+      <button type="button" role="menuitem" @click="groupMenuAction('dissolve')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h7"/><path d="m17 15 4 4m0-4-4 4"/></svg>解散分组
+      </button>
+    </div>
+
+    <ChatEmojiPicker v-if="groupEmojiPicker.open" :x="groupEmojiPicker.x" :y="groupEmojiPicker.y" :current="groupEmojiPicker.emoji" @pick="pickGroupEmoji" @remove="removeGroupEmoji" @close="closeGroupEmojiPicker" />
+
+    <dialog ref="groupDialogEl" class="bm-modal bp-dialog bp-chat-rename bp-grp-dialog" aria-labelledby="grp-dialog-title" @click.self="closeGroupDialog">
+      <form @submit.prevent="submitGroupDialog">
+        <header class="bm-modal-header"><h2 id="grp-dialog-title">{{ groupDialog.title || (groupDialog.mode === 'rename' ? '重命名分组' : '新建分组') }}</h2></header>
+        <div class="bm-modal-body">
+          <label>分组名称
+            <input ref="groupNameInput" v-model="groupDialog.name" class="bm-form-control" maxlength="80" required placeholder="给分组命名">
+          </label>
+        </div>
+        <footer class="bm-modal-footer">
+          <button type="button" class="bm-btn bm-btn-ghost" @click="closeGroupDialog">取消</button>
+          <button type="submit" class="bm-btn bm-btn-primary" :disabled="!String(groupDialog.name || '').trim()">保存</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <Teleport to="body">
+      <div v-if="projDragCursor.show" class="bp-grp-drag-hint" :style="{ left: `${projDragCursor.x}px`, top: `${projDragCursor.y}px` }" aria-hidden="true">{{ projDragCursor.text }}</div>
+    </Teleport>
 
     <div v-if="headMenu.visible" class="bp-overview-menu bp-chat-head-menu bp-cmenu" :style="{ left: `${headMenu.x}px`, top: `${headMenu.y}px` }" role="menu" @click.stop @contextmenu.prevent>
       <button v-if="!CHAT_OPENCODE_ONLY && chatMode === 'kimi'" type="button" class="bp-overview-menu-item" role="menuitem" @click="openKimiWeb">
@@ -6206,4 +6731,52 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
 .bp-dialog[aria-labelledby="chat-delete-title"] .bm-modal-body { padding: 8px 24px 20px; }
 .bp-dialog[aria-labelledby="chat-delete-title"] .bp-chat-fork-hint { margin: 0; color: var(--bm-text-secondary, #4b5563); font: 400 14px/1.6 var(--bm-font-ui); word-break: break-word; }
 .bp-dialog[aria-labelledby="chat-delete-title"] .bm-btn { font: 500 13px/1 var(--bm-font-ui); }
+
+/* 项目 AI 自定义分组（仅 !globalMode 渲染；不覆盖 .bp-chat-card 内部样式） */
+.bp-proj-sep { position: relative; transition: background .14s ease, color .14s ease, box-shadow .14s ease; }
+.bp-proj-sep-add { position: absolute; right: 0; top: 50%; transform: translateY(-50%); display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--ink-5); opacity: 0; transition: opacity .14s ease, background .14s ease, color .14s ease; }
+.bp-proj-sep:hover .bp-proj-sep-add, .bp-proj-sep-add:focus-visible { opacity: 1; }
+.bp-proj-sep-add:hover { background: var(--surface-2); color: var(--ink); }
+.bp-proj-sep-add svg { width: 13px; height: 13px; }
+.bp-proj-sep.is-grp-drop-ungroup, .bp-proj-sep.is-grp-drop-header { justify-content: center; padding: 5px 10px; background: color-mix(in srgb, var(--bm-primary) 11%, transparent); color: var(--bm-primary); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--bm-primary) 32%, transparent); font-weight: 600; }
+.bp-proj-sep.is-grp-drop-ungroup::before, .bp-proj-sep.is-grp-drop-ungroup::after, .bp-proj-sep.is-grp-drop-header::before, .bp-proj-sep.is-grp-drop-header::after { display: none; }
+
+.bp-proj-grp-row { display: flex; align-items: center; gap: 5px; width: 100%; min-height: 36px; margin-bottom: 2px; padding: 4px 8px; border: 0; border-radius: 8px; background: transparent; color: var(--ink-2); font-size: 13.5px; text-align: left; cursor: pointer; user-select: none; position: relative; transition: background 150ms ease, box-shadow 150ms ease; }
+.bp-proj-grp-row:hover { background: #fafafa; }
+.bp-proj-grp-row:focus-visible { outline: 2px solid color-mix(in srgb, var(--bm-primary) 45%, transparent); outline-offset: -2px; }
+.bp-proj-grp-caret { width: 12px; height: 12px; flex: none; color: var(--ink-5); transform: rotate(90deg); transition: transform 160ms ease; }
+.bp-proj-grp-caret.collapsed { transform: rotate(0deg); }
+.bp-proj-grp-ico { width: 16px; height: 16px; flex: none; color: var(--ink-4); }
+.bp-proj-grp-emoji { width: 17px; height: 17px; flex: none; object-fit: contain; pointer-events: none; -webkit-user-drag: none; }
+.bp-proj-grp-emoji-char { width: 16px; flex: none; font-size: 14px; line-height: 1; text-align: center; }
+.bp-proj-grp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 600; line-height: 1.35; color: var(--ink-2); }
+.bp-proj-grp-pin { width: 12px; height: 12px; flex: none; display: inline-flex; color: var(--ink-5); }
+.bp-proj-grp-pin svg { width: 12px; height: 12px; }
+.bp-proj-grp-count { flex: none; color: var(--ink-5); font: 11px var(--font-mono); }
+.bp-proj-grp-row.is-grp-drop { background: color-mix(in srgb, var(--bm-primary) 11%, #fff); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--bm-primary) 40%, transparent); }
+.bp-proj-grp-row.is-grp-drop .bp-proj-grp-name { color: var(--bm-primary); }
+.bp-proj-grp-row.is-grp-ins-before::before, .bp-proj-grp-row.is-grp-ins-after::after { content: ''; position: absolute; left: 8px; right: 8px; height: 2px; border-radius: 2px; background: var(--bm-primary); pointer-events: none; z-index: 2; }
+.bp-proj-grp-row.is-grp-ins-before::before { top: -2px; }
+.bp-proj-grp-row.is-grp-ins-after::after { bottom: -2px; }
+
+.bp-chat-list .bp-chat-group.is-proj-grp-child { padding-left: 20px; }
+.bp-chat-row.is-proj-dragging { opacity: .38; }
+.bp-chat-row.is-grp-merge { background: color-mix(in srgb, var(--bm-primary) 11%, #fff); box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--bm-primary) 40%, transparent); }
+.bp-chat-row.is-grp-ins-before::before, .bp-chat-row.is-grp-ins-after::after { content: ''; position: absolute; left: 10px; right: 10px; height: 2px; border-radius: 2px; background: var(--bm-primary); pointer-events: none; z-index: 2; }
+.bp-chat-row.is-grp-ins-before::before { top: -2px; }
+.bp-chat-row.is-grp-ins-after::after { bottom: -2px; }
+
+.bp-chat .bp-cmenu .bp-move-grp-sub > button { justify-content: flex-start; }
+.bp-chat .bp-cmenu .bp-move-grp-sub > .submenu { width: 212px; max-height: min(320px, calc(100vh - 60px)); overflow-y: auto; left: calc(100% + 2px); top: -5px; }
+.bp-chat .bp-cmenu .bp-move-grp-sub.is-flip-left > .submenu { left: auto; right: calc(100% + 2px); }
+.bp-grp-sub-emoji { width: 16px; height: 16px; flex: none; object-fit: contain; font-size: 13px; line-height: 16px; text-align: center; }
+.bp-chat .bp-cmenu .submenu .bp-grp-sub-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-chat .bp-cmenu .submenu .bp-grp-sub-check { margin-left: auto; color: var(--bm-primary); }
+.bp-grp-sub-empty { margin: 4px 8px; color: var(--ink-5); font-size: 11.5px; }
+
+.bp-grp-drag-hint { position: fixed; z-index: 10000; pointer-events: none; display: inline-flex; align-items: center; max-width: 300px; height: 26px; padding: 0 11px; border-radius: 999px; background: rgba(24, 24, 23, .88); color: #fff; font-size: 11.5px; font-weight: 500; white-space: nowrap; box-shadow: 0 6px 20px rgba(0, 0, 0, .18); overflow: hidden; text-overflow: ellipsis; }
+
+@media (prefers-reduced-motion: reduce) {
+  .bp-proj-grp-caret, .bp-proj-grp-row, .bp-proj-sep { transition: none !important; }
+}
 </style>

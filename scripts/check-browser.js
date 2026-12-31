@@ -90,6 +90,30 @@ async function modelCheck() {
   } finally {
     db.db.close()
   }
+  const { hasBlockingModal, createModalGuard, MODAL_NATIVE_SELECTOR } = await import('../src/utils/modal-guard.mjs')
+  assert.ok(MODAL_NATIVE_SELECTOR.includes('dialog[open]') && MODAL_NATIVE_SELECTOR.includes('aria-modal'))
+  const fakeDoc = items => ({
+    documentElement: {},
+    defaultView: { getComputedStyle: el => ({ visibility: el.hiddenVisibility ? 'hidden' : 'visible' }) },
+    querySelectorAll: () => items
+  })
+  assert.equal(hasBlockingModal(fakeDoc([{ getClientRects: () => [1] }])), true, '可见模态元素触发原生视图让位')
+  assert.equal(hasBlockingModal(fakeDoc([{ getClientRects: () => [] }])), false, 'v-show 隐藏（无 rect）的 aria-modal 节点不触发')
+  assert.equal(hasBlockingModal(fakeDoc([{ getClientRects: () => [1], hiddenVisibility: true }])), false, 'visibility:hidden 的节点不触发')
+  assert.equal(hasBlockingModal({ documentElement: null }), false)
+  let guardCalls = []
+  const timedGuard = createModalGuard({ doc: fakeDoc([]), onChange: v => guardCalls.push(v), restoreDelay: 30 })
+  timedGuard.evaluate()
+  assert.deepEqual(guardCalls, [], '初始无模态不重复发 false')
+
+  const fsMod = require('node:fs')
+  const pathMod = require('node:path')
+  const wbSrc = fsMod.readFileSync(pathMod.join(__dirname, '..', 'src', 'views', 'WorkbenchView.vue'), 'utf8')
+  assert.ok(wbSrc.includes('modalBlocksNative.value || settingsOpen.value'), '工作台 BrowserPane 的 paused 纳入全局弹窗状态')
+  const latexSrc = fsMod.readFileSync(pathMod.join(__dirname, '..', 'src', 'views', 'LatexView.vue'), 'utf8')
+  assert.ok(latexSrc.includes('if (modalBlocksNative.value || !active') && latexSrc.includes('modalBlocksNative.value]'), 'LatexView 的 shouldShowNative 与 watch 纳入全局弹窗状态')
+  const mainSrc = fsMod.readFileSync(pathMod.join(__dirname, '..', 'src', 'main.js'), 'utf8')
+  assert.ok(mainSrc.includes('startNativeViewModalGuard()'), '入口启动全局弹窗守卫')
   console.log('browser model check passed')
 }
 
@@ -275,6 +299,97 @@ async function chromiumCheck() {
     } finally {
       dialog.showSaveDialogSync = originalSaveDialog
     }
+
+    // 全局弹窗守卫 + 工作台网页原生 WebContentsView 遮挡避让（复刻 BrowserPane paused 行为）。
+    await service.show({ ...shown, key: 'web:first', url: `${origin}/check`, bounds: { x: 450, y: 50, width: 440, height: 620 } })
+    const record = [...service.views.values()].find(item => item.contents === page)
+    assert.ok(record, '找回当前工作台网页 record')
+    const childList = () => Array.from(window.contentView.children || [])
+    assert.ok(childList().includes(record.view), '网页原生视图已挂载到窗口右侧')
+    await page.executeJavaScript('window.__bpPageMarker = 1; true')
+
+    const guardSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'utils', 'modal-guard.mjs'), 'utf8').replace(/^export\s+/gm, '')
+    await window.webContents.executeJavaScript(`(() => {
+      const factory = new Function(${JSON.stringify(guardSrc)} + '\\nreturn { createModalGuard };')
+      const { createModalGuard } = factory()
+      window.__guardEvents = []
+      window.__guard = createModalGuard({ doc: document, restoreDelay: 160, onChange: v => window.__guardEvents.push({ v, t: Date.now() }) })
+      window.__guard.start()
+      return true
+    })()`)
+    const waitGuardValue = async expected => {
+      const deadline = Date.now() + 3000
+      while (Date.now() < deadline) {
+        const last = await window.webContents.executeJavaScript('window.__guardEvents.length ? window.__guardEvents[window.__guardEvents.length - 1].v : null')
+        if (last === expected) return
+        await new Promise(resolve => setTimeout(resolve, 20))
+      }
+      throw new Error(`等待弹窗守卫状态 ${expected} 超时`)
+    }
+    const pauseLikeBrowserPane = async paused => {
+      if (paused) service.hide({ projectId: 1, key: 'web:first' })
+      else await service.show({ ...shown, key: 'web:first', url: `${origin}/check`, bounds: { x: 450, y: 50, width: 440, height: 620 } })
+    }
+
+    // 1) 打开「编辑文献」<dialog>：守卫立即变 true，BrowserPane 隐藏原生视图但不销毁网页。
+    await window.webContents.executeJavaScript(`(() => {
+      const d = document.createElement('dialog')
+      d.id = 'litEdit'
+      d.className = 'bm-modal bp-dialog bp-lit-editor'
+      d.innerHTML = '<form><h2>编辑文献</h2><input value="test"></form>'
+      document.body.appendChild(d)
+      d.showModal()
+      return true
+    })()`)
+    await waitGuardValue(true)
+    await pauseLikeBrowserPane(true)
+    assert.equal(childList().includes(record.view), false, '弹窗打开时网页原生视图必须从窗口摘除（不再盖住弹窗）')
+    assert.equal(page.isDestroyed(), false, '隐藏原生视图不能销毁网页进程')
+
+    // 2) 弹窗开着期间窗口 resize：守卫保持 true，原生视图不会复活。
+    window.setSize(930, 710)
+    window.setSize(900, 700)
+    await new Promise(resolve => setTimeout(resolve, 200))
+    await pauseLikeBrowserPane(true)
+    assert.equal(childList().includes(record.view), false)
+    const eventsAfterResize = await window.webContents.executeJavaScript('window.__guardEvents.map(e => e.v)')
+    assert.deepEqual(eventsAfterResize, [true], '弹窗持续打开期间不应抖动恢复')
+
+    // 3) 关 A 弹窗同一拍立刻开自定义 aria-modal 弹窗（如「存入到项目」）：160ms 去抖内不得闪回 false。
+    await window.webContents.executeJavaScript(`(() => {
+      document.getElementById('litEdit').close()
+      document.getElementById('litEdit').remove()
+      const m = document.createElement('div')
+      m.id = 'customModal'
+      m.setAttribute('role', 'dialog')
+      m.setAttribute('aria-modal', 'true')
+      m.innerHTML = '<h3>存入到项目</h3>'
+      document.body.appendChild(m)
+      return true
+    })()`)
+    await new Promise(resolve => setTimeout(resolve, 320))
+    const eventsAfterSwitch = await window.webContents.executeJavaScript('window.__guardEvents.map(e => e.v)')
+    assert.deepEqual(eventsAfterSwitch, [true], '连续切换弹窗之间原生网页不能闪一下')
+
+    // 4) v-show / display:none 切换的 aria-modal 元素按可见性判断；移除后恢复网页且不重新加载。
+    await window.webContents.executeJavaScript(`document.getElementById('customModal').style.display = 'none'; true`)
+    await waitGuardValue(false)
+    await pauseLikeBrowserPane(false)
+    assert.ok(childList().includes(record.view), '弹窗关闭后原生网页视图挂回窗口')
+    assert.equal([...service.views.values()].find(item => item.contents === page) === record, true)
+    assert.equal(await page.executeJavaScript('window.__bpPageMarker'), 1, '恢复显示时网页不能重新加载')
+
+    await window.webContents.executeJavaScript(`document.getElementById('customModal').style.display = 'block'; true`)
+    await waitGuardValue(true)
+    await pauseLikeBrowserPane(true)
+    assert.equal(childList().includes(record.view), false, '重新可见的 aria-modal 弹窗再次触发避让')
+
+    await window.webContents.executeJavaScript(`document.getElementById('customModal').remove(); true`)
+    await waitGuardValue(false)
+    await pauseLikeBrowserPane(false)
+    assert.ok(childList().includes(record.view), '最终关闭所有弹窗后网页视图恢复显示')
+    assert.equal(await page.executeJavaScript('window.__bpPageMarker'), 1)
+    await window.webContents.executeJavaScript('window.__guard.stop(); true')
 
     const stale = page
     service.close({ projectId: 1, key: 'web:first' })

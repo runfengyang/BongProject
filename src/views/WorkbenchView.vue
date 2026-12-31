@@ -13,6 +13,7 @@ import { normalizeWebUrl } from '../utils/web-tab.mjs'
 import { QUOTE_CHAT_EVENT, buildQuoteMessage } from '../utils/quote-to-chat.mjs'
 import { createFloatingTabDrag } from '../utils/tab-drag.mjs'
 import { requestAssetFocus } from '../utils/asset-focus.mjs'
+import { modalBlocksNative } from '../utils/native-webview.mjs'
 import { assetTypeLabel, parentAssetPath } from '../utils/asset-browser.mjs'
 import { filterAssetRows, parseAssetQuery, sortRows as sortPickerRows } from '../../electron/shared/asset-query.mjs'
 import { fileGlyph } from '../utils/file-glyph.mjs'
@@ -159,7 +160,7 @@ const bookmarks = computed(() => state.value.bookmarks)
 const activeFile = computed(() => files.value.find(file => file.key === state.value.active) || null)
 const activeBookmarked = computed(() => Boolean(activeFile.value && bookmarks.value.some(file => file.key === activeFile.value.key)))
 const addressDropVisible = computed(() => addressDropOpen.value && Boolean(activeFile.value) && ['blank', 'web'].includes(activeFile.value.type) && addressSuggestions.value.length > 0)
-const browserPaused = computed(() => settingsOpen.value || themeMenuOpen.value || addressMenu.value.visible || addressDropVisible.value || bookmarksOpen.value || moreOpen.value || savePopover.value.open)
+const browserPaused = computed(() => modalBlocksNative.value || settingsOpen.value || themeMenuOpen.value || addressMenu.value.visible || addressDropVisible.value || bookmarksOpen.value || moreOpen.value || savePopover.value.open)
 const activeWebState = computed(() => activeFile.value?.type === 'web' ? (webStates.value[activeFile.value.key] || {}) : null)
 const activePdfFile = computed(() => {
   const file = activeFile.value

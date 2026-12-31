@@ -15,6 +15,16 @@ export function rotateRect(rect, rotation, boxWidth, boxHeight) {
   return { x, y, w, h }
 }
 
+export function rotatePoint(point, rotation, boxWidth, boxHeight) {
+  const r = normalizeRotation(rotation)
+  const x = Number(point?.x) || 0
+  const y = Number(point?.y) || 0
+  if (r === 90) return { x: boxHeight - y, y: x }
+  if (r === 180) return { x: boxWidth - x, y: boxHeight - y }
+  if (r === 270) return { x: y, y: boxWidth - x }
+  return { x, y }
+}
+
 export function layerRotationTransform(rotation) {
   const r = normalizeRotation(rotation)
   if (r === 90) return 'rotate(90deg) translateY(-100%)'

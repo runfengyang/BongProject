@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import LatexOverleafDialog from '../components/latex/LatexOverleafDialog.vue'
 import LatexFolderPicker from '../components/latex/LatexFolderPicker.vue'
 import { useThemeStore } from '../stores/theme-store'
+import { modalBlocksNative } from '../utils/native-webview.mjs'
 
 const props = defineProps({
   projectId: { type: Number, required: true },
@@ -118,7 +119,7 @@ function boundsFor() {
 }
 
 function shouldShowNative() {
-  if (!active || !props.visible || overleafOpen.value || !(props.file || props.sourceRoot)) return false
+  if (modalBlocksNative.value || !active || !props.visible || overleafOpen.value || !(props.file || props.sourceRoot)) return false
   const el = host.value
   if (!el || !el.isConnected) return false
   const rect = el.getBoundingClientRect()
@@ -305,7 +306,7 @@ watch(() => props.editorOnly, value => {
   api?.setLayout?.(value ? 'editor' : 'split').catch(() => {})
 })
 
-watch(() => [props.visible, props.file, props.sourceRoot, props.projectId], () => {
+watch(() => [props.visible, props.file, props.sourceRoot, props.projectId, modalBlocksNative.value], () => {
   if (!props.visible) { api?.hide?.({ projectId: props.projectId }).catch(() => {}); return }
   schedule()
 }, { immediate: true })

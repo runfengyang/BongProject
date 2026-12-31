@@ -664,6 +664,127 @@ const database = new DatabaseService(dbPath)
   assert.deepEqual(b1, { dir: extDir, isolated: false }, '显式绑定外部文件夹时不套用子目录')
   const b2 = allocateHubSessionDir(hubRoot, { cwd: extDir, boundFolder: '' })
   assert.equal(b2.isolated, false, '非 workspace 根目录的自定义 cwd 保持不变')
+  const { isUnboundHubCwd } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'utils', 'hub-workspace.mjs')).href)
+  assert.equal(isUnboundHubCwd(hubRoot, hubRoot), true, '默认 workspace 根目录是未绑定任务')
+  assert.equal(isUnboundHubCwd(a1.dir, hubRoot), true, '内部隔离子目录 chats/<id> 归「任务」而不是「项目」')
+  assert.equal(isUnboundHubCwd(a1.dir + '/', hubRoot), true, '尾斜杠不影响未绑定判断')
+  assert.equal(isUnboundHubCwd('/private/tmp/x/hub-ai/workspace/chats/20261231-135256-pohu', ''), true, 'hubWorkspaceDir 未加载完成时也能识别 chats 子目录')
+  assert.equal(isUnboundHubCwd(extDir, hubRoot), false, '用户显式绑定的外部文件夹仍归「项目」分组')
+  assert.ok(chatViewSrc.includes('const isUnbound = isUnboundHubCwd(cwd, hubWorkspaceDir.value)'), 'hub 侧栏分组使用 isUnboundHubCwd 判定任务/项目')
+
+  const cg = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'utils', 'chat-groups.mjs')).href)
+  const rows = [
+    { id: 'p1', is_pinned: 1, updated_at: 90, children: [] },
+    { id: 'a1', is_pinned: 0, updated_at: 80, children: [{ id: 'a1c' }] },
+    { id: 'a2', is_pinned: 0, updated_at: 70, children: [] },
+    { id: 'b1', is_pinned: 0, updated_at: 60, children: [] }
+  ]
+  const pinnedRows = [rows[0]]
+  const restRows = rows.slice(1)
+  // 零分组时与历史平铺（含 pinSep）完全一致
+  const flatGrouped = [...pinnedRows, ...restRows]
+  const zeroEntries = cg.buildProjectSidebarEntries({ grouped: flatGrouped, groups: [] })
+  assert.deepEqual(zeroEntries.map(e => e.key), ['g:p1', 'g:a1', 'g:a2', 'g:b1'])
+  assert.equal(zeroEntries[1].pinSep, true, '零分组保留原「其他对话」pinSep')
+  assert.equal(zeroEntries.some(e => e.kind !== 'group'), false)
+
+  // 按 projectId 隔离持久化
+  const memStore = new Map()
+  const fakeStorage = { getItem: k => memStore.get(k) ?? null, setItem: (k, v) => memStore.set(k, v) }
+  let gs = []
+  const c1 = cg.createGroup(gs, { name: ' 实证核对 ', memberIds: ['a1', 'a2'] })
+  gs = c1.groups
+  const gidA = c1.group.id
+  assert.equal(c1.group.name, '实证核对')
+  assert.deepEqual(c1.group.members, ['a1', 'a2'])
+  cg.saveProjectGroups(fakeStorage, 11, gs)
+  cg.saveProjectGroups(fakeStorage, 22, cg.createGroup([], { name: '别的项目' }).groups)
+  assert.equal(cg.loadProjectGroups(fakeStorage, 11)[0].name, '实证核对')
+  assert.equal(cg.loadProjectGroups(fakeStorage, 22)[0].name, '别的项目')
+  assert.equal(cg.loadProjectGroups(fakeStorage, 0).length, 0, 'projectId<=0 不读写（主页 AI 不走此模块）')
+
+  // 归档：从 grouped 中滤掉 a1/a2 后，分组头仍然常驻且 members 保留
+  const groupsAfterArchive = cg.buildProjectSidebarEntries({ grouped: [rows[0], rows[3]], groups: gs, isRunning: r => r.id === 'b1' })
+  const cgHeader = groupsAfterArchive.find(e => e.kind === 'custom-group')
+  assert.ok(cgHeader && cgHeader.gid === gidA && cgHeader.count === 2 && cgHeader.visibleCount === 0, '组内全部归档时分组头保持显示且计数保留')
+
+  // 跨组拖动：b1 直接拖到组 ga1 内 a2 后面（插到 a1/a2 之后的位置由顺序断言）
+  gs = cg.moveToGroup(gs, ['b1'], gidA)
+  assert.deepEqual(gs.find(g => g.id === gidA).members, ['a1', 'a2', 'b1'])
+  gs = cg.insertSessionsNearInGroup(gs, ['b1'], gidA, 'a1', false)
+  assert.deepEqual(gs.find(g => g.id === gidA).members, ['a1', 'b1', 'a2'])
+  const gs2 = cg.createGroup(gs, { name: '第二组', memberIds: ['x1'] }).groups
+  const gidB = gs2[gs2.length - 1].id
+  // 跨组把 b1 移到 gidB 的 x1 前面
+  const cross = cg.insertSessionsNearInGroup(gs2, ['b1'], gidB, 'x1', true)
+  assert.deepEqual(cross.find(g => g.id === gidB).members, ['b1', 'x1'])
+  assert.deepEqual(cross.find(g => g.id === gidA).members, ['a1', 'a2'], '跨组移动后原组移除该成员')
+
+  // 解散分组后对话回未分组且不被删除
+  const afterDissolve = cg.dissolveGroup(cross, cross[0].id)
+  assert.equal(afterDissolve.groups.some(g => g.id === cross[0].id), false)
+  const entriesAfterDissolve = cg.buildProjectSidebarEntries({ grouped: rows.map(r => ({ ...r })), groups: afterDissolve.groups })
+  assert.ok(entriesAfterDissolve.some(e => e.kind === 'group' && e.group.id === 'p1' && !e.inProjGroup), '解散分组后对话回到未分组平铺')
+
+  // 重排分组顺序
+  const reordered = cg.reorderGroup(cross, gidB, gidA, true)
+  assert.deepEqual(reordered.map(g => g.id), [gidB, gidA])
+
+  // entries 中组内成员 order 跟随 g.members 而不是 updated_at，且子对话仍挂原 item.children
+  const entriesG = cg.buildProjectSidebarEntries({ grouped: rows, groups: cross, isRunning: item => item.id === 'a2' })
+  const gaBlockIdx = entriesG.findIndex(e => e.kind === 'custom-group' && e.gid === gidA)
+  const gaMemberIds = []
+  for (let i = gaBlockIdx + 1; i < entriesG.length && entriesG[i].kind !== 'custom-group' && entriesG[i].kind !== 'proj-sep'; i += 1) gaMemberIds.push(entriesG[i].group.id)
+  assert.deepEqual(gaMemberIds, ['a1', 'a2'], '组内顺序跟随 g.members 顺序')
+  const a1Entry = entriesG.find(e => e.kind === 'group' && e.group.id === 'a1')
+  assert.equal(a1Entry.group.children[0].id, 'a1c', '子对话对象原样保留在 entry.group.children 上')
+  assert.equal(a1Entry.depth, 0, '不改 entry.depth 以免触发 is-hub-child 字号覆盖')
+  assert.equal(entriesG.find(e => e.kind === 'custom-group' && e.gid === gidA).running, true, '组内有运行中对话时分组头 running 为 true')
+
+  // 搜索态退回平铺
+  const searchEntries = cg.buildProjectSidebarEntries({ grouped: flatGrouped, groups: cross, queryActive: true })
+  assert.equal(searchEntries.some(e => e.kind === 'custom-group' || e.kind === 'proj-sep'), false)
+
+  // 「已完成」tab（hideEmptyGroups: true）：组内成员全部恢复进行中后，分组不在已完成残留
+  const doneWithOne = cg.buildProjectSidebarEntries({ grouped: [rows[3]], groups: cross, hideEmptyGroups: true })
+  assert.ok(doneWithOne.some(e => e.kind === 'custom-group' && e.gid === gidB), '已完成 tab 只显示有归档成员的组 gidB')
+  assert.equal(doneWithOne.some(e => e.kind === 'custom-group' && e.gid === gidA), false, '已完成 tab 不显示无归档成员的 gidA')
+  assert.ok(doneWithOne.some(e => e.kind === 'group' && e.inProjGroup === true), '已完成 tab 分组内展示归档成员行（支持组内拖拽排序与跨组拖出）')
+  assert.equal(doneWithOne.find(e => e.kind === 'proj-sep').canAdd, false, '已完成 tab 分组标题不显示建空组的 + 按钮')
+  const doneEmpty = cg.buildProjectSidebarEntries({ grouped: [rows[3]], groups: cross.map(g => ({ ...g, members: [] })), hideEmptyGroups: true })
+  assert.equal(doneEmpty.some(e => e.kind === 'proj-sep' || e.kind === 'custom-group'), false, '已完成没有任何已分组对话时不显示「分组」分组和空分组')
+  assert.deepEqual(doneEmpty.map(e => e.key), ['g:b1'], '已完成无分组项时按原平铺只显示传入的 archived 行')
+
+  assert.ok(chatViewSrc.includes("entry.kind === 'custom-group'"), 'AiChatView 模板渲染 custom-group 分组行')
+  assert.ok(!chatViewSrc.includes('bp-chat-menu-trigger" data-menu-sid'), '项目 AI 会话行不新增原型里的三点按钮')
+
+  // 组外（未分组）手动排序：零分组与有分组时都生效，置顶仍排最前
+  const ordRows = [
+    { id: 'pin1', is_pinned: 1, updated_at: 100, children: [] },
+    { id: 'u1', is_pinned: 0, updated_at: 90, children: [] },
+    { id: 'u2', is_pinned: 0, updated_at: 80, children: [] },
+    { id: 'u3', is_pinned: 0, updated_at: 70, children: [] }
+  ]
+  assert.deepEqual(cg.buildProjectSidebarEntries({ grouped: ordRows, groups: [], ungroupedOrder: {} }).map(e => e.group.id), ['pin1', 'u1', 'u2', 'u3'])
+  // 把 u3 拖到 u1 前面
+  const o1 = cg.placeInUngrouped({}, ['u1', 'u2', 'u3'], ['u3'], { anchorId: 'u1', before: true })
+  assert.deepEqual(cg.buildProjectSidebarEntries({ grouped: ordRows, groups: [], ungroupedOrder: o1 }).map(e => e.group.id), ['pin1', 'u3', 'u1', 'u2'])
+  // 再把 u1 放到 u2 后面
+  const o2 = cg.placeInUngrouped(o1, ['u3', 'u1', 'u2'], ['u1'], { anchorId: 'u2', before: false })
+  assert.deepEqual(cg.buildProjectSidebarEntries({ grouped: ordRows, groups: [], ungroupedOrder: o2 }).map(e => e.group.id), ['pin1', 'u3', 'u2', 'u1'])
+  // atStart 多条按传入顺序排在最前
+  const o3 = cg.placeInUngrouped(o2, ['u3', 'u2', 'u1'], ['u1', 'u2'], { atStart: true })
+  assert.deepEqual(cg.buildProjectSidebarEntries({ grouped: ordRows, groups: [], ungroupedOrder: o3 }).map(e => e.group.id), ['pin1', 'u1', 'u2', 'u3'])
+  // 有分组时组内手动顺序跟随 g.members，组外跟随 ungroupedOrder
+  const gOne = cg.createGroup([], { name: 'G', memberIds: ['u1', 'u2'] }).groups
+  const gMixed = cg.buildProjectSidebarEntries({ grouped: ordRows, groups: gOne, ungroupedOrder: o1 })
+  assert.deepEqual(gMixed.filter(e => e.kind === 'group').map(e => e.group.id), ['pin1', 'u1', 'u2', 'u3'], '组内 g.members 顺序 + 组外置顶/未分组顺序同时正确')
+  cg.saveUngroupedOrder(fakeStorage, 11, o2)
+  assert.deepEqual(cg.loadUngroupedOrder(fakeStorage, 11), o2)
+  assert.deepEqual(cg.loadUngroupedOrder(fakeStorage, 99), {})
+
+  const mrg = cg.mergeIntoNewGroup([], 'u2', ['u1', 'u3'], '重叠组')
+  assert.deepEqual(mrg.group.members, ['u2', 'u1', 'u3'])
   console.log('chat check passed')
 })().catch(failure => {
   console.error(failure)

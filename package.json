@@ -63,6 +63,7 @@
     "build:paper-watch": "cd paper-watch/server && cargo build --release && mkdir -p ../../vendor/paper-watch && cp target/release/rrwatch-server ../../vendor/paper-watch/rrwatch-server",
     "check:paper-watch": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-paper-watch.js",
     "check:quote-chat": "node scripts/check-quote-chat.mjs",
+    "check:pdf-ink": "node scripts/check-pdf-ink.mjs",
     "check:tab-drag": "node scripts/check-tab-drag.mjs",
     "check:emoji": "node scripts/check-wechat-emoji.mjs",
     "check:bongmaster-events": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-bongmaster-events.js",
