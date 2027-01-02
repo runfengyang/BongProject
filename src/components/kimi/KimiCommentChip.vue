@@ -74,7 +74,7 @@ onBeforeUnmount(hide)
   >
     <template v-if="inline">
       <span class="bp-comment-inline-icon" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4v7a4 4 0 0 0 4 4h9"/><path d="m15 11 4 4-4 4"/></svg>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/><path d="M14 14a2 2 0 0 0 2-2V8h-2"/><path d="M8 14a2 2 0 0 0 2-2V8H8"/></svg>
       </span>
       <span class="bp-comment-inline-quote">{{ quoteLine }}</span>
       <span v-if="commentLine" class="bp-comment-inline-comment">{{ commentLine }}</span>
@@ -123,13 +123,13 @@ onBeforeUnmount(hide)
 .bp-comment-tip-label { margin: 0 0 3px; color: rgb(255 255 255 / .58); font: 500 11px/1.4 var(--bm-font-ui); }
 .bp-comment-tip-quote { margin: 0; color: #f5f5f4; font: 400 13px/1.6 var(--bm-font-ui); white-space: pre-wrap; overflow-wrap: anywhere; }
 .bp-comment-tip-divider { height: 1px; margin: 8px 0; background: rgb(255 255 255 / .14); }
-.bp-comment-chip.bp-comment-inline { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; min-width: 0; padding: 0; border-radius: 6px; background: transparent; color: #0a5ad0; font: 400 14px/1.55 var(--bm-font-body, var(--bm-font-ui, 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif)); vertical-align: baseline; white-space: nowrap; }
+.bp-comment-chip.bp-comment-inline { display: inline-flex; align-items: center; gap: 2px; max-width: 100%; min-width: 0; padding: 0; border-radius: 6px; background: transparent; color: #2759c9; font: 400 14px/1.55 var(--bm-font-body, var(--bm-font-ui, 'Inter', -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif)); vertical-align: baseline; white-space: nowrap; }
 .bp-comment-chip.bp-comment-inline:hover, .bp-comment-chip.bp-comment-inline:focus-visible { background: transparent; }
 .bp-comment-inline-icon { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: none; align-self: center; }
 .bp-comment-inline-icon svg { width: 12px; height: 12px; }
-.bp-comment-inline-quote { flex: 0 1 auto; min-width: 0; max-width: 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bp-comment-inline-comment { flex: 0 1 auto; min-width: 0; max-width: 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: color-mix(in srgb, #0a5ad0 72%, var(--ink-4, #6f6e68)); font-weight: 400; }
-.bp-comment-inline-comment::before { content: '❘'; margin: 0 2px; color: color-mix(in srgb, #0a5ad0 45%, transparent); }
+.bp-comment-inline-quote { flex: 0 1 auto; min-width: 0; max-width: 10em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-comment-inline-comment { flex: 0 1 auto; min-width: 0; max-width: 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #385cad; font-weight: 400; }
+.bp-comment-inline-comment::before { content: '|'; margin: 0 3px; color: #9eb4e7; font-weight: 400; }
 .bp-comment-chip.bp-comment-inline .bp-comment-chip-remove { flex: none; margin-left: 2px; color: inherit; opacity: 0; transition: opacity 120ms ease, background 120ms ease; }
 .bp-comment-chip.bp-comment-inline:hover .bp-comment-chip-remove, .bp-comment-chip.bp-comment-inline:focus-within .bp-comment-chip-remove, .bp-comment-chip.bp-comment-inline:focus-visible .bp-comment-chip-remove { opacity: .6; }
 .bp-comment-chip.bp-comment-inline .bp-comment-chip-remove:hover { background: color-mix(in srgb, #0a5ad0 12%, transparent); opacity: 1; }

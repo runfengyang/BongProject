@@ -157,8 +157,33 @@ const localFileLink = {
 
 const chatMarked = new Marked({ gfm: true, breaks: true })
 chatMarked.use({ extensions: [parenKatex, dollarDisplay, dollarKatex, localFileLink, lenientStrong] })
+const CODESPAN_FILE_RE = new RegExp(`^(?:~\\/|\\.\\.?\\/|\\/)[^\\n\\0]*\\.(?:${FILE_EXTENSIONS})$`, 'i')
+function escapeCodeText(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
 chatMarked.use({
   renderer: {
+    link(token) {
+      const raw = String(token?.href || '').trim()
+      if (/^file:\/\//i.test(raw)) {
+        let filePath = raw.replace(/^file:\/\//i, '')
+        try { filePath = decodeURIComponent(new URL(raw).pathname) } catch { /* keep stripped path */ }
+        if (filePath) {
+          const label = this.parser.parseInline(token.tokens)
+          return `<a href="#" class="bp-chat-file-link" draggable="true" data-chat-file="${encodeURIComponent(filePath)}">${label}</a>`
+        }
+      }
+      return false
+    },
+    codespan(token) {
+      const text = String(token?.text ?? '')
+      const trimmed = text.trim()
+      if (CODESPAN_FILE_RE.test(trimmed)) {
+        return `<a href="#" class="bp-chat-file-link bp-chat-file-code" draggable="true" data-chat-file="${encodeURIComponent(trimmed)}"><code>${escapeCodeText(text)}</code></a>`
+      }
+      return false
+    },
     code({ text, lang }) {
       const requested = String(lang || '').trim().split(/\s+/)[0].toLowerCase()
       const language = requested && hljs.getLanguage(requested) ? requested : 'plaintext'

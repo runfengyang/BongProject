@@ -253,6 +253,8 @@ async function main() {
         `Input:3:${cwdDir}/./frames/a.tex`,
         `Input:4:${cwdDir}/./../shared/macros.tex`,
         `Input:5:${cwdDir}/build/第一章-导论.aux`,
+        `Input:6:${outDir}/第一章-导论.bbl`,
+        `Input:7:${outDir}/第一章-导论.ttt`,
         'Output:pdf',
         'Content:',
         '{1',
@@ -279,6 +281,10 @@ async function main() {
       assert.ok(gotSyn.includes('Input:2:第一章-导论.tex\n'), 'main Input is cwd-relative name')
       assert.ok(gotSyn.includes('Input:3:frames/a.tex\n'), 'subfile Input is cwd-relative name')
       assert.ok(gotSyn.includes('Input:4:shared/macros.tex\n'), 'parent-relative Input is project-root-relative without ..')
+      assert.ok(gotSyn.includes('Input:5:第一章-导论.tex\n'), 'outDir .aux Input mapped to main source name instead of outDir absolute path')
+      assert.ok(gotSyn.includes('Input:6:第一章-导论.tex\n'), 'outDir .bbl Input mapped to main source name for PDF inverse lookup')
+      assert.ok(gotSyn.includes('Input:7:第一章-导论.tex\n'), 'outDir .ttt Input mapped to main source name for PDF inverse lookup')
+      assert.ok(!gotSyn.includes('Input:6:/'), 'outDir absolute path removed from Input lines')
       const gotAux = readAux(subRoot, subMainRel, previewKey16)
       assert.ok(gotAux.includes('frame1'), 'readAux finds aux under src/<subdir>/build by previewKey')
 
@@ -300,6 +306,11 @@ async function main() {
       assert.ok(subCompiled.pdf, 'PDF is returned even when status is not ready')
       assert.ok(subCompiled.synctex, 'synctex is passed to TeXCraft whenever a PDF was produced, not only status==ready')
       assert.ok(subCompiled.aux.includes('frame1'), 'aux is returned for subfolder beamer build')
+      const { pickInitialMain } = require('../electron/services/texcraft-service')
+      const fakeData = [{ path: 'v202606.tex' }, { path: 'v20261003.tex' }]
+      assert.equal(pickInitialMain({ requestedRootTex: 'v202606.tex', lastBuiltMain: 'v20261003.tex', existingDoc: 'v202606.tex', data: fakeData }), 'v202606.tex', 'explicit route file beats lastBuild main')
+      assert.equal(pickInitialMain({ requestedRootTex: '', lastBuiltMain: 'v20261003.tex', existingDoc: 'v202606.tex', data: fakeData }), 'v20261003.tex', 'folder reopen prefers lastBuild main over Papilot existingDoc')
+      assert.equal(pickInitialMain({ requestedRootTex: '', lastBuiltMain: 'deleted.tex', existingDoc: 'v202606.tex', data: fakeData }), 'v202606.tex', 'stale lastBuild main missing from files falls back to existingDoc')
     }
 
     // 8c. 真实本机 latexmk：外部 outDir 编译、aux/synctex/bibcite 回传、源目录零中间文件、零 .git，PDF 写回主稿旁。
@@ -321,6 +332,9 @@ async function main() {
         assert.equal(rawBuild.status, 'ready', 'real latexmk compile ready: ' + String(rawBuild.log || '').slice(-600))
         assert.ok(Buffer.from(rawBuild.pdf, 'base64').toString('latin1').startsWith('%PDF'), 'real PDF returned as base64')
         assert.ok(rawBuild.synctex && Buffer.from(rawBuild.synctex, 'base64').toString('utf8').includes('SyncTeX'), 'uncompressed synctex base64 returned')
+        const rawSynText = Buffer.from(rawBuild.synctex, 'base64').toString('utf8')
+        assert.ok(/^Input:\d+:main\.tex$/m.test(rawSynText), 'local synctex main Input is cwd-relative main.tex')
+        assert.ok(!rawSynText.includes(externalOut), 'local synctex Input lines never expose external outDir absolute paths (.bbl etc. mapped to main source)')
         assert.ok(rawBuild.aux.includes('sec:intro'), 'aux contains resolved label after latexmk passes')
         assert.ok(rawBuild.aux.includes('knuth84') || rawBuild.aux.includes('\\bibcite'), 'aux contains bibliography citation')
         assert.deepEqual(fs.readdirSync(latexDir).sort(), ['comment-font.tex', 'font-paper.tex', 'main.tex', 'refs.bib'], 'source dir has no .aux/.log/.git/.bbl build junk')

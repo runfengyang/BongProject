@@ -833,7 +833,7 @@ function setupHandlers() {
   receive('project:save', input => database.saveProject(input))
   receive('project:explore', (projectId, action, reason) => database.exploreProject(projectId, action, reason))
   receive('project:focus', (projectId, focused) => database.setProjectFocus(projectId, focused))
-  receive('asset:getWorkspace', projectId => database.getWorkspace(projectId))
+  receive('asset:getWorkspace', projectId => Number(projectId) === 0 ? { project: null, sources: [] } : database.getWorkspace(projectId))
   receive('asset:getTree', projectId => database.getTree(projectId))
   receive('asset:getDirectory', async (projectId, sourceId, path, options) => {
     const opts = options || {}
@@ -857,6 +857,7 @@ function setupHandlers() {
   receive('asset:search', (projectId, query, options) => {
     const opts = options || {}
     const term = String(query || '')
+    if (Number(projectId) === 0) return { rows: [], total: 0 }
     const parsed = assetQuery.parseAssetQuery(term)
     if (parsed.empty) return { rows: [], total: 0 }
     const payload = { ...opts, frecency: assetFrecency?.snapshot() }
@@ -1522,10 +1523,17 @@ function setupHandlers() {
   receive('workbench:watch', (target, kind) => workbenchWatch.subscribe(mainWindow.webContents, target, kind))
   receive('workbench:unwatch', id => workbenchWatch.unsubscribe(id))
   receive('workbench:write', async (projectId, ref, data) => {
-    if (!ref || !['asset', 'literature'].includes(ref.type)) throw new Error('无效的文件引用')
-    const file = ref.type === 'asset'
-      ? await assetService.resolveAsset(projectId, ref.assetId)
-      : await literatureService.resolveAttachment(projectId, ref.itemId)
+    if (!ref || !['asset', 'literature', 'local'].includes(ref.type)) throw new Error('无效的文件引用')
+    let file
+    if (ref.type === 'local') {
+      const target = String(ref.path || '')
+      if (!target || !path.isAbsolute(target)) throw new Error('无效的文件路径')
+      file = { path: path.resolve(target) }
+    } else {
+      file = ref.type === 'asset'
+        ? await assetService.resolveAsset(projectId, ref.assetId)
+        : await literatureService.resolveAttachment(projectId, ref.itemId, ref.attachmentId)
+    }
     if (path.extname(file.path).toLowerCase() !== '.docx' && path.extname(file.path).toLowerCase() !== '.xlsx' && path.extname(file.path).toLowerCase() !== '.pptx') throw new Error('只支持保存 .docx、.xlsx 或 .pptx 文件')
     const buffer = Buffer.from(String(data || ''), 'base64')
     if (!buffer.length) throw new Error('文档内容为空')
@@ -2021,6 +2029,28 @@ function setupHandlers() {
     } catch {
       return chatService.listSessions(pid, query)
     }
+  })
+  receive('chat:search', async (projectId, query, options = {}) => {
+    const pid = ensureChatProjectScope(projectId)
+    const needle = String(query || '').trim()
+    if (!needle) return []
+    const limit = Math.max(1, Math.min(200, Number(options?.limit) || 80))
+    if (chatSearch) {
+      try {
+        const result = await chatSearch.request({ projectId: pid, query: needle, withSnippets: true, limit })
+        if (result && !result.canceled) {
+          const snippets = result.snippets || {}
+          return chatService.listSessionsWithContentIds(pid, needle, result.sessionIds || [])
+            .filter(row => row.agent_kind !== 'sub')
+            .slice(0, limit)
+            .map(row => ({ ...row, snippetSegments: snippets[row.id] || [] }))
+        }
+      } catch { /* fall back to synchronous title search */ }
+    }
+    return chatService.listSessions(pid, needle)
+      .filter(row => row.agent_kind !== 'sub')
+      .slice(0, limit)
+      .map(row => ({ ...row, snippetSegments: [] }))
   })
   receive('chat:session', (projectId, sessionId, options) => {
     const pid = ensureChatProjectScope(projectId)

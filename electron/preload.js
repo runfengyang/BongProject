@@ -565,6 +565,7 @@ const electronAPI = {
     return () => ipcRenderer.removeListener('chat:index', listener)
   },
   listChats: (projectId, query) => ipcRenderer.invoke('chat:sessions', projectId, query),
+  searchChats: (projectId, query, options) => ipcRenderer.invoke('chat:search', projectId, query, options || {}),
   getChat: (projectId, sessionId, options) => ipcRenderer.invoke('chat:session', projectId, sessionId, options || {}),
   getChatBefore: (projectId, sessionId, beforeSeq, limit) => ipcRenderer.invoke('chat:sessionBefore', projectId, sessionId, beforeSeq, limit),
   chatTokenUsage: projectId => ipcRenderer.invoke('chat:tokenUsage', projectId),

@@ -13,6 +13,8 @@ import './styles/context-menu.css'
 import './styles/paper-watch.css'
 import '@fortawesome/fontawesome-free/css/all.min.css'
 import './hub/styles/scope-tokens.css'
+import './styles/hub-button-spacing.css'
+import './styles/project-button-spacing.css'
 import { startNativeViewModalGuard } from './utils/native-webview.mjs'
 
 const i18n = createI18n({

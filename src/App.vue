@@ -388,6 +388,14 @@ let unsubscribeDeepLink = null
 let unsubscribeTrayProject = null
 let unsubscribeTrayNewChat = null
 async function openBrowserRequest({ projectId, url, scope }) {
+  if ((Number(projectId) || 0) <= 0) {
+    const handled = window.dispatchEvent(new CustomEvent('bp:hub-open-web', { detail: { url }, cancelable: true })) === false
+    if (handled) return
+    try { await workbench.openWeb(0, url, '', 'main') } catch { /* fall back to external below */ }
+    try { localStorage.setItem('bong:hub-ai-workbench-open', '1') } catch { /* ignore */ }
+    if (route.name !== 'HubAi') router.push({ name: 'HubAi' }).catch(() => {})
+    return
+  }
   const paneScope = scope === 'clone' ? 'clone' : 'main'
   try {
     const result = await workbench.openWeb(projectId, url, '', paneScope)
@@ -650,7 +658,7 @@ onUnmounted(() => {
   </div>
   <main v-if="desktop" id="main" class="bp-main" :class="{ 'bp-main-with-hub-rail': showGlobalHubRail }">
     <GlobalHubRail v-show="showGlobalHubRail" />
-    <div class="bp-main-outlet" :class="{ 'is-rail-layout': showGlobalHubRail }">
+    <div class="bp-main-outlet" :class="{ 'is-rail-layout': showGlobalHubRail, 'bp-hub-tab-scope': showGlobalHubRail }">
       <RouterView v-slot="{ Component, route }">
         <KeepAlive :max="30">
           <component :is="Component" :key="isPaperWatch ? 'paper-watch' : route.name === 'Project' ? `project:${route.params.id}` : String(route.name || route.path)" />

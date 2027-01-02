@@ -57,7 +57,7 @@ onMounted(load)
     <div class="pw-toolbar">
       <span class="pw-toolbar-meta">最近 {{ runs.length }} 次运行 · 上游 {{ upstreamShort }}</span>
       <span class="pw-spacer" />
-      <button type="button" class="pw-text-btn" @click="load"><Icon name="refresh" />刷新</button>
+      <button type="button" class="pw-text-btn" @click="load"><Icon name="refresh" /><span>刷新</span></button>
     </div>
 
     <div v-if="error" class="pw-notice error" style="margin: 16px 16px 0">{{ error }}</div>

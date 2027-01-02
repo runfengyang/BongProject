@@ -565,7 +565,7 @@ onUnmounted(() => {
         :disabled="syncing"
         @click="startSync"
       >
-        <Icon name="refresh" />同步顶刊库
+        <Icon name="refresh" /><span>同步顶刊库</span>
       </button>
     </div>
 
@@ -738,7 +738,7 @@ onUnmounted(() => {
                 title="存入项目文献库"
                 @click.stop="openSave(row)"
               >
-                <Icon name="library" />存入项目
+                <Icon name="library" /><span>存入项目</span>
               </button>
             </div>
             <div class="pw-res-sub">
@@ -794,10 +794,10 @@ onUnmounted(() => {
         <p class="pw-d-authors">{{ detail.paper.authors.join('; ') || '—' }}</p>
         <div class="pw-d-actions">
           <button type="button" class="pw-btn primary" @click="openSave(detail.paper, detail)">
-            <Icon name="library" />存入项目文献库
+            <Icon name="library" /><span>存入项目文献库</span>
           </button>
           <button type="button" class="pw-btn pw-follow-btn" :class="{ 'is-followed': detailFollowed }" :title="detailFollowed ? '取消关注' : '加入关注文献'" :disabled="Boolean(followingId)" @click="toggleFollowDetail">
-            <Icon :name="detailFollowed ? 'check' : 'lit-star'" />{{ detailFollowed ? '已关注' : '关注文献' }}
+            <Icon :name="detailFollowed ? 'check' : 'lit-star'" /><span>{{ detailFollowed ? '已关注' : '关注文献' }}</span>
           </button>
           <button
             v-if="detail.paper.doi"
@@ -805,13 +805,13 @@ onUnmounted(() => {
             class="pw-btn"
             @click="openLink(`https://doi.org/${detail.paper.doi}`)"
           >
-            DOI <Icon name="external" />
+            <span>DOI</span> <Icon name="external" />
           </button>
           <button v-if="detail.url" type="button" class="pw-btn" @click="openLink(detail.url)">
-            phds.io <Icon name="external" />
+            <span>phds.io</span> <Icon name="external" />
           </button>
           <button v-if="detail.bibtex_url" type="button" class="pw-btn" @click="openLink(detail.bibtex_url)">
-            BibTeX <Icon name="external" />
+            <span>BibTeX</span> <Icon name="external" />
           </button>
         </div>
         <div class="pw-d-sec">
@@ -845,7 +845,7 @@ onUnmounted(() => {
               class="pw-text-btn"
               @click="openLink(detail.rr.evidence_url)"
             >
-              证据页 <Icon name="external" />
+              <span>证据页</span> <Icon name="external" />
             </button>
           </div>
         </div>

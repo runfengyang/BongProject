@@ -1117,7 +1117,7 @@ onBeforeUnmount(() => {
       <button type="button" class="wb-pdf-btn" :class="{ active: searchOpen }" title="在 PDF 中搜索（⌘F）" aria-label="在 PDF 中搜索" :disabled="!pdf" @click="toggleSearch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg></button>
       <button type="button" class="wb-pdf-btn" :class="{ active: thumbsOpen }" title="页面缩略图" aria-label="页面缩略图" :disabled="!pdf" @click="toggleThumbs"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3.5" y="3.5" width="7" height="7" rx="1"/><rect x="13.5" y="3.5" width="7" height="7" rx="1"/><rect x="3.5" y="13.5" width="7" height="7" rx="1"/><rect x="13.5" y="13.5" width="7" height="7" rx="1"/></svg></button>
       <span class="wb-pdf-tool-divider"></span>
-      <button type="button" class="ink-toggle" :disabled="!pdf" title="标注（画笔）" @click="enterInkMode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>标注</button>
+      <button type="button" class="ink-toggle" :disabled="!pdf" title="标注（画笔）" @click="enterInkMode"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg><span>标注</span></button>
     </div>
     <div v-if="searchOpen" class="wb-pdf-search">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg>

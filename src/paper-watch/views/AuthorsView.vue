@@ -317,7 +317,7 @@ onUnmounted(() => {
       <template v-if="tab === 'mine'">
         <button type="button" class="pw-btn sm" @click="importCsv">导入 CSV</button>
         <button type="button" class="pw-btn sm primary" @click="startAdd">
-          <Icon name="plus" />添加作者
+          <Icon name="plus" /><span>添加作者</span>
         </button>
       </template>
       <template v-else>
@@ -360,7 +360,7 @@ onUnmounted(() => {
               </td>
               <td>
                 <button v-if="author.homepage_url" type="button" class="pw-text-btn" @click="openHomepage(author.homepage_url)">
-                  主页 <Icon name="external" />
+                  <span>主页</span> <Icon name="external" />
                 </button>
                 <span v-else class="pw-mut">—</span>
               </td>
@@ -417,7 +417,7 @@ onUnmounted(() => {
               </td>
               <td>
                 <button v-if="author.homepage_url" type="button" class="pw-text-btn" @click="openHomepage(author.homepage_url)">
-                  主页 <Icon name="external" />
+                  <span>主页</span> <Icon name="external" />
                 </button>
                 <span v-else class="pw-mut">—</span>
               </td>

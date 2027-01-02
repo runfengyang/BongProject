@@ -249,7 +249,7 @@ class BrowserService {
   id(projectId, key) {
     const id = Number(projectId)
     const value = String(key || '')
-    if (!Number.isSafeInteger(id) || id <= 0 || !value.startsWith('web:') || value.length > 4500) throw new Error('无效的网页标签')
+    if (!Number.isSafeInteger(id) || id < 0 || !value.startsWith('web:') || value.length > 4500) throw new Error('无效的网页标签')
     return `${id}:${value}`
   }
 

@@ -379,7 +379,7 @@ onMounted(async () => {
           </template>
         </div>
         <button type="button" class="pw-btn sm" :disabled="aiSyncing" @click="refreshAi">
-          <Icon name="refresh" />重新同步
+          <Icon name="refresh" /><span>重新同步</span>
         </button>
       </div>
       <div class="pw-form-row">

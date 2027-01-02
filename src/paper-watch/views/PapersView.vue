@@ -478,7 +478,7 @@ onUnmounted(() => {
         </div>
       </div>
       <button type="button" class="pw-btn sm primary" title="添加本地论文" @click="startAdd">
-        <Icon name="plus" />添加论文
+        <Icon name="plus" /><span>添加论文</span>
       </button>
     </div>
 
@@ -553,19 +553,19 @@ onUnmounted(() => {
         </p>
         <div class="pw-d-actions">
           <button type="button" class="pw-btn primary" @click="openSaveFromDetail">
-            <Icon name="library" />存入项目文献库
+            <Icon name="library" /><span>存入项目文献库</span>
           </button>
           <button type="button" class="pw-btn pw-follow-btn" :class="{ 'is-followed': detailFollowed }" :title="detailFollowed ? '取消关注' : '加入关注文献'" :disabled="Boolean(followingRowId)" @click="quickFollowDetail">
-            <Icon :name="detailFollowed ? 'check' : 'lit-star'" />{{ detailFollowed ? '已关注' : '关注文献' }}
+            <Icon :name="detailFollowed ? 'check' : 'lit-star'" /><span>{{ detailFollowed ? '已关注' : '关注文献' }}</span>
           </button>
           <button v-if="detail.paper.evidence_url" type="button" class="pw-btn" @click="openLink(detail.paper.evidence_url)">
-            证据页 <Icon name="external" />
+            <span>证据页</span> <Icon name="external" />
           </button>
           <button v-if="detail.paper.paper_url" type="button" class="pw-btn" @click="openLink(detail.paper.paper_url)">
-            论文 <Icon name="external" />
+            <span>论文</span> <Icon name="external" />
           </button>
           <button v-if="detail.paper.ssrn_url" type="button" class="pw-btn" @click="openLink(detail.paper.ssrn_url)">
-            SSRN <Icon name="external" />
+            <span>SSRN</span> <Icon name="external" />
           </button>
         </div>
         <div class="pw-d-sec">

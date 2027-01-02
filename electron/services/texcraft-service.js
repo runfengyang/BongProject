@@ -189,7 +189,16 @@ function safeInside(root, relative) {
 }
 
 function realPathOfPath(target) {
-  try { return fs.realpathSync(String(target || '')) } catch { return path.resolve(String(target || '')) }
+  const abs = path.resolve(String(target || ''))
+  const tail = []
+  let cur = abs
+  for (;;) {
+    try { return path.join(fs.realpathSync(cur), ...tail) } catch { /* climb to nearest existing ancestor */ }
+    const parent = path.dirname(cur)
+    if (parent === cur) return abs
+    tail.unshift(path.basename(cur))
+    cur = parent
+  }
 }
 
 function resolveRealTarget(target) {
@@ -391,6 +400,38 @@ function isCleanRelativePath(rel) {
   return Boolean(rel && rel !== '.' && rel !== '..' && !rel.startsWith('/') && !rel.startsWith('../') && !rel.includes('/../'))
 }
 
+// Input 路径改成相对 TeX 工作目录（主文档目录）的干净相对路径，与 TeXCraft retex-synctex 的 document_name /
+// Sync::source(main_dir 前缀) / Sync::locate(strip main_dir) 约定一致。
+// 编译在外部 outDir 进行时会从 outDir 读回 .bbl/.fff/.ttt 等生成物，它们的绝对路径不在 srcRoot 下；若原样保留，
+// TeXCraft Sync::source 的 ProjectPath::new 会拒绝绝对路径导致参考文献/清单区域反向定位报「未知该位置对应的源代码行」。
+// 因此 outDir 内的读入文件统一映射到主文档源码名；系统 TeX 树的 .sty/.cls 不在 outDir 也不在 srcRoot，保持原绝对路径不动。
+function rewriteSynctexInputs(text, { mainCwd, srcRoot, outDir, jobName }) {
+  const toPosix = s => s.replace(/\\/g, '/')
+  const cwdReal = realPathOfPath(mainCwd)
+  const srcReal = realPathOfPath(srcRoot)
+  const outReal = outDir ? realPathOfPath(outDir) : ''
+  const mainName = `${jobName}.tex`
+  const mainMapped = isCleanRelativePath(mainName) ? mainName : ''
+  return String(text || '').split('\n').map(line => {
+    if (!line.startsWith('Input:')) return line
+    const sep = line.indexOf(':', 6)
+    if (sep < 0) return line
+    const tag = line.slice(6, sep)
+    const raw = line.slice(sep + 1).trim()
+    if (!raw) return line
+    const abs = realPathOfPath(path.resolve(cwdReal, raw))
+    const relOut = outReal ? path.relative(outReal, abs) : ''
+    if (relOut && relOut !== '..' && !relOut.startsWith(`..${path.sep}`) && !path.isAbsolute(relOut) && mainMapped) {
+      return `Input:${tag}:${toPosix(mainMapped)}`
+    }
+    const relSrc = path.relative(srcReal, abs)
+    if (!isCleanRelativePath(relSrc)) return line
+    const relCwd = path.relative(cwdReal, abs)
+    const mapped = isCleanRelativePath(relCwd) ? relCwd : relSrc
+    return `Input:${tag}:${toPosix(mapped)}`
+  }).join('\n')
+}
+
 function readSynctex(root, main, key = '') {
   try {
     const found = locateBuildOutput(root, main, key)
@@ -404,25 +445,8 @@ function readSynctex(root, main, key = '') {
     const file = candidates.find(f => fs.existsSync(f))
     if (!file) return ''
     let bytes = fs.readFileSync(file)
-    if (bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = require('node:zlib').gunzipSync(bytes)
-    const toPosix = s => s.replace(/\\/g, '/')
-    // Input 路径统一改成「相对 TeX 工作目录（主文档目录）的干净相对路径」，与 TeXCraft retex-synctex 的
-    // document_name / Sync::source(main_dir 前缀) / Sync::locate(strip main_dir) 约定一致；主文档目录之外的
-    // 文件（../shared/...）用项目根相对路径，避免出现 ProjectPath 拒绝的 `..` 段。
-    const text = bytes.toString('utf8').split('\n').map(line => {
-      if (!line.startsWith('Input:')) return line
-      const sep = line.indexOf(':', 6)
-      if (sep < 0) return line
-      const tag = line.slice(6, sep)
-      const raw = line.slice(sep + 1).trim()
-      if (!raw) return line
-      const abs = path.resolve(found.mainCwd, raw)
-      const relSrc = path.relative(found.srcRoot, abs)
-      if (!isCleanRelativePath(relSrc)) return line
-      const relCwd = path.relative(found.mainCwd, abs)
-      const mapped = isCleanRelativePath(relCwd) ? relCwd : relSrc
-      return `Input:${tag}:${toPosix(mapped)}`
-    }).join('\n')
+    if (bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = zlib.gunzipSync(bytes)
+    const text = rewriteSynctexInputs(bytes.toString('utf8'), { mainCwd: found.mainCwd, srcRoot: found.srcRoot, outDir: found.outDir, jobName: found.job })
     return Buffer.from(text, 'utf8').toString('base64')
   } catch { return '' }
 }
@@ -512,23 +536,17 @@ function synctexFromOutDir(outDir, jobName, mainCwd, srcRoot) {
     if (!file) return ''
     let bytes = fs.readFileSync(file)
     if (bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = zlib.gunzipSync(bytes)
-    const toPosix = s => s.replace(/\\/g, '/')
-    const text = bytes.toString('utf8').split('\n').map(line => {
-      if (!line.startsWith('Input:')) return line
-      const sep = line.indexOf(':', 6)
-      if (sep < 0) return line
-      const tag = line.slice(6, sep)
-      const raw = line.slice(sep + 1).trim()
-      if (!raw) return line
-      const abs = path.resolve(mainCwd, raw)
-      const relSrc = path.relative(srcRoot, abs)
-      if (!isCleanRelativePath(relSrc)) return line
-      const relCwd = path.relative(mainCwd, abs)
-      const mapped = isCleanRelativePath(relCwd) ? relCwd : relSrc
-      return `Input:${tag}:${toPosix(mapped)}`
-    }).join('\n')
+    const text = rewriteSynctexInputs(bytes.toString('utf8'), { mainCwd, srcRoot, outDir, jobName })
     return Buffer.from(text, 'utf8').toString('base64')
   } catch { return '' }
+}
+
+function pickInitialMain({ requestedRootTex = '', lastBuiltMain = '', existingDoc = '', data = [] }) {
+  const has = rel => Boolean(rel && data.some(item => item.path === rel))
+  if (requestedRootTex) return requestedRootTex
+  if (has(lastBuiltMain)) return lastBuiltMain
+  if (has(existingDoc)) return existingDoc
+  return ''
 }
 
 function auxFromOutDir(outDir, jobName) {
@@ -998,7 +1016,8 @@ class TexcraftService {
         }
       } catch { papilotId = '' }
     }
-    const main = requestedRootTex || (existingDoc && data.some(item => item.path === existingDoc) ? existingDoc : '') || detectMain(root, data)
+    const lastBuiltMain = String(this.lastBuilds.get(root)?.main || '')
+    const main = pickInitialMain({ requestedRootTex, lastBuiltMain, existingDoc, data }) || detectMain(root, data)
     if (validProjectRel(main) && !data.some(item => item.path === main)) {
       const mainAbs = safeInside(root, main)
       try {
@@ -3523,4 +3542,4 @@ class TexcraftService {
   }
 }
 
-module.exports = { TexcraftService, resolveWebRoot, walkProject, detectMain, safeInside, normalizeBounds, readSynctex, readAux, findTexBinary, detectTexEngine, runLatexmkBuild }
+module.exports = { TexcraftService, resolveWebRoot, walkProject, detectMain, safeInside, normalizeBounds, readSynctex, readAux, findTexBinary, detectTexEngine, runLatexmkBuild, rewriteSynctexInputs, pickInitialMain }

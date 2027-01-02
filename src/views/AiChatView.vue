@@ -28,6 +28,8 @@ import KimiInteractionCards from '../components/kimi/KimiInteractionCards.vue'
 import KimiWorkingIndicator from '../components/kimi/KimiWorkingIndicator.vue'
 import KimiStatusText from '../components/kimi/KimiStatusText.vue'
 import KimiSideChat from '../components/kimi/KimiSideChat.vue'
+import WorkbenchView from './WorkbenchView.vue'
+import ChatSearchDialog from '../components/kimi/ChatSearchDialog.vue'
 import KimiCommentChip from '../components/kimi/KimiCommentChip.vue'
 import PluginGlyph from '../components/kimi/PluginGlyph.vue'
 import { pluginGlyphKind } from '../utils/plugin-glyph.mjs'
@@ -43,7 +45,7 @@ import {
   PROJ_GROUPS_STORAGE_KEY, loadProjectGroups, saveProjectGroups,
   moveToGroup, createGroup, renameGroup, setGroupEmoji, setGroupPinned, toggleGroupCollapsed,
   dissolveGroup, insertSessionsNearInGroup, reorderGroup, buildProjectSidebarEntries, mergeIntoNewGroup,
-  loadUngroupedOrder, saveUngroupedOrder, placeInUngrouped
+  loadUngroupedOrder, saveUngroupedOrder, placeInUngrouped, groupedDragDropIntent
 } from '../utils/chat-groups.mjs'
 import CodexImportDialog from '../components/kimi/CodexImportDialog.vue'
 import 'katex/dist/katex.min.css'
@@ -116,8 +118,7 @@ const codexImportOpen = ref(false)
 const kimiSettingsTab = ref('account')
 const query = ref('')
 const tokenRefreshKey = ref(0)
-const searchOpen = ref(false)
-const searchInput = ref(null)
+const searchDialogOpen = ref(false)
 const CHAT_MODE_KEY = 'bong:chat:mode'
 function readChatMode(projectId) {
   if (CHAT_OPENCODE_ONLY) return 'opencode'
@@ -1038,6 +1039,7 @@ const pendingNewInGroupId = ref('')
 const projDragKind = ref('') // '' | 'session' | 'group'
 const projDragIds = ref([])
 const projDragGid = ref('')
+const projDragSourceGid = ref('') // 非空表示拖动起点在某分组内：对话行只做插入排序（可跨组/移出），不重叠合并新组
 const projDropIntent = ref(null)
 const projDragCursor = ref({ show: false, x: 0, y: 0, text: '' })
 let projHoverExpandTimer = null
@@ -1291,13 +1293,14 @@ watch(() => props.projectId, id => {
   if (groupDialogEl.value?.open) groupDialogEl.value.close()
 })
 
-// ── 拖拽（支持跨组移动、合并建组、组内插入排序、分组调序、移出分组） ──
+// ── 拖拽（未分组：跨组移入、重叠合并建组、组外调序；组内发起：排序/跨组移入/拖出分组但不重叠合并新组；分组头：分组调序） ──
 const PROJ_DRAG_MIME = 'application/x-bongproject-chat-group'
 
 function clearProjDragState() {
   projDragKind.value = ''
   projDragIds.value = []
   projDragGid.value = ''
+  projDragSourceGid.value = ''
   projDropIntent.value = null
   projDragCursor.value = { show: false, x: 0, y: 0, text: '' }
   projHoverExpandGid = ''
@@ -1313,10 +1316,13 @@ function setProjDropIntent(next) {
 
 function onProjRowDragStart(session, event) {
   if (props.globalMode) { event.preventDefault(); return }
-  const ids = selectedIds.value.length > 1 && selectedIds.value.includes(session.id) ? [...selectedIds.value] : [session.id]
+  const rawIds = selectedIds.value.length > 1 && selectedIds.value.includes(session.id) ? [...selectedIds.value] : [session.id]
+  const srcGroup = groupOfSession(session.id)
+  const ids = srcGroup ? srcGroup.members.filter(id => rawIds.includes(id)) : rawIds
   projDragKind.value = 'session'
   projDragIds.value = ids
   projDragGid.value = ''
+  projDragSourceGid.value = srcGroup ? srcGroup.id : ''
   closeSessionMenu(false)
   try {
     event.dataTransfer.effectAllowed = 'move'
@@ -1330,6 +1336,7 @@ function onProjGroupDragStart(gid, event) {
   projDragKind.value = 'group'
   projDragGid.value = gid
   projDragIds.value = []
+  projDragSourceGid.value = ''
   closeGroupMenu(false)
   try {
     event.dataTransfer.effectAllowed = 'move'
@@ -1351,6 +1358,28 @@ function computeProjDropIntent(event, target, clientY) {
     return null
   }
   if (projDragKind.value !== 'session') return null
+
+  if (projDragSourceGid.value) {
+    const ungroupSepEl = target?.closest?.('[data-ungroup-target]')
+    if (ungroupSepEl && listEl.contains(ungroupSepEl)) {
+      return groupedDragDropIntent(projGroups.value, { sourceGroupId: projDragSourceGid.value, draggedIds: projDragIds.value, targetKind: 'ungroup-sep' })
+    }
+    const grpHeaderEl = target?.closest?.('.bp-proj-grp-row[data-gid]')
+    if (grpHeaderEl && listEl.contains(grpHeaderEl)) {
+      return groupedDragDropIntent(projGroups.value, { sourceGroupId: projDragSourceGid.value, draggedIds: projDragIds.value, targetKind: 'group-header', targetId: grpHeaderEl.dataset.gid })
+    }
+    const sRow = target?.closest?.('.bp-chat-row')
+    if (sRow && listEl.contains(sRow) && !sRow.classList.contains('is-sub')) {
+      const r = sRow.getBoundingClientRect()
+      const ratio = r.height > 0 ? (clientY - r.top) / r.height : 0.5
+      return groupedDragDropIntent(projGroups.value, { sourceGroupId: projDragSourceGid.value, draggedIds: projDragIds.value, targetKind: 'row', targetId: sRow.dataset.sid || '', ratio })
+    }
+    const customSepEl = target?.closest?.('[data-proj-sep="custom-groups"]')
+    if (customSepEl && listEl.contains(customSepEl)) {
+      return groupedDragDropIntent(projGroups.value, { sourceGroupId: projDragSourceGid.value, draggedIds: projDragIds.value, targetKind: 'custom-sep' })
+    }
+    return null
+  }
 
   const ungroupSep = target?.closest?.('[data-ungroup-target]')
   if (ungroupSep && listEl.contains(ungroupSep)) return { type: 'ungroup', text: '移出分组' }
@@ -1388,11 +1417,16 @@ function computeProjDropIntent(event, target, clientY) {
 
 function onProjListDragOver(event) {
   if (props.globalMode || !projDragKind.value) return
-  event.preventDefault()
-  try { event.dataTransfer.dropEffect = 'move' } catch { /* ignore */ }
   const target = event.target
   const intent = computeProjDropIntent(event, target, event.clientY)
   setProjDropIntent(intent)
+  if (!intent) {
+    projDragCursor.value = { show: false, x: 0, y: 0, text: '' }
+    try { event.dataTransfer.dropEffect = 'none' } catch { /* ignore */ }
+    return
+  }
+  event.preventDefault()
+  try { event.dataTransfer.dropEffect = 'move' } catch { /* ignore */ }
   if (intent?.type === 'to-group' && intent.gid && projGroups.value.find(g => g.id === intent.gid)?.collapsed) {
     if (projHoverExpandGid !== intent.gid) {
       projHoverExpandGid = intent.gid
@@ -2289,6 +2323,18 @@ function scopedFileProjectId() {
   return props.globalMode ? (Number(selected.value?.project_id) || 0) : props.projectId
 }
 async function openDeliveredFile(href) {
+  if (props.globalMode) {
+    try {
+      const file = selected.value ? await api.resolveChatFile(0, selected.value.id, href) : null
+      const fallback = file ? '' : await resolveFileTarget(href)
+      const localRef = toHubLocalRef(file, fallback)
+      if (!localRef) throw new Error('找不到该文件')
+      await openHubLocalFile(localRef)
+    } catch (failure) {
+      notice.value = errorMessage(failure)
+    }
+    return
+  }
   if (!selected.value) return
   try {
     const pid = scopedFileProjectId()
@@ -2307,6 +2353,22 @@ async function openDeliveredFile(href) {
 }
 async function openFileChange(path) {
   if (!path) return
+  if (props.globalMode) {
+    try {
+      let localRef = null
+      if (selected.value) {
+        try { localRef = toHubLocalRef(await api.resolveChatFile(0, selected.value.id, path)) } catch { localRef = null }
+      }
+      if (!localRef) {
+        const base = selected.value?.cwd || kimi.draft.cwd || ''
+        const abs = String(path).startsWith('/') ? String(path) : (base ? `${base.replace(/\/+$/, '')}/${path}` : '')
+        if (abs) localRef = { type: 'local', path: abs }
+      }
+      if (!localRef) throw new Error('找不到该文件')
+      await openHubLocalFile(localRef)
+    } catch (failure) { notice.value = errorMessage(failure) }
+    return
+  }
   let file = null
   const pid = scopedFileProjectId()
   try {
@@ -2333,6 +2395,10 @@ async function openFileInSplitWorkbench() {
   const value = fileMenu.value.path || ''
   closeFileMenu()
   if (!value) return
+  if (props.globalMode) {
+    await openDeliveredFile(value)
+    return
+  }
   try {
     const base = selected.value?.cwd || kimi.draft.cwd || ''
     let file = null
@@ -2376,6 +2442,13 @@ async function continueAfterError() {
 }
 async function openWebPage(href, key = '') {
   try {
+    if (props.globalMode) {
+      openHubWorkbenchPanel()
+      const result = await workbench.openWeb(0, href, key)
+      if (result === 'limit') { notice.value = '工作台最多同时打开 24 个标签，请先关闭一个'; return }
+      if (result === 'invalid') { notice.value = '这个网址不能在工作台打开'; return }
+      return
+    }
     const pid = scopedFileProjectId()
     if (props.globalMode && pid <= 0 && api.hub?.openExternal) {
       await api.hub.openExternal(href)
@@ -2813,6 +2886,12 @@ function onDocumentPointerDown(event) {
 }
 function onDocumentKeydown(event) {
   if (!viewActive.value) return
+  if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && String(event.key || '').toLowerCase() === 'k') {
+    if (searchDialogOpen.value) return
+    event.preventDefault()
+    openSearch()
+    return
+  }
   if (event.key !== 'Escape') return
   if (quickSwitchOpen.value) closeQuickSwitch(true)
   else if (groupMenuState.value.visible) closeGroupMenu(true)
@@ -3771,7 +3850,7 @@ async function undoTurn() {
       await nextTick()
       composerRef.value?.restoreDraft?.(draft)
     }
-    showToast('已撤回上一轮，文字、附件与插件已放回输入框')
+    showToast('已撤回上一轮，文字、评论、附件与插件已放回输入框')
     // 索引同步（要重新拉整条 OpenCode 会话）和取新历史都放到后台，不阻塞撤回反馈
     const projectId = props.projectId
     refreshIndex().then(async () => {
@@ -3797,6 +3876,127 @@ async function toggleSideChat() {
   } catch (failure) {
     notice.value = errorMessage(failure)
   }
+}
+
+const HUB_WB_OPEN_KEY = 'bong:hub-ai-workbench-open'
+const HUB_WB_WIDTH_KEY = 'bong:hub-ai-workbench-width'
+const hubWbOpen = ref((() => {
+  try { return localStorage.getItem(HUB_WB_OPEN_KEY) === '1' } catch { return false }
+})())
+const hubWbVisited = ref(hubWbOpen.value)
+const hubWbWidth = ref((() => {
+  try {
+    const saved = Number(localStorage.getItem(HUB_WB_WIDTH_KEY))
+    if (Number.isFinite(saved) && saved >= 360) return Math.min(1200, Math.round(saved))
+  } catch { /* ignore */ }
+  return Math.max(420, Math.min(680, Math.round(window.innerWidth * 0.44)))
+})())
+const hubWbResizing = ref(false)
+const hubWbVisible = computed(() => props.globalMode && hubWbOpen.value && hubNavVisible.value && viewActive.value && route.name === 'HubAi')
+
+watch(hubWbOpen, value => {
+  try { localStorage.setItem(HUB_WB_OPEN_KEY, value ? '1' : '0') } catch { /* ignore */ }
+})
+watch(hubWbVisible, value => { if (!value) hideHubWbCloseTip() })
+watch(hubWbWidth, value => {
+  try { localStorage.setItem(HUB_WB_WIDTH_KEY, String(value)) } catch { /* ignore */ }
+})
+
+function openHubWorkbenchPanel() {
+  if (!props.globalMode) return
+  hubWbVisited.value = true
+  hubWbOpen.value = true
+  if (props.hubTab !== 'chat') emit('update:hubTab', 'chat')
+}
+const hubWbCollapseBtn = ref(null)
+const hubWbCloseTipEl = ref(null)
+const hubWbCloseTip = ref({ visible: false, top: 0, left: 0 })
+
+async function showHubWbCloseTip() {
+  const btn = hubWbCollapseBtn.value
+  if (!btn) return
+  const rect = btn.getBoundingClientRect()
+  hubWbCloseTip.value = {
+    visible: true,
+    top: Math.round(rect.bottom + 8),
+    left: Math.max(8, Math.round(rect.right - 190))
+  }
+  await nextTick()
+  if (!hubWbCloseTip.value.visible || !hubWbCloseTipEl.value || !hubWbCollapseBtn.value) return
+  const r2 = hubWbCollapseBtn.value.getBoundingClientRect()
+  hubWbCloseTip.value = {
+    visible: true,
+    top: Math.round(r2.bottom + 8),
+    left: Math.max(8, Math.round(r2.right - hubWbCloseTipEl.value.offsetWidth))
+  }
+}
+function hideHubWbCloseTip() {
+  if (hubWbCloseTip.value.visible) hubWbCloseTip.value = { ...hubWbCloseTip.value, visible: false }
+}
+function onHubWbCollapseClick() {
+  hideHubWbCloseTip()
+  closeHubWorkbench()
+}
+function onHubWbShortcutKeydown(event) {
+  if (!props.globalMode || !viewActive.value || route.name !== 'HubAi') return
+  if (!(event.metaKey || event.ctrlKey) || !event.shiftKey || event.altKey) return
+  if (String(event.key || '').toLowerCase() !== 'b') return
+  if (document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]')) return
+  event.preventDefault()
+  event.stopPropagation()
+  hideHubWbCloseTip()
+  toggleHubWorkbench()
+}
+
+function closeHubWorkbench() { hideHubWbCloseTip(); hubWbOpen.value = false }
+function toggleHubWorkbench() { if (hubWbOpen.value) closeHubWorkbench(); else openHubWorkbenchPanel() }
+
+function startHubWbResize(event) {
+  if (event.button !== 0) return
+  const panel = event.currentTarget?.closest?.('.bp-hub-wb-panel')
+  const host = panel?.parentElement
+  if (!host) return
+  event.preventDefault()
+  const startX = event.clientX
+  const startWidth = hubWbWidth.value
+  const zoom = Number.parseFloat(window.getComputedStyle(host).zoom) || 1
+  const hostWidth = host.getBoundingClientRect().width / zoom
+  const maxWidth = Math.max(360, Math.min(Math.round(hostWidth * 0.78), hostWidth - 320))
+  hubWbResizing.value = true
+  const onMove = moveEvent => {
+    hubWbWidth.value = Math.max(360, Math.min(maxWidth, Math.round(startWidth - (moveEvent.clientX - startX) / zoom)))
+  }
+  const onUp = () => {
+    hubWbResizing.value = false
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', onUp)
+    window.removeEventListener('pointercancel', onUp)
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', onUp)
+  window.addEventListener('pointercancel', onUp)
+}
+
+async function openHubLocalFile(file) {
+  openHubWorkbenchPanel()
+  const result = await workbench.open(0, file)
+  if (result === 'limit') notice.value = '工作台最多同时打开 24 个标签，请先关闭一个'
+  else if (result === 'invalid') notice.value = '这个文件不能在工作台打开'
+  return result
+}
+
+function toHubLocalRef(file, fallbackPath = '') {
+  const raw = String(file?.absolute || (String(file?.path || '').startsWith('/') ? file.path : '') || fallbackPath || '')
+  if (!raw || !raw.startsWith('/')) return null
+  return { type: 'local', path: raw, name: file?.name || undefined, kind: file?.kind }
+}
+
+function onHubOpenWebRequest(event) {
+  if (!props.globalMode || !viewActive.value) return
+  const url = String(event?.detail?.url || '')
+  if (!url) return
+  event.preventDefault()
+  openWebPage(url)
 }
 
 function forkCurrent() {
@@ -3862,19 +4062,23 @@ async function saveFork() {
   }
 }
 
-function scheduleSearch() {
-  clearTimeout(searchTimer)
-  searchTimer = setTimeout(loadSessions, 300)
-}
 function openSearch() {
-  searchOpen.value = true
-  nextTick(() => searchInput.value?.focus())
+  searchDialogOpen.value = true
 }
-async function closeSearch() {
-  searchOpen.value = false
-  if (!query.value) return
+async function onSearchOpenSession(row) {
+  searchDialogOpen.value = false
+  if (!row?.id || !viewActive.value) return
+  if (props.globalMode) emit('update:hubTab', 'chat')
+  statusFilter.value = row.is_archived ? 'done' : 'active'
   query.value = ''
-  await loadSessions()
+  await loadSessions({ silent: true }).catch(() => {})
+  if (!viewActive.value) return
+  await openSession(row.id, true)
+}
+function onSearchOpenProject(project) {
+  searchDialogOpen.value = false
+  if (!project?.id) return
+  router.push({ name: 'Project', params: { id: Number(project.id), section: 'assets' } }).catch(() => {})
 }
 
 onActivated(() => {
@@ -3996,6 +4200,9 @@ onMounted(async () => {
   document.addEventListener('copy', handleThreadCopy)
   document.addEventListener('selectionchange', onThreadSelectionChange)
   window.addEventListener(QUOTE_CHAT_EVENT, onWorkbenchQuote)
+  window.addEventListener('bp:hub-open-web', onHubOpenWebRequest)
+  document.addEventListener('keydown', onHubWbShortcutKeydown)
+  window.addEventListener('scroll', hideHubWbCloseTip, true)
   document.addEventListener('keydown', handleDocumentCopyKey)
   document.addEventListener('keydown', onChatZoomKey)
   thread.value?.addEventListener('wheel', onThreadWheel, { passive: false })
@@ -4035,6 +4242,9 @@ onBeforeUnmount(() => {
   document.removeEventListener('copy', handleThreadCopy)
   document.removeEventListener('selectionchange', onThreadSelectionChange)
   window.removeEventListener(QUOTE_CHAT_EVENT, onWorkbenchQuote)
+  window.removeEventListener('bp:hub-open-web', onHubOpenWebRequest)
+  document.removeEventListener('keydown', onHubWbShortcutKeydown)
+  window.removeEventListener('scroll', hideHubWbCloseTip, true)
   document.removeEventListener('keydown', handleDocumentCopyKey)
   document.removeEventListener('keydown', onChatZoomKey)
   clearTimeout(searchTimer)
@@ -4161,15 +4371,7 @@ watch(transcriptRef, (element, previous) => {
   <div class="bp-chat" :class="{ 'is-rail-collapsed': railCollapsed, 'is-global-mode': globalMode }" :style="{ '--bp-chat-zoom': chatZoom }" @wheel="onChatZoomWheel" @dragstart="handleChatDragStart">
     <div class="bp-chat-left">
       <aside class="bp-chat-rail" :inert="railCollapsed" :aria-hidden="railCollapsed ? 'true' : undefined">
-        <div v-if="searchOpen" class="bp-chat-new-row is-search">
-          <div class="bp-chat-head-search">
-            <svg class="bp-chat-seek-lens" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
-            <input ref="searchInput" v-model="query" type="search" placeholder="搜索对话…" aria-label="搜索对话" autocomplete="off" @input="scheduleSearch" @keydown.esc.prevent="closeSearch">
-            <kbd class="bp-chat-seek-kbd">Esc</kbd>
-            <button type="button" class="bp-chat-search-close" title="关闭搜索" aria-label="关闭搜索" @click="closeSearch">×</button>
-          </div>
-        </div>
-        <div v-else class="bp-chat-new-row">
+        <div class="bp-chat-new-row">
           <button type="button" class="bp-chat-new-session" :disabled="!kimi.status?.authenticated" :title="`新建 ${kernelLabel} 对话`" :aria-label="`新建 ${kernelLabel} 对话`" @click="beginDraft">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
             <span>新对话</span>
@@ -4283,6 +4485,9 @@ watch(transcriptRef, (element, previous) => {
     </button>
 
     <section class="bp-chat-main" :class="{ 'is-composer-expanded': composerExpanded, 'is-hub-landing': hubLanding }">
+      <button v-if="globalMode && hubLanding && !hubWbOpen" type="button" class="bp-chat-side-btn bp-hub-wb-landing-btn bp-hub-wb-icon-btn" title="打开工作台 (⇧⌘B)" aria-label="打开工作台" :aria-expanded="hubWbOpen" @click="toggleHubWorkbench">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/></svg>
+      </button>
       <div v-if="kimi.status && !kimi.status.authenticated" class="bp-kimi-auth-strip">
         <span>{{ kimi.status.connected ? `${kernelLabel} 需要配置后才能对话` : (kimi.status.error || `${kernelLabel} 本地服务未启动`) }}</span>
         <button type="button" class="bm-btn bm-btn-primary" @click="openKimiSettings()">{{ kimi.status.connected ? '配置' : '启动本地服务' }}</button>
@@ -4297,10 +4502,13 @@ watch(transcriptRef, (element, previous) => {
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </button>
         <h2 v-else :title="draftMode ? kimi.draft.cwd : (selectedDescription || selected.title)"><img v-if="!draftMode && sessionEmojiSrc(selected)" class="bp-chat-head-emoji" :src="sessionEmojiSrc(selected)" alt="" aria-hidden="true">{{ draftMode ? '新对话' : selected.title }}</h2>
-        <button v-if="canChat && !draftMode" type="button" class="bp-chat-side-btn" :class="{ active: kimi.sideVisible, 'is-running': kimi.sideVisible && kimi.sideBusy }" :title="kimi.sideVisible ? (kimi.sideBusy ? '侧边聊天进行中 · 点击收起' : '关闭侧边聊天') : '打开侧边聊天'" @click="toggleSideChat">
+        <button v-if="canChat && !draftMode && !globalMode" type="button" class="bp-chat-side-btn" :class="{ active: kimi.sideVisible, 'is-running': kimi.sideVisible && kimi.sideBusy }" :title="kimi.sideVisible ? (kimi.sideBusy ? '侧边聊天进行中 · 点击收起' : '关闭侧边聊天') : '打开侧边聊天'" @click="toggleSideChat">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h10a3 3 0 0 1 3 3v2a3 3 0 0 1-3 3H8l-4 4V6Z"/><path d="M20 8v8a2 2 0 0 1-2 2h-3"/></svg>
-          侧边聊天
+          <span>侧边聊天</span>
           <i v-if="kimi.sideVisible && kimi.sideBusy" class="bp-chat-side-live" aria-label="进行中"></i>
+        </button>
+        <button v-if="globalMode && !hubWbOpen" type="button" class="bp-chat-side-btn bp-hub-wb-toggle-btn bp-hub-wb-icon-btn" title="打开工作台 (⇧⌘B)" aria-label="打开工作台" :aria-expanded="hubWbOpen" @click="toggleHubWorkbench">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/><path d="M14.5 4.5v15"/></svg>
         </button>
         <p v-if="selected && !draftMode && selected.parent_id" class="bp-chat-parent">子对话 · {{ parentTitle(selected.parent_id) }}</p>
       </header>
@@ -4341,7 +4549,7 @@ watch(transcriptRef, (element, previous) => {
                           <PluginGlyph :icon="segment.plugin.icon || ''" :kind="pluginGlyphKind(segment.plugin.packageName || segment.plugin.label)" :size="18" />
                           <span class="bp-chat-user-pill-text">{{ segment.plugin.label }}</span>
                         </span>
-                        <KimiCommentChip v-else :quote="segment.quote" :comment="segment.comment" />
+                        <KimiCommentChip v-else :quote="segment.quote" :comment="segment.comment" class="bp-user-comment-chip" />
                       </template>
                     </div>
                     <div v-if="item.message.metadata.images?.length" class="bp-chat-attachments">
@@ -4355,7 +4563,7 @@ watch(transcriptRef, (element, previous) => {
                     </div>
                   </div>
                   <button v-if="isLongUser(item.message)" type="button" class="bp-chat-expand-user" :aria-expanded="Boolean(expandedUsers[item.message.seq])" :aria-controls="`user-content-${item.message.seq}`" @click="toggleUser(item.message.seq)">
-                    {{ expandedUsers[item.message.seq] ? '收起' : '展开' }}
+                    <span>{{ expandedUsers[item.message.seq] ? '收起' : '展开' }}</span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path :d="expandedUsers[item.message.seq] ? 'm7 14 5-5 5 5' : 'm7 10 5 5 5-5'"/></svg>
                   </button>
                   <div v-if="userTrailingSkills(item.message).length" class="bp-chat-user-pills is-bottom">
@@ -4659,7 +4867,40 @@ watch(transcriptRef, (element, previous) => {
       <div v-if="globalMode && hubTab !== 'chat'" class="bp-hub-ai-main-host"><slot name="hub-panels" /></div>
     </section>
 
-    <KimiSideChat v-if="kimi.sideVisible" :project-id="composerProjectId" @open-file="openDeliveredFile" @open-web="openWebPage" />
+    <KimiSideChat v-if="!globalMode && kimi.sideVisible" :project-id="composerProjectId" @open-file="openDeliveredFile" @open-web="openWebPage" />
+    <ChatSearchDialog :open="searchDialogOpen" :project-id="projectId" :global-mode="globalMode" :hub-workspace-dir="hubWorkspaceDir" @close="searchDialogOpen = false" @open-session="onSearchOpenSession" @open-project="onSearchOpenProject" />
+
+    <aside v-if="globalMode && hubWbVisited" v-show="hubWbOpen && hubNavVisible" class="bp-hub-wb-panel" :class="{ 'is-resizing': hubWbResizing }" :style="{ width: `${hubWbWidth}px` }" aria-label="主页工作台">
+      <div class="bp-hub-wb-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整工作台宽度" title="拖动调整宽度" @pointerdown="startHubWbResize"></div>
+      <div class="bp-hub-wb-body">
+        <WorkbenchView :project-id="0" :visible="hubWbVisible" pane-key="hub">
+          <template #tabs-trailing>
+            <button
+              ref="hubWbCollapseBtn"
+              type="button"
+              class="bp-hub-wb-collapse-btn"
+              :class="{ 'is-hover': hubWbCloseTip.visible }"
+              aria-label="关闭右侧面板"
+              @pointerenter="showHubWbCloseTip"
+              @pointerleave="hideHubWbCloseTip"
+              @focus="showHubWbCloseTip"
+              @blur="hideHubWbCloseTip"
+              @click="onHubWbCollapseClick"
+              @keydown.esc.stop="hideHubWbCloseTip"
+            >
+              <svg class="bp-hub-wb-collapse-ico is-default" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M14.5 4.5v15"/></svg>
+              <svg class="bp-hub-wb-collapse-ico is-hover" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M14.5 4.5v15"/><path d="M8.5 9.5l3 2.5-3 2.5"/></svg>
+            </button>
+            <Teleport to="body">
+              <div v-if="hubWbCloseTip.visible" ref="hubWbCloseTipEl" class="bp-hub-wb-close-tip" :style="{ top: `${hubWbCloseTip.top}px`, left: `${hubWbCloseTip.left}px` }" role="tooltip">
+                <span class="bp-hub-wb-close-tip-label">关闭右侧面板</span>
+                <span class="bp-hub-wb-close-tip-keys" aria-hidden="true"><kbd>⇧</kbd><kbd>⌘</kbd><kbd>B</kbd></span>
+              </div>
+            </Teleport>
+          </template>
+        </WorkbenchView>
+      </div>
+    </aside>
 
     <div v-if="quickSwitchOpen" id="bp-chat-quick-switch" ref="quickSwitchMenuRef" class="bp-chat-quick-switch" role="menu" aria-label="其他对话" :style="{ left: `${quickSwitchPos.x}px`, top: `${quickSwitchPos.y}px` }" @keydown="onQuickSwitchKeydown" @click.stop>
       <button v-for="item in quickSwitchSessions" :key="item.id" type="button" role="menuitem" class="bp-chat-quick-item" :title="item.title" @click="switchQuickSession(item)">
@@ -6685,6 +6926,7 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
 
 
 <style>
+.bp-user-comment-chip { margin: 1px 3px; vertical-align: baseline; }
 @media (prefers-reduced-motion: reduce) {
   .bp-chat-assistant-item.is-streaming .bp-chat-markdown > :last-child::after,
   .bp-chat-tool-state .st-run i,
@@ -6710,6 +6952,36 @@ html[data-theme='mono'] .bp-chat-new-session:hover:not(:disabled) { border-color
 .bp-hub-nav-item:hover { background: var(--bm-bg-hover); color: var(--bm-text-primary); }
 .bp-hub-nav-item.active { background: color-mix(in srgb, var(--bm-primary) 11%, var(--bm-bg-card)); color: var(--bm-primary); font-weight: 600; }
 .bp-hub-ai-main-host { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; background: #ffffff; }
+.bp-chat.is-global-mode > .bp-hub-wb-panel { position: relative; display: flex; flex-direction: column; flex: none; min-width: 360px; min-height: 0; overflow: hidden; border: 1px solid rgba(23, 24, 26, .08); border-radius: 15px; background: #fff; box-shadow: 0 1px 2px rgba(23, 24, 26, .02); }
+.bp-hub-wb-panel.is-resizing { user-select: none; }
+.bp-hub-wb-resizer { position: absolute; top: 0; bottom: 0; left: -5px; z-index: 30; width: 10px; cursor: col-resize; touch-action: none; }
+.bp-hub-wb-resizer::after { content: ''; position: absolute; top: 0; bottom: 0; left: 50%; width: 1px; transform: translateX(-50%); background: transparent; transition: background 140ms ease, width 140ms ease; }
+.bp-hub-wb-resizer:hover::after, .bp-hub-wb-panel.is-resizing .bp-hub-wb-resizer::after { width: 2px; background: color-mix(in srgb, var(--bm-accent-blue) 55%, transparent); }
+.bp-hub-wb-body { flex: 1; min-height: 0; overflow: hidden; }
+.bp-hub-wb-body :deep(.bp-workbench) { height: 100%; min-height: 0; border: 0; border-radius: 0; box-shadow: none; }
+.bp-chat-main > .bp-hub-wb-landing-btn { position: absolute; top: 18px; right: 20px; z-index: 30; }
+.bp-chat-side-btn.bp-hub-wb-icon-btn { justify-content: center; width: 28px; height: 28px; padding: 0; border-radius: 50%; }
+.bp-chat-side-btn.bp-hub-wb-icon-btn svg { width: 15px; height: 15px; }
+.bp-hub-wb-collapse-btn { position: relative; display: grid; place-items: center; flex: none; width: 28px; height: 28px; margin: 0 2px 2px auto; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--bm-text-secondary); cursor: pointer; transition: background-color 180ms ease, color 180ms ease, box-shadow 180ms ease, transform 120ms ease; }
+.bp-hub-wb-collapse-btn.is-hover, .bp-hub-wb-collapse-btn:hover { background: var(--bm-bg-card, #fff); color: var(--bm-text-primary); box-shadow: 0 1px 4px rgba(0, 0, 0, .1); }
+.bp-hub-wb-collapse-btn:active { transform: scale(.92); }
+.bp-hub-wb-collapse-btn:focus-visible { outline: 2px solid color-mix(in srgb, var(--bm-accent-blue) 45%, transparent); outline-offset: 1px; }
+.bp-hub-wb-collapse-ico { position: absolute; width: 19px; height: 19px; transition: opacity 180ms ease, transform 220ms cubic-bezier(.22, .86, .28, 1); }
+.bp-hub-wb-collapse-ico.is-default { opacity: 1; transform: translateX(0) scale(1); }
+.bp-hub-wb-collapse-ico.is-hover { opacity: 0; transform: translateX(-4px) scale(.86); }
+.bp-hub-wb-collapse-btn.is-hover .bp-hub-wb-collapse-ico.is-default, .bp-hub-wb-collapse-btn:hover .bp-hub-wb-collapse-ico.is-default { opacity: 0; transform: translateX(4px) scale(.86); }
+.bp-hub-wb-collapse-btn.is-hover .bp-hub-wb-collapse-ico.is-hover, .bp-hub-wb-collapse-btn:hover .bp-hub-wb-collapse-ico.is-hover { opacity: 1; transform: translateX(0) scale(1); }
+.bp-hub-wb-close-tip { position: fixed; z-index: 10000; display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 12px; border-radius: 8px; background: #1c1c1e; color: #f5f5f7; font: 500 12.5px/1.2 var(--bm-font-ui); white-space: nowrap; pointer-events: none; box-shadow: 0 8px 24px rgba(0, 0, 0, .24); animation: bpHubWbTipIn 160ms cubic-bezier(.22, .86, .28, 1) both; }
+.bp-hub-wb-close-tip-keys { display: inline-flex; align-items: center; gap: 4px; }
+.bp-hub-wb-close-tip-keys kbd { display: inline-grid; place-items: center; min-width: 24px; height: 24px; padding: 0 5px; border: 1px solid rgba(255, 255, 255, .22); border-radius: 6px; background: #3a3a3e; color: #f5f5f7; font: 600 13px/1 var(--bm-font-ui); box-shadow: 0 1px 0 rgba(0, 0, 0, .35); }
+@keyframes bpHubWbTipIn { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) {
+  .bp-hub-wb-collapse-btn, .bp-hub-wb-collapse-ico { transition: none; }
+  .bp-hub-wb-collapse-ico.is-default, .bp-hub-wb-collapse-ico.is-hover, .bp-hub-wb-collapse-btn.is-hover .bp-hub-wb-collapse-ico { transform: none; }
+  .bp-hub-wb-close-tip { animation: none; }
+}
+.bp-chat-markdown :deep(a.bp-chat-file-code) { text-decoration: none; }
+.bp-chat-markdown :deep(a.bp-chat-file-code code) { color: var(--bp-chat-link, var(--bm-accent-blue-hover)); }
 .bp-chat.is-global-mode .bp-chat-status-tabs { background: #f2f3f5; }
 .bp-chat.is-global-mode .bp-chat-rail, .bp-chat.is-global-mode .bp-chat-list-card, .bp-chat.is-global-mode .bp-chat-main { border-color: rgba(23, 24, 26, .07); background: #fff; }
 .bp-hub-folder-menu { position: fixed; z-index: 2500; min-width: 184px; }

@@ -125,7 +125,7 @@ onMounted(async () => {
           :disabled="store.syncing || store.scanning"
           @click="syncNow"
         >
-          <Icon name="refresh" />同步上游
+          <Icon name="refresh" /><span>同步上游</span>
         </button>
         <button
           v-if="store.scanning"
@@ -135,7 +135,7 @@ onMounted(async () => {
           :disabled="stopping"
           @click="stopScan"
         >
-          <Icon :name="stopping ? 'refresh' : 'stop'" />{{ stopping ? '正在停止…' : '停止扫描' }}
+          <Icon :name="stopping ? 'refresh' : 'stop'" /><span>{{ stopping ? '正在停止…' : '停止扫描' }}</span>
         </button>
         <button
           v-else
@@ -144,7 +144,7 @@ onMounted(async () => {
           :disabled="store.syncing"
           @click="scanAll"
         >
-          <Icon name="search" />全量扫描
+          <Icon name="search" /><span>全量扫描</span>
         </button>
       </div>
     </header>

@@ -40,9 +40,15 @@ export function parseCommentSegments(content) {
           .map(line => line.replace(/^>\s?/, ''))
           .join('\n')
           .trim()
-        const comment = [match[1], ...lines.slice(next + 1)].join('\n').trim()
+        let after = next + 1
+        const extra = []
+        while (after < lines.length && lines[after].trim() && !/^>/.test(lines[after]) && !/^评论[：:]/.test(lines[after])) {
+          extra.push(lines[after])
+          after += 1
+        }
+        const comment = [match[1], ...extra].join('\n').trim()
         segments.push({ type: 'comment', quote, comment })
-        index = lines.length
+        index = after
         continue
       }
     }
@@ -51,4 +57,64 @@ export function parseCommentSegments(content) {
   }
   flushText()
   return segments
+}
+
+export const COMMENT_CHAR_MIN = 0xe200
+export const COMMENT_CHAR_MAX = 0xe3ff
+
+export function isCommentTokenChar(ch) {
+  if (!ch || ch.length !== 1) return false
+  const code = ch.charCodeAt(0)
+  return code >= COMMENT_CHAR_MIN && code <= COMMENT_CHAR_MAX
+}
+
+export function stripExternalCommentChars(text) {
+  const re = new RegExp(`[${String.fromCharCode(COMMENT_CHAR_MIN)}-${String.fromCharCode(COMMENT_CHAR_MAX)}]`, 'g')
+  return String(text ?? '').replace(re, '')
+}
+
+export function buildCommentMessage(text, commentForChar, expandText) {
+  const parts = []
+  let buf = ''
+  const expand = typeof expandText === 'function' ? expandText : value => value
+  const flush = () => {
+    const piece = String(expand(buf) ?? '').trim()
+    if (piece) parts.push(piece)
+    buf = ''
+  }
+  for (const ch of String(text || '')) {
+    if (isCommentTokenChar(ch)) {
+      const info = commentForChar?.(ch)
+      if (info && String(info.quote || '').trim()) {
+        flush()
+        parts.push(formatCommentMessage(info.quote, info.comment))
+      }
+    } else {
+      buf += ch
+    }
+  }
+  flush()
+  return parts.join('\n\n')
+}
+
+export function ingestCommentSegments(markdownText, allocChar) {
+  const raw = String(markdownText ?? '')
+  const segments = parseCommentSegments(raw)
+  if (!segments.some(segment => segment.type === 'comment')) return { text: raw, entries: [], found: false }
+  const entries = []
+  let out = ''
+  for (const segment of segments) {
+    if (segment.type === 'text') {
+      out += segment.text
+      continue
+    }
+    const ch = String(allocChar?.() || '')
+    if (ch && isCommentTokenChar(ch)) {
+      entries.push({ ch, quote: segment.quote, comment: segment.comment })
+      out += ch
+    } else {
+      out += formatCommentMessage(segment.quote, segment.comment)
+    }
+  }
+  return { text: out, entries, found: true }
 }

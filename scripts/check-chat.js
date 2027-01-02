@@ -641,6 +641,41 @@ const database = new DatabaseService(dbPath)
   assert.equal(plainQuote.length, 1)
   assert.equal(plainQuote[0].type, 'text')
   assert.equal(commentQuoteExcerpt('把时间聚类从日改成月，仍不显著（p=.131）。', 12), '把时间聚类从日改成月，仍…')
+  const {
+    buildCommentMessage, ingestCommentSegments, isCommentTokenChar, stripExternalCommentChars, COMMENT_CHAR_MIN
+  } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'utils', 'chat-comment.mjs')).href)
+  const interleaved = [
+    formatCommentMessage('第一段引用', '第一条评论'),
+    '中间正文',
+    formatCommentMessage('第二段\n引用', '第二条评论'),
+    '结尾补充'
+  ].join('\n\n')
+  assert.deepEqual(parseCommentSegments(interleaved), [
+    { type: 'comment', quote: '第一段引用', comment: '第一条评论' },
+    { type: 'text', text: '中间正文' },
+    { type: 'comment', quote: '第二段\n引用', comment: '第二条评论' },
+    { type: 'text', text: '结尾补充' }
+  ], 'parseCommentSegments parses multiple interleaved comment blocks in order')
+  const chA = String.fromCharCode(COMMENT_CHAR_MIN)
+  const chB = String.fromCharCode(COMMENT_CHAR_MIN + 1)
+  const commentMap = new Map([
+    [chA, { quote: '第一段引用', comment: '第一条评论' }],
+    [chB, { quote: '第二段\n引用', comment: '第二条评论' }]
+  ])
+  const editorRaw = `前言${chA}啊${chB}到底${String.fromCharCode(COMMENT_CHAR_MIN + 9)}，{{plugin:Excel}}收尾`
+  const commentWire = buildCommentMessage(editorRaw, ch => commentMap.get(ch), part => part.replace(/\{\{plugin:([^}]+)\}\}/g, '[$1]'))
+  assert.ok(commentWire.includes(`前言\n\n> 第一段引用\n\n评论：第一条评论\n\n啊\n\n> 第二段\n> 引用\n\n评论：第二条评论\n\n到底，[Excel]收尾`), `inline comment commentWire order preserved: ${commentWire}`)
+  const decomposed = ingestCommentSegments(commentWire, (() => { let n = 0; return () => String.fromCharCode(COMMENT_CHAR_MIN + (n++)) })())
+  assert.equal(decomposed.found, true)
+  assert.deepEqual(decomposed.entries.map(e => ({ quote: e.quote, comment: e.comment })), [...commentMap.values()], 'undo/restore recovers both comment payloads')
+  const reMap = new Map(decomposed.entries.map(e => [e.ch, { quote: e.quote, comment: e.comment }]))
+  assert.equal(buildCommentMessage(decomposed.text, ch => reMap.get(ch)), commentWire, 'inline comment serialize -> restore -> serialize round-trip is stable')
+  const plainDraft = '  普通撤回文本\n\n保留空行  '
+  assert.equal(ingestCommentSegments(plainDraft, () => chA).text, plainDraft, 'non-comment text restored verbatim without trimming')
+  assert.equal(stripExternalCommentChars(`a${chA}b`), 'ab')
+  assert.equal(isCommentTokenChar(chA), true)
+  assert.equal(isCommentTokenChar('a'), false)
+  assert.ok(!fs.readFileSync(path.join(__dirname, '..', 'src', 'components', 'kimi', 'KimiComposer.vue'), 'utf8').includes('commentQuote.value = quote'), 'KimiComposer must not overwrite a single comment slot')
   const chatViewSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'views', 'AiChatView.vue'), 'utf8')
   const hubLandingLine = chatViewSrc.split('\n').find(l => l.includes('const hubLanding = computed(')) || ''
   assert.ok(hubLandingLine.includes('!draftSessionOwned.value'), 'hub landing must yield to thread as soon as draft session is spawned')
@@ -749,7 +784,7 @@ const database = new DatabaseService(dbPath)
   const doneWithOne = cg.buildProjectSidebarEntries({ grouped: [rows[3]], groups: cross, hideEmptyGroups: true })
   assert.ok(doneWithOne.some(e => e.kind === 'custom-group' && e.gid === gidB), '已完成 tab 只显示有归档成员的组 gidB')
   assert.equal(doneWithOne.some(e => e.kind === 'custom-group' && e.gid === gidA), false, '已完成 tab 不显示无归档成员的 gidA')
-  assert.ok(doneWithOne.some(e => e.kind === 'group' && e.inProjGroup === true), '已完成 tab 分组内展示归档成员行（支持组内拖拽排序与跨组拖出）')
+  assert.ok(doneWithOne.some(e => e.kind === 'group' && e.inProjGroup === true), '已完成 tab 分组内展示归档成员行（支持组内拖拽排序）')
   assert.equal(doneWithOne.find(e => e.kind === 'proj-sep').canAdd, false, '已完成 tab 分组标题不显示建空组的 + 按钮')
   const doneEmpty = cg.buildProjectSidebarEntries({ grouped: [rows[3]], groups: cross.map(g => ({ ...g, members: [] })), hideEmptyGroups: true })
   assert.equal(doneEmpty.some(e => e.kind === 'proj-sep' || e.kind === 'custom-group'), false, '已完成没有任何已分组对话时不显示「分组」分组和空分组')
@@ -785,6 +820,48 @@ const database = new DatabaseService(dbPath)
 
   const mrg = cg.mergeIntoNewGroup([], 'u2', ['u1', 'u3'], '重叠组')
   assert.deepEqual(mrg.group.members, ['u2', 'u1', 'u3'])
+
+  // 组内发起的对话拖动：落到对话行只做排序（可跨组插入、可移出到未分组插入），永不 merge-new/into-group；允许拖到其他组头/移出分隔条
+  const sortGroups = cg.createGroup([], { name: 'G1', memberIds: ['a', 'b', 'c'] }).groups
+  const gidG1 = sortGroups[0].id
+  const withG2 = cg.createGroup(sortGroups, { name: 'G2', memberIds: ['x', 'y'] }).groups
+  const gidG2 = withG2[1].id
+  const sortBefore = cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'row', targetId: 'c', ratio: 0.2 })
+  assert.deepEqual(sortBefore, { type: 'insert-session', gid: gidG1, targetId: 'c', before: true, text: '排在前面' })
+  const sortMid = cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'row', targetId: 'b', ratio: 0.5 })
+  assert.deepEqual(sortMid, { type: 'insert-session', gid: gidG1, targetId: 'b', before: true, text: '排在前面' }, '同组行正中间也只排序不合并')
+  const sortAfter2 = cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'row', targetId: 'b', ratio: 0.8 })
+  assert.deepEqual(sortAfter2, { type: 'insert-session', gid: gidG1, targetId: 'b', before: false, text: '排在后面' })
+  const sortedMembers = cg.insertSessionsNearInGroup(withG2, ['a'], sortAfter2.gid, sortAfter2.targetId, sortAfter2.before)
+  assert.deepEqual(sortedMembers.find(g => g.id === gidG1).members, ['b', 'a', 'c'], '组内排序后 members 更新且仍全在本组')
+  assert.deepEqual(sortedMembers.find(g => g.id === gidG2).members, ['x', 'y'], '组内排序不影响其他组')
+
+  // 跨组拖到另一组成员行 -> 插入到该组指定位置（属于跨组移动，不新建组）
+  const crossRow = cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'row', targetId: 'y', ratio: 0.5 })
+  assert.equal(crossRow.type, 'insert-session')
+  assert.equal(crossRow.gid, gidG2)
+  const afterCross = cg.insertSessionsNearInGroup(withG2, ['a'], crossRow.gid, crossRow.targetId, crossRow.before)
+  assert.deepEqual(afterCross.find(g => g.id === gidG1).members, ['b', 'c'])
+  assert.deepEqual(afterCross.find(g => g.id === gidG2).members, ['x', 'a', 'y'])
+
+  // 拖到另一分组头 -> 移入该组；拖到自己分组头 -> null
+  assert.deepEqual(cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'group-header', targetId: gidG2 }), { type: 'to-group', gid: gidG2, text: '移入「G2」' })
+  assert.equal(cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'group-header', targetId: gidG1 }), null)
+
+  // 拖到未分组行 -> 移出分组并插到前/后（绝不 merge-new），拖到「其他对话」分隔条 -> ungroup（允许拖出组）
+  const outPlace = cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'row', targetId: 'u9', ratio: 0.8 })
+  assert.deepEqual(outPlace, { type: 'ungroup-place', targetId: 'u9', before: false, text: '移出并排在后面' })
+  const afterOut = cg.moveToGroup(withG2, ['a'], '')
+  assert.deepEqual(afterOut.find(g => g.id === gidG1).members, ['b', 'c'], '拖出组后原组移除该成员')
+  assert.equal(afterOut.length, 2, '拖到未分组行移出时不产生新分组')
+  assert.deepEqual(cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'ungroup-sep' }), { type: 'ungroup', text: '移出分组' })
+  assert.deepEqual(cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'custom-sep' }), { type: 'new-group-from-drop', text: '新建分组并命名' })
+
+  // 拖到自己、已选中的被拖行、空白处一律 null
+  assert.equal(cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'row', targetId: 'a', ratio: 0.5 }), null)
+  assert.equal(cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a', 'b'], targetKind: 'row', targetId: 'b', ratio: 0.5 }), null)
+  assert.equal(cg.groupedDragDropIntent(withG2, { sourceGroupId: gidG1, draggedIds: ['a'], targetKind: 'blank' }), null)
+  assert.equal(cg.groupedDragDropIntent(withG2, { sourceGroupId: '', draggedIds: ['z'], targetKind: 'row', targetId: 'b', ratio: 0.5 }), null, '未分组发起返回 null 走原未分组分支（保留 merge-new）')
   console.log('chat check passed')
 })().catch(failure => {
   console.error(failure)

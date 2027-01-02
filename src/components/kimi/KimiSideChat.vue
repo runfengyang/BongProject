@@ -20,8 +20,8 @@ const props = defineProps({ projectId: { type: Number, default: 0 } })
 const emit = defineEmits(['open-file', 'open-web'])
 const store = useKimiLiveStore()
 const text = ref('')
-const commentQuote = ref('')
-const commentBody = ref('')
+const commentItems = ref([])
+let commentItemSeq = 0
 const thread = ref(null)
 const composerInput = ref(null)
 const stickToBottom = ref(true)
@@ -124,8 +124,7 @@ function onGroupToggle(item, event) {
 watch(() => [store.side.sessionId, store.side.agentId], () => {
   for (const key of Object.keys(openGroups)) delete openGroups[key]
   store.clearGroupOpen('side')
-  commentQuote.value = ''
-  commentBody.value = ''
+  commentItems.value = []
   cancelComment()
 })
 
@@ -468,20 +467,18 @@ watch(text, resizeComposer)
 
 async function send() {
   const value = text.value.trim()
-  const quote = commentQuote.value
-  const comment = commentBody.value.trim()
-  if ((!value && !quote) || sending.value) return
-  const message = quote ? formatCommentMessage(quote, [comment, value].filter(Boolean).join('\n\n')) : value
+  const items = commentItems.value.map(item => ({ quote: item.quote, comment: item.comment }))
+  if ((!value && !items.length) || sending.value) return
+  const message = items.length
+    ? [...items.map(item => formatCommentMessage(item.quote, item.comment)), ...(value ? [value] : [])].join('\n\n')
+    : value
   pendingBaseline.value = userMessageCount(message)
   sending.value = true
   localError.value = ''
   text.value = ''
   try {
     await store.sendSide(message)
-    if (quote) {
-      commentQuote.value = ''
-      commentBody.value = ''
-    }
+    commentItems.value = []
     scrollBottom(true)
   } catch (failure) {
     if (!text.value.trim()) text.value = value
@@ -512,9 +509,9 @@ async function newSideChat() {
 
 function onKeydown(event) {
   if (event.isComposing || event.keyCode === 229) return
-  if ((event.key === 'Backspace' || event.key === 'Delete') && !text.value && commentQuote.value) {
+  if ((event.key === 'Backspace' || event.key === 'Delete') && !text.value && commentItems.value.length) {
     event.preventDefault()
-    clearComment()
+    removeCommentItem(commentItems.value[commentItems.value.length - 1].id)
     return
   }
   if (event.key === 'Enter' && !event.shiftKey) {
@@ -727,8 +724,9 @@ function submitComment(comment) {
   const current = commentEditor.value
   if (!current.visible) return
   commentEditor.value = { visible: false, anchor: null, range: null, quote: '' }
-  commentQuote.value = current.quote
-  commentBody.value = String(comment || '').trim()
+  const body = String(comment || '').trim()
+  if (!body) return
+  commentItems.value = [...commentItems.value, { id: `sc-${++commentItemSeq}`, quote: current.quote, comment: body }]
   window.getSelection()?.removeAllRanges()
   nextTick(() => { resizeComposer(); composerInput.value?.focus() })
 }
@@ -738,9 +736,8 @@ function cancelComment() {
   commentEditor.value = { visible: false, anchor: null, range: null, quote: '' }
 }
 
-function clearComment() {
-  commentQuote.value = ''
-  commentBody.value = ''
+function removeCommentItem(id) {
+  commentItems.value = commentItems.value.filter(item => item.id !== id)
   nextTick(() => { resizeComposer(); composerInput.value?.focus() })
 }
 
@@ -965,7 +962,7 @@ onBeforeUnmount(() => {
             <p>
               <template v-for="(segment, segmentIndex) in messageSegments(item.message.content)" :key="segmentIndex">
                 <span v-if="segment.type === 'text'">{{ segment.text }}</span>
-                <KimiCommentChip v-else :quote="segment.quote" :comment="segment.comment" />
+                <KimiCommentChip v-else :quote="segment.quote" :comment="segment.comment" class="bp-side-user-comment-chip" />
               </template>
             </p>
           </article>
@@ -1087,7 +1084,7 @@ onBeforeUnmount(() => {
           <p>
             <template v-for="(segment, segmentIndex) in messageSegments(store.side.pending)" :key="segmentIndex">
               <span v-if="segment.type === 'text'">{{ segment.text }}</span>
-              <KimiCommentChip v-else :quote="segment.quote" :comment="segment.comment" />
+              <KimiCommentChip v-else :quote="segment.quote" :comment="segment.comment" class="bp-side-user-comment-chip" />
             </template>
           </p>
         </article>
@@ -1118,10 +1115,10 @@ onBeforeUnmount(() => {
           <span class="bp-side-voice-label">{{ voicePhase === 'starting' ? '正在准备麦克风…' : '正在转写…' }}</span>
         </template>
       </div>
-      <div v-if="commentQuote" class="bp-side-comment-row">
-        <KimiCommentChip variant="inline" :quote="commentQuote" :comment="commentBody" removable @remove="clearComment" />
+      <div v-if="commentItems.length" class="bp-side-comment-row">
+        <KimiCommentChip v-for="item in commentItems" :key="item.id" variant="inline" :quote="item.quote" :comment="item.comment" removable @remove="removeCommentItem(item.id)" />
       </div>
-      <textarea ref="composerInput" v-model="text" rows="1" :placeholder="voicePhase === 'recording' ? '正在听…' : (commentQuote ? '' : `问侧边 ${store.kernelLabel}…`)" @keydown="onKeydown"></textarea>
+      <textarea ref="composerInput" v-model="text" rows="1" :placeholder="voicePhase === 'recording' ? '正在听…' : (commentItems.length ? '' : `问侧边 ${store.kernelLabel}…`)" @keydown="onKeydown"></textarea>
       <div v-if="voicePhase === 'recording'" class="bp-side-voice-bar">
         <button type="button" class="bp-side-voice-x" title="取消录音（Esc）" @click="cancelVoice">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="m6.4 6.4 11.2 11.2M17.6 6.4 6.4 17.6"/></svg>
@@ -1148,7 +1145,7 @@ onBeforeUnmount(() => {
         <button v-if="busy" type="button" class="bp-side-round is-stop" title="停止" @click="stop">
           <svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
         </button>
-        <button v-else type="button" class="bp-side-round is-send" :disabled="voicePhase !== 'idle' || (!text.trim() && !commentQuote)" title="发送" aria-label="发送" @click="send">
+        <button v-else type="button" class="bp-side-round is-send" :disabled="voicePhase !== 'idle' || (!text.trim() && !commentItems.length)" title="发送" aria-label="发送" @click="send">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 19V5m0 0-6 6m6-6 6 6"/></svg>
         </button>
       </div>
@@ -1269,6 +1266,7 @@ onBeforeUnmount(() => {
 .bp-kimi-side-msg.is-user { display: flex; justify-content: flex-end; margin-top: 18px; }
 .bp-kimi-side-msg p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.68; }
 .bp-kimi-side-msg.is-user p { max-width: 88%; padding: 9px 13px; border-radius: 20px; corner-shape: superellipse(1.35); background: var(--bp-side-user-tint, var(--bm-bg-hover)); color: var(--ink, var(--bm-text-primary)); }
+.bp-side-user-comment-chip { margin: 1px 2px; vertical-align: baseline; }
 .bp-kimi-side-msg.is-assistant .bp-kimi-side-markdown { color: var(--ink, var(--bm-text-primary)); font-family: var(--font-ui, var(--bm-font-ui)); font-size: 14px; line-height: 1.74; overflow-wrap: anywhere; }
 .bp-kimi-side-msg.is-assistant .bp-kimi-side-markdown :deep(p) { margin: 0 0 10px; }
 .bp-kimi-side-msg.is-assistant .bp-kimi-side-markdown :deep(p:last-child) { margin-bottom: 0; }
@@ -1383,7 +1381,7 @@ onBeforeUnmount(() => {
 .bp-kimi-side-composer.is-recording { border-color: color-mix(in srgb, var(--bm-accent-red) 28%, var(--bm-border-default)); }
 .bp-kimi-side-composer textarea { width: 100%; min-height: 34px; max-height: 120px; padding: 6px 6px 4px; border: 0; background: transparent; color: var(--ink, var(--bm-text-primary)); font: 14px/1.5 var(--bm-font-body); resize: none; outline: none; }
 .bp-kimi-side-composer textarea::placeholder { color: var(--ink-5, var(--bm-text-muted)); }
-.bp-side-comment-row { display: flex; min-width: 0; padding: 1px 6px 3px; }
+.bp-side-comment-row { display: flex; flex-wrap: wrap; gap: 4px 8px; min-width: 0; padding: 1px 6px 3px; }
 .bp-side-toolbar { display: flex; align-items: center; gap: 4px; padding-top: 2px; }
 .bp-side-voice-btn { display: inline-grid; place-items: center; width: 30px; height: 30px; flex: none; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--ink-4, var(--bm-text-muted)); transition: background .14s ease, color .14s ease; }
 .bp-side-voice-btn:hover:not(:disabled) { background: var(--surface, var(--bm-bg-hover)); color: var(--ink, var(--bm-text-primary)); }

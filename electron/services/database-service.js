@@ -608,7 +608,18 @@ class DatabaseService {
     }
   }
 
+  hubWorkbenchPath() {
+    const dbPath = String(this.db?.name || '')
+    if (!dbPath || dbPath === ':memory:' || !path.isAbsolute(dbPath)) return null
+    return path.join(path.dirname(dbPath), 'hub-ai', 'workbench.json')
+  }
+
   getWorkbench(projectId) {
+    if (Number(projectId) === 0) {
+      const file = this.hubWorkbenchPath()
+      if (!file) return this.normalizeWorkbenchState({})
+      try { return this.normalizeWorkbenchState(JSON.parse(fs.readFileSync(file, 'utf8'))) } catch { return this.normalizeWorkbenchState({}) }
+    }
     this.getProject(projectId)
     const row = this.db.prepare(`SELECT files_json, active_key, history_json, cursor, bookmarks_json, bookmark_folders_json, bookmark_layout_json, web_history_json, scroll_json
       FROM project_workspaces WHERE project_id = ?`).get(projectId)
@@ -645,6 +656,20 @@ class DatabaseService {
         if (!key.startsWith('blank:') || seen.has(key)) return []
         seen.add(key)
         return [{ type: 'blank', key, name: '新标签页', kind: 'blank', path: '' }]
+      }
+      if (file?.type === 'local' || file?.type === 'dir') {
+        const target = String(file.path || '')
+        if (!target || !path.isAbsolute(target)) return []
+        const key = `${file.type}:${target}`
+        if (seen.has(key)) return []
+        seen.add(key)
+        const isDir = file.type === 'dir'
+        return [{
+          type: file.type, key,
+          name: String(file.name || path.basename(target) || (isDir ? '文件夹' : '文件')).slice(0, 300),
+          kind: isDir ? 'folder' : String(file.kind || 'other').slice(0, 20),
+          path: target.slice(0, 2000)
+        }]
       }
       if (!file || !['asset', 'literature'].includes(file.type)) return []
       const idField = file.type === 'asset' ? 'assetId' : 'itemId'
@@ -717,8 +742,20 @@ class DatabaseService {
   }
 
   saveWorkbench(projectId, input) {
-    this.getProject(projectId)
     const state = this.normalizeWorkbenchState(input)
+    if (Number(projectId) === 0) {
+      const file = this.hubWorkbenchPath()
+      if (file) {
+        try {
+          fs.mkdirSync(path.dirname(file), { recursive: true })
+          const tmp = `${file}.tmp`
+          fs.writeFileSync(tmp, JSON.stringify(state), 'utf8')
+          fs.renameSync(tmp, file)
+        } catch { /* 内存状态保留，写盘失败不阻断 */ }
+      }
+      return state
+    }
+    this.getProject(projectId)
     const now = Date.now()
     const bookmarkLayout = { importedUrls: state.importedChromeUrls }
     this.db.prepare(`INSERT INTO project_workspaces
@@ -741,6 +778,7 @@ class DatabaseService {
 
   listProjects() {
     const projects = this.db.prepare(`SELECT p.*,
+      (SELECT s.path FROM sources s WHERE s.project_id = p.id AND s.kind = 'directory' ORDER BY s.id LIMIT 1) AS path,
       (SELECT count(*) FROM sources s WHERE s.project_id = p.id) AS source_count,
       (SELECT count(*) FROM sources s WHERE s.project_id = p.id AND s.state = 'offline') AS offline_count,
       (SELECT count(*) FROM sources s WHERE s.project_id = p.id AND s.state = 'partial') AS partial_count,

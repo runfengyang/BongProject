@@ -23,7 +23,7 @@ export function useOfficeStorage(projectId, file, fileName, options = {}) {
   return {
     save: async bytes => {
       window.dispatchEvent(new CustomEvent('bp:workbench-file-saved', { detail: { ...detail, pending: true } }))
-      await window.electronAPI.writeWorkbenchFile(projectId, { type: file.type, assetId: file.assetId, itemId: file.itemId }, base64FromBytes(bytes))
+      await window.electronAPI.writeWorkbenchFile(projectId, { type: file.type, assetId: file.assetId, itemId: file.itemId, attachmentId: file.attachmentId, path: file.path }, base64FromBytes(bytes))
       window.dispatchEvent(new CustomEvent('bp:workbench-file-saved', { detail }))
       return { fileName }
     }

@@ -213,6 +213,34 @@ export function insertSessionsNearInGroup(groups, sessionIds, targetGroupId, anc
   return removedAll
 }
 
+// 组内发起的对话拖动：落到对话行只做排序（同组组内排序、跨组插入目标组、落未分组行则移出分组并插入），永不 merge-new/into-group；
+// 同时允许拖到其他分组头移入该组、拖到「其他对话」分隔条移出分组。ratio<=0.5 插到目标前，否则插到目标后。
+export function groupedDragDropIntent(groups, { sourceGroupId = '', draggedIds = [], targetKind = '', targetId = '', ratio = 0.5 } = {}) {
+  const gid = String(sourceGroupId || '')
+  const list = groups || []
+  if (!gid || !list.some(g => g.id === gid)) return null
+  const ids = [...new Set((draggedIds || []).map(String).filter(Boolean))]
+  if (!ids.length) return null
+  const dragSet = new Set(ids)
+  const tid = String(targetId || '')
+  const before = Number(ratio) <= 0.5
+
+  if (targetKind === 'row') {
+    if (!tid || dragSet.has(tid)) return null
+    const tg = list.find(g => g.members.includes(tid))
+    if (tg) return { type: 'insert-session', gid: tg.id, targetId: tid, before, text: before ? '排在前面' : '排在后面' }
+    return { type: 'ungroup-place', targetId: tid, before, text: before ? '移出并排在前面' : '移出并排在后面' }
+  }
+  if (targetKind === 'ungroup-sep') return { type: 'ungroup', text: '移出分组' }
+  if (targetKind === 'group-header') {
+    if (!tid || tid === gid) return null
+    const g2 = list.find(g => g.id === tid)
+    return g2 ? { type: 'to-group', gid: g2.id, text: `移入「${g2.name}」` } : null
+  }
+  if (targetKind === 'custom-sep') return { type: 'new-group-from-drop', text: '新建分组并命名' }
+  return null
+}
+
 export function reorderGroup(groups, dragGroupId, targetGroupId, before = true) {
   const list = sanitizeGroups(groups)
   if (dragGroupId === targetGroupId) return list

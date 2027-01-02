@@ -12,7 +12,7 @@ import KimiCommentChip from './KimiCommentChip.vue'
 import KimiTextBlockChip from './KimiTextBlockChip.vue'
 import PluginGlyph from './PluginGlyph.vue'
 import { pluginGlyphKind } from '../../utils/plugin-glyph.mjs'
-import { formatCommentMessage } from '../../utils/chat-comment.mjs'
+import { buildCommentMessage, COMMENT_CHAR_MAX, COMMENT_CHAR_MIN, ingestCommentSegments, isCommentTokenChar, stripExternalCommentChars } from '../../utils/chat-comment.mjs'
 import { blockStats, formatCharCount, makePasteBlock, makeQuoteBlock, normalizeBlockText, shouldCollapsePaste } from '../../utils/paste-block.mjs'
 import { extractSkillInvocation, replaceSlashToken, slashTokenAt } from '../../utils/slash-skill.mjs'
 import { expandEditorTokens, formatPluginMarker, isPluginTokenChar, markersToEditorText, stripExternalPluginChars, stripPluginMarkers } from '../../utils/plugin-inline.mjs'
@@ -42,8 +42,7 @@ const inlinePlugins = computed(() => {
   return list
 })
 const inlinePluginCount = computed(() => inlinePlugins.value.length)
-const commentQuote = ref('')
-const commentBody = ref('')
+const tokenComments = ref(new Map())
 const textBlocks = ref([])
 const openBlockId = ref('')
 const blockCopied = ref(false)
@@ -301,10 +300,6 @@ function setCaret(position) {
 }
 
 function updateSlash() {
-  if (commentQuote.value) {
-    if (menu.value === 'slash') menu.value = ''
-    return
-  }
   const element = textarea.value
   const position = element ? readEditorSelection(element).start : caretPos
   caretPos = position
@@ -485,7 +480,7 @@ const {
   onCancel: clearDictation
 })
 const voiceClock = computed(() => `${Math.floor(voiceElapsed.value / 60)}:${String(voiceElapsed.value % 60).padStart(2, '0')}`)
-const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (Boolean(text.value.trim()) || Boolean(commentQuote.value) || textBlocks.value.length > 0 || attachments.value.length > 0 || inlinePluginCount.value > 0) && !sending.value && uploading.value === 0)
+const canSend = computed(() => writable.value && voicePhase.value === 'idle' && (Boolean(text.value.trim()) || textBlocks.value.length > 0 || attachments.value.length > 0 || inlinePluginCount.value > 0) && !sending.value && uploading.value === 0)
 const voicePercent = computed(() => voiceProgress.value.total
   ? Math.max(1, Math.round((voiceProgress.value.received / voiceProgress.value.total) * 100))
   : 0)
@@ -581,21 +576,44 @@ function appendText(value) {
   })
 }
 
+function allocCommentTokenChar() {
+  for (let code = COMMENT_CHAR_MIN; code <= COMMENT_CHAR_MAX; code += 1) {
+    const ch = String.fromCharCode(code)
+    if (!text.value.includes(ch) && !tokenComments.value.has(ch)) return ch
+  }
+  return ''
+}
+
 function appendComment(value, body = '') {
   const quote = String(value || '').trim()
   if (!quote) return
-  commentQuote.value = quote
-  commentBody.value = String(body || '').trim()
+  const ch = allocCommentTokenChar()
+  if (!ch) return
+  const comment = String(body || '').trim()
+  const element = textarea.value
+  const { start, end } = element ? readEditorSelection(element) : { start: text.value.length, end: text.value.length }
+  const from = Math.max(0, Math.min(text.value.length, start))
+  const to = Math.max(from, Math.min(text.value.length, end))
+  const nextMap = new Map(tokenComments.value)
+  nextMap.set(ch, { quote, comment })
+  tokenComments.value = nextMap
+  text.value = `${text.value.slice(0, from)}${ch}${text.value.slice(to)}`
   menu.value = ''
+  syncEditorDomNow()
   scheduleSave()
-  nextTick(() => { resize(); focus() })
+  nextTick(() => { resize(); setCaret(from + 1); focus() })
 }
 
-function clearComment() {
-  commentQuote.value = ''
-  commentBody.value = ''
-  scheduleSave()
-  nextTick(() => { resize(); focus() })
+function removeCommentToken(ch) {
+  const index = text.value.indexOf(ch)
+  if (index < 0) return
+  text.value = `${text.value.slice(0, index)}${text.value.slice(index + 1)}`
+  const nextMap = new Map(tokenComments.value)
+  nextMap.delete(ch)
+  tokenComments.value = nextMap
+  syncEditorDomNow()
+  menu.value = ''
+  nextTick(() => { resize(); setCaret(index); focus() })
 }
 
 const activeBlock = computed(() => textBlocks.value.find(item => item.id === openBlockId.value) || null)
@@ -801,10 +819,29 @@ function buildInlinePluginChip(ch) {
   return span
 }
 
+function buildInlineCommentChip(ch) {
+  const info = tokenComments.value.get(ch) || { quote: '', comment: '' }
+  const host = document.createElement('span')
+  host.className = 'bp-kimi-inline-comment'
+  host.setAttribute('contenteditable', 'false')
+  host.dataset.tchar = ch
+  render(h(KimiCommentChip, {
+    quote: info.quote,
+    comment: info.comment,
+    variant: 'inline',
+    removable: true,
+    onRemove: () => removeCommentToken(ch)
+  }), host)
+  return host
+}
+
 function syncEditorDomNow() {
   const element = textarea.value
   if (!element || composingText) return
   for (const slot of element.querySelectorAll('.bp-kimi-inline-plugin-icon')) {
+    try { render(null, slot) } catch { /* ignore unmount */ }
+  }
+  for (const slot of element.querySelectorAll('.bp-kimi-inline-comment')) {
     try { render(null, slot) } catch { /* ignore unmount */ }
   }
   element.replaceChildren()
@@ -818,6 +855,11 @@ function syncEditorDomNow() {
     if (isPluginTokenChar(ch) && map.has(ch)) {
       flushText()
       element.appendChild(buildInlinePluginChip(ch))
+    } else if (isCommentTokenChar(ch)) {
+      if (tokenComments.value.has(ch)) {
+        flushText()
+        element.appendChild(buildInlineCommentChip(ch))
+      }
     } else {
       buffer += ch
     }
@@ -826,14 +868,22 @@ function syncEditorDomNow() {
 }
 
 function pruneTokenMap(value) {
-  if (!tokenPlugins.value.size) return
-  const next = new Map()
-  let changed = false
-  for (const [ch, info] of tokenPlugins.value) {
-    if (value.includes(ch)) next.set(ch, info)
-    else changed = true
+  if (tokenPlugins.value.size) {
+    const next = new Map()
+    let changed = false
+    for (const [ch, info] of tokenPlugins.value) {
+      if (value.includes(ch)) next.set(ch, info)
+      else changed = true
+    }
+    if (changed) tokenPlugins.value = next
   }
-  if (changed) tokenPlugins.value = next
+  if (tokenComments.value.size) {
+    const next = new Map()
+    for (const [ch, info] of tokenComments.value) {
+      if (value.includes(ch)) next.set(ch, info)
+    }
+    if (next.size !== tokenComments.value.size) tokenComments.value = next
+  }
 }
 
 function allocTokenChar() {
@@ -898,6 +948,7 @@ function removeInlineToken(ch) {
 }
 
 function onEditorMouseDown(event) {
+  if (event.target?.closest?.('.bp-kimi-inline-comment button')) { event.preventDefault(); return }
   const removeBtn = event.target?.closest?.('[data-remove-token]')
   if (!removeBtn) return
   event.preventDefault()
@@ -1027,7 +1078,19 @@ function restoreDraft(draft = {}) {
   }
   const cleanedBase = stripExternalPluginChars(baseText)
   tokenPlugins.value = new Map()
-  text.value = ingestMarkersIntoEditor(cleanedBase, [...(draft.plugins || []), ...(draft.plugin ? [draft.plugin] : [])])
+  tokenComments.value = new Map()
+  const usedCommentChars = new Set([...cleanedBase])
+  const ingestedComments = ingestCommentSegments(cleanedBase, () => {
+    for (let code = COMMENT_CHAR_MIN; code <= COMMENT_CHAR_MAX; code += 1) {
+      const ch = String.fromCharCode(code)
+      if (!usedCommentChars.has(ch)) { usedCommentChars.add(ch); return ch }
+    }
+    return ''
+  })
+  const nextComments = new Map()
+  for (const item of ingestedComments.entries) nextComments.set(item.ch, { quote: item.quote, comment: item.comment })
+  tokenComments.value = nextComments
+  text.value = ingestMarkersIntoEditor(ingestedComments.text, [...(draft.plugins || []), ...(draft.plugin ? [draft.plugin] : [])])
 
   const merged = [...attachments.value]
   for (const item of incomingAttachments) {
@@ -1162,9 +1225,13 @@ async function submit(options = {}) {
   if (!canSend.value) return
   sending.value = true
   try {
-    const original = expandEditorTokens(text.value, ch => tokenPlugins.value.get(ch)?.label || '').trim()
-    const comment = commentQuote.value
-    const commentText = commentBody.value.trim()
+    const prevText = text.value
+    const prevPlugins = new Map(tokenPlugins.value)
+    const prevComments = new Map(tokenComments.value)
+    const expandPluginTokens = value => expandEditorTokens(value, ch => tokenPlugins.value.get(ch)?.label || '')
+    const hasComments = [...text.value].some(ch => isCommentTokenChar(ch) && tokenComments.value.has(ch))
+    const original = stripExternalCommentChars(expandPluginTokens(text.value)).trim()
+    const commentBody = hasComments ? buildCommentMessage(text.value, ch => tokenComments.value.get(ch), expandPluginTokens) : ''
     const sentBlocks = [...textBlocks.value]
     const pluginItems = []
     const seenPluginKeys = new Set()
@@ -1177,11 +1244,11 @@ async function submit(options = {}) {
       pluginItems.push({ packageName: info.packageName || info.label, label: info.label, ...(info.icon ? { icon: info.icon } : {}) })
     }
     const activePlugin = pluginItems[0] || null
-    if (!original && !comment && !sentBlocks.length && !attachments.value.length && !activePlugin) return
+    if (!original && !commentBody && !sentBlocks.length && !attachments.value.length && !activePlugin) return
     localError.value = ''
-    const command = !comment && !sentBlocks.length && /^\/(plan|model|permission|compact|fork|undo)\s*$/.exec(original)
+    const command = !hasComments && !sentBlocks.length && /^\/(plan|model|permission|compact|fork|undo)\s*$/.exec(original)
     if (command) { await runCommand(command[1]); return }
-    const invocation = comment || sentBlocks.length ? null : extractSkillInvocation(original, store.skills || [])
+    const invocation = hasComments || sentBlocks.length ? null : extractSkillInvocation(original, store.skills || [])
     const skill = invocation
       ? {
           name: invocation.skill.name,
@@ -1192,13 +1259,14 @@ async function submit(options = {}) {
     const composed = [blocksPrompt, original].filter(Boolean).join('\n\n')
     const plainOnly = stripPluginMarkers(original).trim()
     const effectiveText = plainOnly ? original : (activePlugin ? `${original ? `${original}\n` : ''}请使用选中的插件「${activePlugin.label}」协助我。` : original)
-    const submission = comment
-      ? formatCommentMessage(comment, [commentText, composed].filter(Boolean).join('\n\n'))
+    const submission = hasComments
+      ? [blocksPrompt, commentBody].filter(Boolean).join('\n\n')
       : (invocation ? invocation.text : composed) || effectiveText
     const steer = isBusy.value && canSteer.value && !options.queue
     clearTimeout(saveTimer)
     text.value = ''
     tokenPlugins.value = new Map()
+    tokenComments.value = new Map()
     textBlocks.value = []
     openBlockId.value = ''
     historyIndex.value = -1
@@ -1209,17 +1277,14 @@ async function submit(options = {}) {
         ? { packageName: activePlugin.packageName, label: activePlugin.label, ...(activePlugin.icon ? { icon: activePlugin.icon } : {}) }
         : undefined
       const result = await store.send({ text: submission, steer, skill, sessionId: props.draftMode ? '' : String(props.session?.source_session_id || ''), ...(pluginPayload ? { plugin: pluginPayload } : {}), ...(pluginItems.length ? { plugins: pluginItems } : {}) })
-      if (comment) {
-        commentQuote.value = ''
-        commentBody.value = ''
-      }
-      store.pushHistory(original)
+      store.pushHistory(hasComments ? submission : original)
       emit('sent', result)
       focus()
     } catch (failure) {
-      if (!text.value.trim()) {
-        tokenPlugins.value = new Map()
-        text.value = ingestMarkersIntoEditor(original, pluginItems)
+      if (!text.value) {
+        tokenPlugins.value = prevPlugins
+        tokenComments.value = prevComments
+        text.value = prevText
         syncEditorDomNow()
       }
       if (!textBlocks.value.length) textBlocks.value = sentBlocks
@@ -1734,7 +1799,7 @@ function onPaste(event) {
     return
   }
   event.preventDefault()
-  if (plain) insertPlainAtCaret(stripExternalPluginChars(plain))
+  if (plain) insertPlainAtCaret(stripExternalCommentChars(stripExternalPluginChars(plain)))
 }
 
 async function onDrop(event) {
@@ -1790,11 +1855,6 @@ function onKeydown(event) {
   if (event.key === 'Escape') {
     if (menu.value) { event.preventDefault(); menu.value = ''; return }
     if (isBusy.value && text.value === '') { event.preventDefault(); stop(); return }
-  }
-  if ((event.key === 'Backspace' || event.key === 'Delete') && !text.value && commentQuote.value) {
-    event.preventDefault()
-    clearComment()
-    return
   }
   if (event.key === 'Enter' && expanded.value) {
     event.preventDefault()
@@ -1906,7 +1966,7 @@ async function runComposerAction(action) {
     try { value = await (window.electronAPI?.readClipboardText?.() || Promise.resolve('')) } catch { value = '' }
     if (value) {
       if (shouldCollapsePaste(value)) { addPasteBlock(value); return }
-      insertPlainAtCaret(stripExternalPluginChars(value))
+      insertPlainAtCaret(stripExternalCommentChars(stripExternalPluginChars(value)))
     }
     return
   }
@@ -1944,8 +2004,9 @@ function saveDraftSnapshot(force = false, owner = activeDraft || draftOwnerNow()
   const ownerDraft = Boolean(owner?.draftMode)
   const payload = {
     text: text.value,
-    comment: commentQuote.value,
-    commentBody: commentBody.value,
+    commentTokens: [...tokenComments.value.entries()]
+      .filter(([ch]) => text.value.includes(ch))
+      .map(([ch, info]) => ({ ch, quote: info.quote, comment: info.comment })),
     textBlocks: textBlocks.value.map(item => ({ ...item })),
     scope: ownerScope,
     kernel: ownerKernel,
@@ -1969,7 +2030,7 @@ function scheduleSave() {
 function loadDraftSnapshot() {
   let saved = store.loadDraft(draftStorageKey.value)
   if (saved?.kernel && saved.kernel !== draftKernel.value) saved = null
-  const rawSavedText = saved?.scope === scope.value ? String(saved.text || '') : ''
+  let rawSavedText = saved?.scope === scope.value ? String(saved.text || '') : ''
   const restoredMap = new Map()
   if (Array.isArray(saved?.pluginTokens)) {
     for (const item of saved.pluginTokens) {
@@ -1979,12 +2040,31 @@ function loadDraftSnapshot() {
     }
   }
   tokenPlugins.value = restoredMap
+  const restoredComments = new Map()
+  if (saved?.scope === scope.value) {
+    if (Array.isArray(saved.commentTokens)) {
+      for (const item of saved.commentTokens) {
+        if (item?.ch && isCommentTokenChar(item.ch) && rawSavedText.includes(item.ch)) {
+          restoredComments.set(item.ch, { quote: String(item.quote || ''), comment: String(item.comment || '') })
+        }
+      }
+    } else if (saved.comment) {
+      let legacyCh = ''
+      for (let code = COMMENT_CHAR_MIN; code <= COMMENT_CHAR_MAX; code += 1) {
+        const ch = String.fromCharCode(code)
+        if (!rawSavedText.includes(ch)) { legacyCh = ch; break }
+      }
+      if (legacyCh) {
+        restoredComments.set(legacyCh, { quote: String(saved.comment || ''), comment: String(saved.commentBody || '') })
+        rawSavedText = `${legacyCh}${rawSavedText}`
+      }
+    }
+  }
+  tokenComments.value = restoredComments
   const legacyPrefix = !restoredMap.size && !rawSavedText.includes('{{plugin:') && saved?.scope === scope.value && saved?.plugin
     ? `${formatPluginMarker(saved.plugin.label || saved.plugin.packageName)} `
     : ''
   text.value = ingestMarkersIntoEditor(legacyPrefix + rawSavedText, saved?.plugin ? [saved.plugin] : [])
-  commentQuote.value = saved?.scope === scope.value ? String(saved.comment || '') : ''
-  commentBody.value = saved?.scope === scope.value ? String(saved.commentBody || '') : ''
   textBlocks.value = saved?.scope === scope.value && Array.isArray(saved.textBlocks) ? saved.textBlocks.map(item => ({ ...item })) : []
   openBlockId.value = ''
   plusMenuOpen.value = false
@@ -2015,8 +2095,7 @@ watch(text, value => {
   })
   resize(); updateSlash(); updateMention(); scheduleSave()
 })
-watch(commentQuote, () => { updateSlash(); scheduleSave() })
-watch(commentBody, () => { scheduleSave() })
+watch(tokenComments, () => { scheduleSave() }, { deep: true })
 watch(textBlocks, () => { resize(); scheduleSave() }, { deep: true })
 watch(bgTasks, list => {
   if (!list.length && showTasks.value) {
@@ -2151,9 +2230,6 @@ onBeforeUnmount(() => {
         <span class="bp-kimi-voice-label">{{ voicePhase === 'starting' ? '正在准备麦克风…' : '正在转写…' }}</span>
       </template>
     </div>
-    <div v-if="commentQuote" class="bp-kimi-comments">
-      <KimiCommentChip variant="inline" :quote="commentQuote" :comment="commentBody" removable @remove="clearComment" />
-    </div>
     <div v-if="textBlocks.length" class="bp-kimi-text-blocks">
       <KimiTextBlockChip v-for="block in textBlocks" :key="block.id" :block="block" @open="openTextBlock(block.id)" @remove="removeTextBlock(block.id)" />
     </div>
@@ -2188,7 +2264,7 @@ onBeforeUnmount(() => {
           class="bp-kimi-textarea bp-kimi-editable"
           :class="{ 'is-dictating': voicePhase === 'recording', 'is-empty': !text }"
           :contenteditable="writable ? 'true' : 'false'"
-          :data-placeholder="writable ? (sending ? '正在发送…' : (commentQuote ? '' : (props.draftMode ? `向 ${kernelLabel} 提问…` : `继续这段 ${kernelLabel} 对话…`))) : reason"
+          :data-placeholder="writable ? (sending ? '正在发送…' : (props.draftMode ? `向 ${kernelLabel} 提问…` : `继续这段 ${kernelLabel} 对话…`)) : reason"
           :aria-disabled="!writable"
           role="textbox"
           aria-multiline="true"
@@ -2554,7 +2630,6 @@ onBeforeUnmount(() => {
 .bp-kimi-round.is-stop svg { width: 22px; height: 22px; }
 .bp-kimi-round svg { width: 15px; height: 15px; }
 .bp-kimi-queue-count { padding: 1px 5px; border-radius: 999px; background: var(--bm-bg-hover); color: var(--bm-text-muted); font-size: 10px; }
-.bp-kimi-comments { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; padding: 2px 8px 4px; }
 .bp-kimi-plugin-chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 16px 0; }
 .bp-kimi-plugin-chip { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 4px 8px 4px 4px; border: 1px solid color-mix(in srgb, var(--bm-primary) 18%, var(--bm-border-default)); border-radius: 8px; background: color-mix(in srgb, var(--bm-primary) 7%, var(--bm-bg-card)); color: var(--bm-primary); font-size: 13px; font-weight: 600; }
 .bp-kimi-plugin-chip-glyph { border-radius: 6px; }
@@ -2725,6 +2800,8 @@ onBeforeUnmount(() => {
 .bp-kimi-editable.is-empty::before { content: attr(data-placeholder); color: var(--bm-text-muted); pointer-events: none; }
 .bp-kimi-editable.is-dictating { color: transparent; }
 .bp-kimi-editable.is-dictating .bp-kimi-inline-plugin { opacity: 0; }
+.bp-kimi-inline-comment { display: inline-flex; align-items: baseline; max-width: 100%; margin: 0 2px; vertical-align: baseline; user-select: none; -webkit-user-select: none; }
+.bp-kimi-editable.is-dictating .bp-kimi-inline-comment { opacity: 0; }
 .bp-kimi-inline-plugin { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 1px 6px 1px 3px; margin: 0 2px; border-radius: 6px; background: color-mix(in srgb, var(--bm-primary) 9%, transparent); color: var(--bm-primary); font-size: 13px; font-weight: 500; line-height: 20px; vertical-align: -4px; white-space: nowrap; user-select: none; -webkit-user-select: none; }
 .bp-kimi-inline-plugin-icon { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; }
 .bp-kimi-inline-plugin-name { line-height: 20px; }

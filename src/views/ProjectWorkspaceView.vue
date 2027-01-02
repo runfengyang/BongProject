@@ -701,16 +701,16 @@ onBeforeUnmount(() => {
         </nav>
         <div ref="workspaceMainRef" class="bp-workspace-main" :class="{ 'has-clone': Boolean(cloneSection), 'is-split-dragging': splitDragging }">
           <div class="bp-workspace-pane bp-workspace-pane-main">
-            <div v-show="section === 'workbench'" class="bp-section">
+            <div v-show="section === 'workbench'" class="bp-section bp-proj-btn-scope">
               <WorkbenchView v-if="workbenchVisited" :project-id="projectId" :visible="section === 'workbench'" />
             </div>
             <div v-show="section === 'latex'" class="bp-section bp-latex-section">
               <LatexView v-if="latexVisited" :project-id="projectId" :visible="section === 'latex'" :file="latexTargetFile" :source-root="latexTargetRoot" @target-change="onLatexTargetChange" />
             </div>
-            <div v-show="section === 'notes'" class="bp-section">
+            <div v-show="section === 'notes'" class="bp-section bp-proj-btn-scope">
               <NotesView v-if="notesVisited" :project-id="projectId" :project-name="project.name" />
             </div>
-            <div v-show="section !== 'workbench' && section !== 'notes' && section !== 'latex'" class="bp-section">
+            <div v-show="section !== 'workbench' && section !== 'notes' && section !== 'latex'" class="bp-section bp-proj-btn-scope">
               <KeepAlive>
                 <AssetWorkspaceView v-if="section === 'assets'" :project-id="projectId" />
                 <ProjectDetailView v-else-if="section === 'detail'" :project="project" @updated="onProjectUpdated" />
@@ -743,10 +743,10 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div class="bp-workspace-clone-body">
-              <div v-if="cloneSection === 'workbench'" class="bp-section">
+              <div v-if="cloneSection === 'workbench'" class="bp-section bp-proj-btn-scope">
                 <WorkbenchView :project-id="projectId" :visible="cloneSection === 'workbench'" pane-key="clone" />
               </div>
-              <div v-else class="bp-section">
+              <div v-else class="bp-section bp-proj-btn-scope">
                 <AssetWorkspaceView v-if="cloneSection === 'assets'" :project-id="projectId" />
                 <ProjectDetailView v-else-if="cloneSection === 'detail'" :project="project" @updated="onProjectUpdated" />
                 <LiteratureView v-else-if="cloneSection === 'literature'" :project-id="projectId" />

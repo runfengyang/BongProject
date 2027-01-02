@@ -84,9 +84,16 @@
     "check:hub-capabilities": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-hub-capabilities.js",
     "check:mac-sync": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-mac-sync.js",
     "check:hub-mcp": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-hub-mcp.js",
+    "check:hub-workbench": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-hub-workbench.js",
     "check:office-plugins": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-office-plugins.mjs",
     "check:project-skills": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-project-skills.js",
-    "check:plugin-mount": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-plugin-mount.mjs"
+    "check:plugin-mount": "ELECTRON_RUN_AS_NODE=1 electron scripts/check-plugin-mount.mjs",
+    "sync:pw-buttons": "node scripts/sync-pw-buttons.mjs",
+    "check:pw-buttons": "node scripts/check-pw-buttons.mjs",
+    "sync:hub-buttons": "node scripts/sync-hub-buttons.mjs",
+    "check:hub-buttons": "node scripts/check-hub-buttons.mjs",
+    "sync:proj-buttons": "node scripts/sync-project-buttons.mjs",
+    "check:proj-buttons": "node scripts/check-project-buttons.mjs"
   },
   "dependencies": {
     "@fortawesome/fontawesome-free": "^6.4.0",

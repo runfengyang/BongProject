@@ -641,7 +641,7 @@ function onBrowserQuote(payload) {
   const text = buildQuoteMessage({ text: payload.text, source })
   if (!text) return
   const accepted = window.dispatchEvent(new CustomEvent(QUOTE_CHAT_EVENT, {
-    detail: { projectId: props.projectId, paneKey: paneScope.value, text, rawText: String(payload.text || ''), source },
+    detail: { projectId: props.projectId, paneKey: props.paneKey, text, rawText: String(payload.text || ''), source },
     cancelable: true
   }))
   if (!accepted) showToast('请先在另一侧打开 AI 对话')
@@ -1762,6 +1762,8 @@ watch(activeFile, async file => {
     if (token === pathToken.value && resolved?.path) resolvedPath.value = resolved.path
   } catch { /* 来源暂时不可用时退回存储中的相对路径 */ }
 }, { immediate: true })
+
+defineExpose({ openPicker })
 </script>
 
 <template>
@@ -1783,6 +1785,7 @@ watch(activeFile, async file => {
       <button type="button" class="wb-chrome-add" data-tip="新建标签页" aria-label="新建标签页" @click.stop="newTab">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14"/></svg>
       </button>
+      <slot name="tabs-trailing" />
     </div>
 
     <div class="wb-chrome-toolbar">
@@ -1790,7 +1793,7 @@ watch(activeFile, async file => {
         <button type="button" class="wb-chrome-icon" data-tip="后退" aria-label="后退" :disabled="!canBack" @click="goBack"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5m6-6-6 6 6 6"/></svg></button>
         <button type="button" class="wb-chrome-icon" data-tip="前进" aria-label="前进" :disabled="!canForward" @click="goForward"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
         <button type="button" class="wb-chrome-icon" :class="{ loading: activeWebState?.loading }" :data-tip="activeWebState?.loading ? '停止加载' : '重新加载'" :aria-label="activeWebState?.loading ? '停止加载' : '重新加载'" :disabled="!activeFile || activeFile.type === 'blank'" @click="reloadActive"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg></button>
-        <button type="button" class="wb-chrome-icon" data-tip="返回项目文件" aria-label="返回项目文件" @click="backToProject"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5"/><path d="M6 9.5V20h12V9.5"/><path d="M10 20v-5h4v5"/></svg></button>
+        <button v-if="projectId > 0" type="button" class="wb-chrome-icon" data-tip="返回项目文件" aria-label="返回项目文件" @click="backToProject"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5"/><path d="M6 9.5V20h12V9.5"/><path d="M10 20v-5h4v5"/></svg></button>
       </div>
       <div class="wb-chrome-omnibox">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
@@ -2108,15 +2111,15 @@ watch(activeFile, async file => {
     </dialog>
 
     <div v-if="tabMenu.visible && tabMenu.file" class="wb-tab-menu bp-cmenu" :style="{ left: `${tabMenu.x}px`, top: `${tabMenu.y}px` }" role="menu" aria-label="标签页操作" @click.stop @contextmenu.prevent>
-      <button v-if="paneScope === 'main'" type="button" @click="openTabInClone">
+      <button v-if="projectId > 0 && paneScope === 'main'" type="button" @click="openTabInClone">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2.2"/><path d="M12 5v14"/></svg>
         <span>在右侧分身中打开</span>
       </button>
-      <button v-else type="button" @click="openTabInMain">
+      <button v-else-if="projectId > 0" type="button" @click="openTabInMain">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5" width="16" height="14" rx="2.2"/><path d="M12 5v14"/></svg>
         <span>在主工作台打开</span>
       </button>
-      <button v-if="isTexRef(tabMenu.file)" type="button" @click="openTabInLatex">
+      <button v-if="projectId > 0 && isTexRef(tabMenu.file)" type="button" @click="openTabInLatex">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
         <span>在 LaTeX 中打开</span>
       </button>
