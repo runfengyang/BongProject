@@ -114,8 +114,13 @@ def clean_existing_assets(rel_id):
 
 
 def find_remote_asset(rel_id):
-    rc, out = gh_api([f'repos/{REPO}/releases/{rel_id}/assets', '--jq', f'.[] | select(.name=="{ASSET_NAME}") | {{size,state,digest}} | @json'])
-    if rc != 0:
+    out = ''
+    for _ in range(3):
+        rc, out = gh_api([f'repos/{REPO}/releases/{rel_id}/assets', '--jq', f'.[] | select(.name=="{ASSET_NAME}") | {{size,state,digest}} | @json'])
+        if rc == 0:
+            break
+        time.sleep(2)
+    else:
         raise RuntimeError('asset query failed (network error)')
     if not out.strip():
         return None
@@ -188,6 +193,12 @@ def main():
                     except Exception as e:
                         last_err = e
                         log(f'ip {ip} upload failed: {e}')
+                        try:
+                            if asset_already_good(rel_id):
+                                log('server already has complete uploaded asset despite curl failure; accepting without re-upload')
+                                break
+                        except Exception:
+                            pass
                         continue
                 else:
                     raise RuntimeError(f'all upload IPs failed: {last_err}')
