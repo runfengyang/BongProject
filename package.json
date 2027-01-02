@@ -93,7 +93,8 @@
     "sync:hub-buttons": "node scripts/sync-hub-buttons.mjs",
     "check:hub-buttons": "node scripts/check-hub-buttons.mjs",
     "sync:proj-buttons": "node scripts/sync-project-buttons.mjs",
-    "check:proj-buttons": "node scripts/check-project-buttons.mjs"
+    "check:proj-buttons": "node scripts/check-project-buttons.mjs",
+    "check:passwords": "node scripts/check-passwords.cjs"
   },
   "dependencies": {
     "@fortawesome/fontawesome-free": "^6.4.0",

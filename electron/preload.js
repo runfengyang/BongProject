@@ -457,6 +457,22 @@ const electronAPI = {
     show: input => ipcRenderer.invoke('browser:show', input),
     navigate: input => ipcRenderer.invoke('browser:navigate', input),
     action: input => ipcRenderer.invoke('browser:action', input),
+    passwords: {
+      accounts: input => ipcRenderer.invoke('browser-password:accounts', input || {}),
+      fill: input => ipcRenderer.invoke('browser-password:fill', input || {}),
+      resolvePrompt: input => ipcRenderer.invoke('browser-password:resolve-prompt', input || {}),
+      list: () => ipcRenderer.invoke('browser-password:list'),
+      add: input => ipcRenderer.invoke('browser-password:add', input || {}),
+      remove: id => ipcRenderer.invoke('browser-password:remove', { id }),
+      reveal: id => ipcRenderer.invoke('browser-password:reveal', { id }),
+      lock: () => ipcRenderer.invoke('browser-password:lock'),
+      setNeverSave: (origin, value) => ipcRenderer.invoke('browser-password:set-never', { origin, value })
+    },
+    onPasswordEvent: listener => {
+      const wrapped = (_event, payload) => listener(payload)
+      ipcRenderer.on('browser:password-event', wrapped)
+      return () => ipcRenderer.removeListener('browser:password-event', wrapped)
+    },
     hide: input => ipcRenderer.invoke('browser:hide', input || {}),
     close: input => ipcRenderer.invoke('browser:close', input),
     closeProject: projectId => ipcRenderer.invoke('browser:closeProject', projectId),

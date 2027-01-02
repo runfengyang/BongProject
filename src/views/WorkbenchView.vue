@@ -168,6 +168,112 @@ const activePdfFile = computed(() => {
   return /\.pdf$/i.test(file.name || file.path || '') ? file : null
 })
 const canSaveToLiterature = computed(() => activeFile.value?.type === 'web' || Boolean(activePdfFile.value))
+const passwordPrompt = ref(null)
+const passwordMenuOpen = ref(false)
+const passwordAccounts = ref({ origin: '', items: [], neverSave: false })
+const passwordBusy = ref(false)
+let passwordMuteUntil = 0
+let unsubscribePasswordEvent = null
+const visiblePasswordPrompt = computed(() => {
+  const prompt = passwordPrompt.value
+  if (!prompt || Number(prompt.projectId) !== Number(props.projectId)) return null
+  return activeFile.value?.type === 'web' && activeFile.value?.key === prompt.key ? prompt : null
+})
+
+async function loadPasswordAccounts() {
+  if (activeFile.value?.type !== 'web') { passwordAccounts.value = { origin: '', items: [], neverSave: false }; return }
+  const currentKey = activeFile.value.key
+  const url = activeWebState.value?.url || activeFile.value.url || ''
+  try {
+    const list = await window.electronAPI.browser.passwords.accounts({ url })
+    if (activeFile.value?.key === currentKey) passwordAccounts.value = list || { origin: '', items: [], neverSave: false }
+  } catch { /* ignore */ }
+}
+
+function closePasswordPanel(manual = false) {
+  passwordMenuOpen.value = false
+  if (manual) passwordMuteUntil = Date.now() + 4000
+}
+
+async function openPasswordPanel() {
+  if (activeFile.value?.type !== 'web') return
+  passwordMenuOpen.value = true
+  await loadPasswordAccounts()
+}
+
+async function togglePasswordPanel() {
+  if (passwordMenuOpen.value) { closePasswordPanel(true); return }
+  addressDropOpen.value = false
+  moreOpen.value = false
+  await openPasswordPanel()
+}
+
+async function fillPasswordAccount(id) {
+  const file = activeFile.value
+  if (!file || passwordBusy.value) return
+  passwordBusy.value = true
+  try {
+    const res = await window.electronAPI.browser.passwords.fill({ projectId: props.projectId, key: file.key, id })
+    if (res?.ok) {
+      closePasswordPanel(true)
+      showToast('已填充账号密码，请确认后登录')
+    } else if (res?.reason === 'unlock-cancelled') {
+      showToast('Touch ID 验证已取消，未填充密码')
+    } else if (res?.reason === 'origin-mismatch') {
+      closePasswordPanel(true)
+      showToast('页面已跳转到其它网站，未填充密码')
+    } else {
+      showToast('未能填充密码，请确认标签页仍打开')
+    }
+  } catch (failure) {
+    showToast(cleanError(failure))
+  } finally {
+    passwordBusy.value = false
+  }
+}
+
+async function resolvePasswordPrompt(action) {
+  const current = passwordPrompt.value
+  if (!current) return
+  passwordPrompt.value = null
+  try {
+    const res = await window.electronAPI.browser.passwords.resolvePrompt({ token: current.token, action })
+    if (action === 'save') {
+      if (res?.ok) {
+        showToast(current.kind === 'update' ? '已更新保存的密码' : '已保存密码')
+        await loadPasswordAccounts()
+      } else showToast('保存提示已过期，请重新提交一次登录')
+    } else if (action === 'never') {
+      showToast('此网站将不会再提示保存密码')
+      await loadPasswordAccounts()
+    }
+  } catch (failure) { showToast(cleanError(failure)) }
+}
+
+function openPasswordSettings() {
+  closePasswordPanel(true)
+  openSettings('passwords')
+}
+
+function onPasswordEvent(payload) {
+  if (!payload || !window.electronAPI?.browser?.passwords) return
+  if (payload.type === 'prompt' && payload.prompt) {
+    passwordPrompt.value = { ...payload.prompt, projectId: payload.projectId, key: payload.key }
+    if (Number(payload.projectId) === Number(props.projectId) && activeFile.value?.key === payload.key) closePasswordPanel(true)
+    return
+  }
+  if (payload.type === 'suggest') {
+    if (Number(payload.projectId) !== Number(props.projectId)) return
+    if (activeFile.value?.key !== payload.key || !props.visible || browserPaused.value) return
+    if (Date.now() < passwordMuteUntil || visiblePasswordPrompt.value) return
+    openPasswordPanel()
+  }
+}
+
+watch([() => activeFile.value?.key, () => activeFile.value?.type, () => activeWebState.value?.url], () => {
+  if (passwordMenuOpen.value) closePasswordPanel(false)
+  loadPasswordAccounts()
+}, { immediate: true })
 function literaturePdfRef(file) {
   if (!file) return null
   if (file.type === 'asset') return { type: 'asset', assetId: file.assetId }
@@ -1409,6 +1515,7 @@ async function openTabInLatex() {
 }
 function onDocumentClick(event) {
   if (!event.target.closest('.wb-more-wrap')) moreOpen.value = false
+  if (!event.target.closest('.wb-pw-panel') && !event.target.closest('.wb-password-key-btn')) closePasswordPanel(false)
   if (!event.target.closest('.wb-address-menu')) addressMenu.value.visible = false
   if (!event.target.closest('.wb-tab-menu')) closeTabMenu()
   if (!event.target.closest('.wb-bookmark-menu')) closeBookmarkMenu()
@@ -1671,6 +1778,7 @@ onMounted(() => {
   loadBrowserSettings()
   loadChromeState()
   unsubscribeBrowserState = window.electronAPI.browser.onState(onBrowserState)
+  unsubscribePasswordEvent = window.electronAPI.browser.onPasswordEvent?.(onPasswordEvent) || null
   unsubscribeBrowserNotice = window.electronAPI.browser.onNotice(message => {
     if (/^缩放 /.test(String(message || ''))) showToast(message)
     else notice.value = message
@@ -1700,6 +1808,7 @@ onUnmounted(() => {
   tabDrag = null
   clearChromeHideTimer()
   unsubscribeBrowserState?.()
+  unsubscribePasswordEvent?.()
   unsubscribeBrowserNotice?.()
   unsubscribeBrowserAction?.()
   unsubscribeBrowserQuote?.()
@@ -1806,6 +1915,9 @@ defineExpose({ openPicker })
         <button v-if="activeFile && ['asset', 'literature'].includes(activeFile.type) && /\.pdf$/i.test(activeFile.name)" type="button" class="wb-chrome-icon" data-tip="编辑 PDF：标注、页面整理、导出、OCR" aria-label="编辑 PDF" @click="openPdfTools">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.6 19.4l1.1-4.1L15.8 5.2a2.05 2.05 0 0 1 2.9 0l.1.1a2.05 2.05 0 0 1 0 2.9L8.7 18.3z"/><path d="M14.3 6.7l3 3"/></svg>
         </button>
+        <button v-if="activeFile?.type === 'web'" type="button" class="wb-chrome-icon wb-password-key-btn" :class="{ on: passwordMenuOpen, 'has-accounts': passwordAccounts.items.length > 0 }" data-tip="密码与自动填充" aria-label="密码与自动填充" :aria-expanded="passwordMenuOpen" @click.stop="togglePasswordPanel">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.2-8.2M15 7l2 2M18 4l2 2"/></svg>
+        </button>
         <span class="wb-chrome-omnibox-divider" aria-hidden="true"></span>
         <button type="button" class="wb-chrome-icon star" :class="{ on: activeBookmarked }" data-tip="收藏当前文件" aria-label="收藏当前文件" :aria-pressed="activeBookmarked" :disabled="!activeFile || activeFile.type === 'blank'" @click="toggleBookmark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="m12 4 2.4 4.9 5.4.8-3.9 3.8.9 5.4-4.8-2.5-4.8 2.5.9-5.4L4.2 9.7l5.4-.8Z"/></svg></button>
         <div v-if="addressDropVisible" class="wb-address-drop" role="listbox" aria-label="地址建议" @mousedown.prevent>
@@ -1827,6 +1939,7 @@ defineExpose({ openPicker })
           <div v-if="moreOpen" class="wb-more-menu" @click.stop>
             <button type="button" @click="openHistory">网页历史</button>
             <button type="button" @click="openSettings('search')">浏览器设置…</button>
+            <button type="button" @click="openPasswordSettings">已保存密码…</button>
             <button v-if="homepage" type="button" @click="openHomepage">打开主页</button>
             <button type="button" :disabled="!activeFile || activeFile.type === 'blank'" @click="reloadActive">重新加载</button>
             <button type="button" :disabled="!files.length" @click="closeAll">关闭全部标签</button>
@@ -1948,6 +2061,40 @@ defineExpose({ openPicker })
           <button type="button" class="wb-save-ok" :disabled="savePopover.saving" @click="confirmSavePopover">{{ savePopover.saving ? '保存中…' : '保存到文献库' }}</button>
         </footer>
       </template>
+    </div>
+
+    <div v-if="visiblePasswordPrompt" class="wb-pw-savebar" role="status" data-testid="wb-pw-savebar">
+      <svg class="wb-pw-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="m10.8 12.2 8.2-8.2M15 7l2 2M18 4l2 2"/></svg>
+      <div class="wb-pw-save-copy">
+        <strong>{{ visiblePasswordPrompt.kind === 'update' ? '更新已保存的密码？' : '保存密码？' }}</strong>
+        <span :title="`${visiblePasswordPrompt.username} · ${visiblePasswordPrompt.origin}`">{{ visiblePasswordPrompt.username || '（无用户名）' }} · {{ visiblePasswordPrompt.host }}</span>
+      </div>
+      <button type="button" class="wb-pw-btn is-primary" data-action="save-password" @click="resolvePasswordPrompt('save')">{{ visiblePasswordPrompt.kind === 'update' ? '更新密码' : '保存密码' }}</button>
+      <button type="button" class="wb-pw-btn is-ghost" data-action="dismiss-password" @click="resolvePasswordPrompt('dismiss')">不保存</button>
+      <button type="button" class="wb-pw-never-btn" title="此网站以后不再提示保存密码" @click="resolvePasswordPrompt('never')">永不提示</button>
+      <button type="button" class="wb-pw-close-btn" aria-label="关闭保存密码提示" @click="resolvePasswordPrompt('dismiss')">×</button>
+    </div>
+
+    <div v-if="passwordMenuOpen && activeFile?.type === 'web'" class="wb-pw-panel" @click.stop>
+      <div class="wb-pw-panel-head">
+        <span>密码与自动填充<small v-if="passwordAccounts.host"> · {{ passwordAccounts.host }}</small></span>
+        <button type="button" class="wb-pw-close-btn" aria-label="关闭密码面板" @click="closePasswordPanel(true)">×</button>
+      </div>
+      <div v-if="passwordAccounts.items.length" class="wb-pw-list">
+        <button v-for="item in passwordAccounts.items" :key="item.id" type="button" class="wb-pw-account" :data-account-id="item.id" :disabled="passwordBusy" @click="fillPasswordAccount(item.id)">
+          <span class="wb-pw-avatar" aria-hidden="true">{{ (item.username || '?').slice(0, 1).toUpperCase() }}</span>
+          <span class="wb-pw-account-copy">
+            <strong>{{ item.username || '（无用户名）' }}</strong>
+            <small v-if="!item.exact">来自 {{ item.host }}（同域名账号，点击后填充）</small>
+            <small v-else>{{ item.host }}</small>
+          </span>
+          <span class="wb-pw-fill-label">{{ passwordBusy ? '验证中…' : '填充' }}</span>
+        </button>
+      </div>
+      <p v-else class="wb-pw-empty">{{ passwordAccounts.neverSave ? '此网站已设为「永不保存密码」，可在「管理已保存密码」中恢复提示。' : '此网站还没有已保存的密码。成功登录后会提示保存，也可在设置里手动添加。' }}</p>
+      <div class="wb-pw-panel-foot">
+        <button type="button" class="wb-pw-manage-btn" @click="openPasswordSettings">管理已保存密码…</button>
+      </div>
     </div>
 
     <div class="wb-chrome-body" :class="{ 'is-under-auto-chrome': autoChrome && chromeRevealed && activeFile?.type === 'web', 'is-web-collapsed': autoChrome && !chromeRevealed && activeFile?.type === 'web' }">

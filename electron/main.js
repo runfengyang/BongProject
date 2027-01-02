@@ -504,6 +504,151 @@ function receive(channel, handler) {
   })
 }
 
+// 工作台浏览器密码管理：密码明文只留在主进程内存 token 与 safeStorage 加密文件里，渲染层只拿元数据与一次性 prompt token。
+function registerPasswordIpc() {
+  const { normalizeOrigin, isSavableUrl, displayHost, siteKeyFor } = require('./shared/password-rules.cjs')
+  const promptTokens = new Map()
+  const activeCandidates = new Map()
+
+  const sendPasswordEvent = payload => {
+    const win = mainWindow
+    if (!win || win.isDestroyed()) return
+    try { win.webContents.send('browser:password-event', payload) } catch { /* window closing */ }
+  }
+
+  const readPasswordFieldState = async contents => {
+    if (!contents || contents.isDestroyed() || contents.isLoading()) return null
+    try {
+      const value = await contents.executeJavaScript(`(() => {
+        const vis = e => {
+          if (!e || e.disabled) return false
+          const r = e.getBoundingClientRect()
+          const s = window.getComputedStyle(e)
+          return (r.width > 0 || r.height > 0) && s.visibility !== 'hidden' && s.display !== 'none'
+        }
+        return Array.from(document.querySelectorAll('input[type="password"], input[autocomplete="current-password"]')).filter(vis).map(e => Boolean(e.value))
+      })()`, true)
+      return Array.isArray(value) ? value : null
+    } catch { return null }
+  }
+
+  const handleCandidate = (record, payload = {}) => {
+    if (!record || record.closed || record.contents.isDestroyed()) return
+    const origin = normalizeOrigin(payload.origin)
+    if (!origin || !isSavableUrl(origin)) return
+    let username = String(payload.username || '').trim().slice(0, 300)
+    if (username) record.lastLoginUsername = { site: siteKeyFor(origin), username }
+    else if (record.lastLoginUsername && record.lastLoginUsername.site === siteKeyFor(origin)) username = record.lastLoginUsername.username
+    const password = String(payload.password || '')
+    // 空密码视为「第一步仅提交了用户名」信号，只记用户名供第二步合并，不弹保存提示。
+    if (!password || password.length > 4096) return
+
+    const prev = activeCandidates.get(record.id)
+    if (prev && prev.origin === origin && prev.username === username && prev.password === password) return
+    if (passwordService.candidateKind({ origin, username, password }) === 'skip') return
+    if (prev?.timer) clearTimeout(prev.timer)
+
+    if (promptTokens.size > 40) {
+      const now = Date.now()
+      for (const [key, item] of promptTokens) if (item.expiresAt < now) promptTokens.delete(key)
+    }
+    const candidate = { token: randomUUID(), origin, username, password, timer: null }
+    activeCandidates.set(record.id, candidate)
+    const startedAt = Date.now()
+
+    const tick = async () => {
+      const current = activeCandidates.get(record.id)
+      if (!current || current.token !== candidate.token || record.closed || record.contents.isDestroyed()) return
+      if (Date.now() - startedAt > 6500) {
+        activeCandidates.delete(record.id)
+        return
+      }
+      const state = await readPasswordFieldState(record.contents)
+      if (activeCandidates.get(record.id)?.token !== candidate.token) return
+      const age = Date.now() - startedAt
+      // 登录成功判定：跳转后新页面没有密码框，或本页密码框被站点清空；仍填着原密码（大概率登录失败）则继续观察，超时不提示。
+      if (Array.isArray(state) && (state.length === 0 || state.every(value => value === false)) && age >= 350) {
+        activeCandidates.delete(record.id)
+        const kind = passwordService.candidateKind({ origin, username, password })
+        if (kind === 'skip') return
+        const token = randomUUID()
+        promptTokens.set(token, { origin, username, password, recordId: record.id, expiresAt: Date.now() + 120000 })
+        sendPasswordEvent({
+          type: 'prompt',
+          projectId: record.projectId,
+          key: record.key,
+          prompt: { token, origin, host: displayHost(origin), username, kind }
+        })
+        return
+      }
+      candidate.timer = setTimeout(tick, 450)
+    }
+    candidate.timer = setTimeout(tick, 400)
+  }
+
+  ipcMain.on('browser-password:candidate', (event, payload) => {
+    const record = browserService?.recordForSender(event.sender)
+    if (record) handleCandidate(record, payload || {})
+  })
+
+  ipcMain.on('browser-password:field-focus', event => {
+    const record = browserService?.recordForSender(event.sender)
+    if (!record || record.closed || record.contents.isDestroyed()) return
+    const list = passwordService.accountsForUrl(record.contents.getURL() || record.url)
+    if (list.items.length) sendPasswordEvent({ type: 'suggest', projectId: record.projectId, key: record.key, origin: list.origin })
+  })
+
+  receive('browser-password:accounts', input => {
+    const record = input?.projectId != null && input?.key ? browserService?.recordForKey(Number(input.projectId), String(input.key)) : null
+    const url = record ? (record.contents.getURL() || record.url) : String(input?.url || '')
+    return passwordService.accountsForUrl(url)
+  })
+
+  receive('browser-password:fill', async input => {
+    const record = browserService?.recordForKey(Number(input?.projectId), String(input?.key || ''))
+    if (!record || record.closed || record.contents.isDestroyed()) return { ok: false, reason: 'tab-closed' }
+    const cred = await passwordService.credentialById(input?.id, '验证 Touch ID 以填充密码')
+    if (!cred) return { ok: false, reason: 'unlock-cancelled' }
+    const currentUrl = record.contents.getURL() || record.url
+    // 防止用户点开下拉后切了标签或跳了页面把密码填进别的站点：仅允许同主域页面接收该账号。
+    const targetSite = siteKeyFor(currentUrl)
+    if (!targetSite || targetSite !== siteKeyFor(cred.origin)) return { ok: false, reason: 'origin-mismatch' }
+    record.contents.send('browser-password:fill', { username: cred.username, password: cred.password })
+    return { ok: true }
+  })
+
+  receive('browser-password:resolve-prompt', input => {
+    const token = String(input?.token || '')
+    const entry = promptTokens.get(token)
+    promptTokens.delete(token)
+    if (!entry || Date.now() > entry.expiresAt) return { ok: false, reason: 'expired' }
+    const action = String(input?.action || 'dismiss')
+    if (action === 'save') return { ok: passwordService.save(entry.origin, entry.username, entry.password) }
+    if (action === 'never') {
+      passwordService.setNeverSave(entry.origin, true)
+      return { ok: true }
+    }
+    passwordService.dismissCandidate(entry)
+    return { ok: true }
+  })
+
+  receive('browser-password:list', () => passwordService.listAll())
+  receive('browser-password:add', input => passwordService.addManual(input || {}))
+  receive('browser-password:remove', input => ({ ok: passwordService.remove(input?.id) }))
+  receive('browser-password:reveal', async input => {
+    const cred = await passwordService.credentialById(input?.id, '验证 Touch ID 以查看密码')
+    return cred ? { ok: true, password: cred.password } : { ok: false, reason: 'unlock-cancelled' }
+  })
+  receive('browser-password:lock', () => {
+    passwordService.lock()
+    return { ok: true }
+  })
+  receive('browser-password:set-never', input => ({
+    ok: true,
+    list: passwordService.setNeverSave(input?.origin, Boolean(input?.value))
+  }))
+}
+
 function activeKernel() {
   return chatKernelMode === 'opencode' ? opencodeKernel : kimiLive
 }
@@ -2596,14 +2741,7 @@ function createWindow() {
   if (!passwordService) passwordService = new PasswordService({ userData: app.getPath('userData'), getWindow: () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null) })
   if (!passwordIpcRegistered) {
     passwordIpcRegistered = true
-    ipcMain.handle('browser-password:lookup', (event, payload) => {
-      if (!browserService || !browserService.ownsSender(event.sender)) return null
-      return passwordService.lookup(payload?.origin)
-    })
-    ipcMain.on('browser-password:capture', (event, payload) => {
-      if (!browserService || !browserService.ownsSender(event.sender)) return
-      passwordService.capture(payload).catch(() => {})
-    })
+    registerPasswordIpc()
   }
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', event => event.preventDefault())

@@ -241,9 +241,24 @@ class BrowserService {
     this.session.on('will-download', this.downloadListener)
   }
 
+  recordForSender(contents) {
+    if (!contents) return null
+    for (const record of this.views.values()) {
+      if (record.contents === contents) return record
+    }
+    return null
+  }
+
+  recordForKey(projectId, key) {
+    try {
+      return this.views.get(this.id(projectId, key)) || null
+    } catch {
+      return null
+    }
+  }
+
   ownsSender(contents) {
-    if (!contents) return false
-    return [...this.views.values()].some(record => record.contents === contents)
+    return Boolean(this.recordForSender(contents))
   }
 
   id(projectId, key) {
